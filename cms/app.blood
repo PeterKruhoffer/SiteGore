@@ -19,6 +19,9 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.R
             b.add(.Get, API_PATHS[i], 41 + 2 * i.to_u32())?
         }
         b.add(.Put, "/api/headless/component-types/{id}", 30)?
+        // Signing in through a provider waits for it, so it runs where files do.
+        b.add_with_plan(.Get, OIDC_PATH, 31, .Worker {})?
+        b.add_with_plan(.Get, "$OIDC_PATH/callback", 32, .Worker {})?
         let id: u32 = 100
         for path in ADMIN_PATHS {
             b.add(.Get, path, id)?

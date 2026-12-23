@@ -1,0 +1,250 @@
+/// Signing in through an OpenID Connect provider. The tokens are real ones Keycloak 26.4 issued
+/// for a sign-in SiteGore started, one signed with RS256 and one with ES256; the forgeries are made
+/// from them. The flow runs against PostgreSQL with the provider stubbed.
+namespace sitegore
+
+const KC_ISSUER: str = "https://keycloak.test:8443/realms/sitegore"
+const KC_CLIENT: str = "sitegore"
+const RS_TOKEN: str = "eyJhbGciOiJSUzI1NiIsInR5cCIgOiAiSldUIiwia2lkIiA6ICJtbGw5VmNnQ1VCem44T0VINjhpZlJGa2VGU0MyLTdyMko3ZWtyeDZqV1hZIn0.eyJleHAiOjE3OTgwNTA1NDMsImlhdCI6MTc5ODA1MDI0MywiYXV0aF90aW1lIjoxNzk4MDUwMjQzLCJqdGkiOiIxMmQ5NTVmNi0yMGI5LTU3OWYtYjFmZC1lZmMyZmE3MzIyZWEiLCJpc3MiOiJodHRwczovL2tleWNsb2FrLnRlc3Q6ODQ0My9yZWFsbXMvc2l0ZWdvcmUiLCJhdWQiOiJzaXRlZ29yZSIsInN1YiI6IjQ2N2IzZjc3LTRjYmYtNGRkMi05NjdmLWI5ZjE0OGI1OWMwMyIsInR5cCI6IklEIiwiYXpwIjoic2l0ZWdvcmUiLCJub25jZSI6IjNlN2UxOTY4NjhiNTNlODc4MDM1YzhjZjVlNTFmYzI5ZDUxMmYxZGVkYzYyNmM4MDk3NTgxYjBmODA3NzVkNjUiLCJzaWQiOiJkYjM0MjljYS0xNWI5LTVlZWUtODhmMi1lYzQ3M2MyOWMxNzMiLCJhdF9oYXNoIjoiRTh0amZrSTh1aHAxbmQzT2ExYWIxQSIsImFjciI6IjEiLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwibmFtZSI6ImFsaWNlIFRlc3QiLCJwcmVmZXJyZWRfdXNlcm5hbWUiOiJhbGljZSIsImdpdmVuX25hbWUiOiJhbGljZSIsImZhbWlseV9uYW1lIjoiVGVzdCIsImVtYWlsIjoiYWxpY2VAZXhhbXBsZS5jb20ifQ.0YG2qE3R4jBmh4mHfE-bIXgyeKjDrqY639enauPZQGIMNRwcbWhJ1SFG9c9ZDGkEqkMi2n0w_k6VCHsSQ45oRFTSGWs-RGhle7-nUkWFBNwWVa4SmYJbK5spZmWcl5rbfTl9iohEN6SrHmHXZLr4AbwlYf4alLWb02CQuc-VF3wYxWhdxXPUVBNpY0n2SxL5G-0WZLaBi-I7BN3bp6EbA1ExfkB9e9mcYf6HLqZ0fCsH5V3tclM-movoR8zffg7b_ZTrlBdB68xwR-LAUtxYjZT6x1ueUuxmhrATWc1O4Jg7Ea7S4zW1AF5rLryfcQzwoA2F_bJ4PpTH3SD6kBB7sQ"
+const RS_NONCE: str = "3e7e196868b53e878035c8cf5e51fc29d512f1dedc626c8097581b0f80775d65"
+const RS_IAT: i64 = 1798050243
+const ES_TOKEN: str = "eyJhbGciOiJFUzI1NiIsInR5cCIgOiAiSldUIiwia2lkIiA6ICIzdlBfUGlJUGIxc0djY24yNzZWVmRXSEZyS09lVFZCX0lrMUNxb3lvWm1JIn0.eyJleHAiOjE3OTgwNTA1NDUsImlhdCI6MTc5ODA1MDI0NSwiYXV0aF90aW1lIjoxNzk4MDUwMjQ1LCJqdGkiOiJiN2UxN2U1Yy04MTg1LWZjMTQtZDEwYi0zM2NjMjM0NGU0YWQiLCJpc3MiOiJodHRwczovL2tleWNsb2FrLnRlc3Q6ODQ0My9yZWFsbXMvc2l0ZWdvcmUiLCJhdWQiOiJzaXRlZ29yZSIsInN1YiI6IjQ2N2IzZjc3LTRjYmYtNGRkMi05NjdmLWI5ZjE0OGI1OWMwMyIsInR5cCI6IklEIiwiYXpwIjoic2l0ZWdvcmUiLCJub25jZSI6ImYxNmVjNTZkMmYxN2Q2OTQ2NTQ1ODMxYTE5YWM0Zjk2YTU1ZWUxY2QyNzAwYmU0YjJkY2FkNWNhOGNmYjkxM2YiLCJzaWQiOiI4MGQ5ZjJkNi1mOTc4LTc3MTItZDk3MC1mMDAwMDFkNWJkZDAiLCJhdF9oYXNoIjoiNVRHQ3FIazdFVlcxeTQxZk8tWnhVdyIsImFjciI6IjEiLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwibmFtZSI6ImFsaWNlIFRlc3QiLCJwcmVmZXJyZWRfdXNlcm5hbWUiOiJhbGljZSIsImdpdmVuX25hbWUiOiJhbGljZSIsImZhbWlseV9uYW1lIjoiVGVzdCIsImVtYWlsIjoiYWxpY2VAZXhhbXBsZS5jb20ifQ.h63obHb4-K2G-5DIHnSF-3FP4WvO7N7KPWD2CalPVvR8kvXGdK5fh66DTI-cnrG1cgbwFNQQDBmbw2CdgcEmYQ"
+const ES_NONCE: str = "f16ec56d2f17d6946545831a19ac4f96a55ee1cd2700be4b2dcad5ca8cfb913f"
+const ES_IAT: i64 = 1798050245
+/// The realm's keys: ES256 and RS256 for signing, and an RSA key for encryption only.
+const KC_KEYS: str = "{\"keys\":[{\"kid\":\"3vP_PiIPb1sGccn276VVdWHFrKOeTVB_Ik1CqoyoZmI\",\"kty\":\"EC\",\"alg\":\"ES256\",\"use\":\"sig\",\"crv\":\"P-256\",\"x\":\"PqB2ahgabWl110c5IxFu40sSP_MJVUIN6fxsIGtDuSE\",\"y\":\"1iL5ilbBW-tTZn26njQISsTLqFb62Zw_7mD2HNtcIys\"},{\"kid\":\"mll9VcgCUBzn8OEH68ifRFkeFSC2-7r2J7ekrx6jWXY\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"n\":\"2ssifs3QNYIol_3ORFp_BGH5aS7gjp35E5jr4NbWkBDlC9hA297A0dt92r2wpFiRC0RWP7YX_pOuYxMqgIIXUbO_-ZFN9jKCfnR_g79etvRF-w1ndxgamN9y8zVgvRsncVaD44ufBskVfz6qKgT910GRpXCWqGTkmnRfD_sCd_vz-QVpTtzK_StLzLoBFaKXeekjM3GdgZALLKCdaeRVuEC7MXWZCyR3HPFwhltvOb6r3fdXXniotHdVrZCe_a_24_1jQPzmbkvJobV99w4RXABd667ExijQR9pG5qw6-Ve3kQZBYzw0iFrj--dOp04lxoa9OJ-p3ae2Fc3r7vHbbQ\",\"e\":\"AQAB\"},{\"kid\":\"UbeZXFZ0nlk7mGgb1LmYQq0XjXev9Ig9FTFWS6uW1qo\",\"kty\":\"RSA\",\"alg\":\"RSA-OAEP\",\"use\":\"enc\",\"n\":\"zdkhDG6KSpdmUeuRpZYlzdn6CjtacbrN7KgNT6q6WprnGGUMIrKMihq5of2ivlGfUcNXwXu0GxbrCNFWSYJO9F01wSXn9eATLykGakL7-EFm7UMw4yJv6o8FlBywVMxdufQW12uKsLVGxtcHQrcqvwPOrN5pXtSy2zXDlnGikeewVJIQ_w95BHFeKLCX1bYuunw0FTx6wgcsyYuI_k6OMIc_72zeUXOnXvD4AMWr8Zbd0HevRIezAqVAfy34Ng8sG6JWPUzTB5OG_xV7PQHIJx6rs40ePCr65h5InIddCVSXRJ2KiZcpIYv1Ts2EIvSHIYf8HWtXhghQlLWShlaPWw\",\"e\":\"AQAB\"}]}"
+const ALICE_SUB: str = "467b3f77-4cbf-4dd2-967f-b9f148b59c03"
+
+fn checked(token: str, keys: str, issuer: str, client: str, nonce: str, at: i64) -> Option<Identity> {
+    (try check_id_token(token, keys, issuer, client, nonce, at)).ok()
+}
+
+fn part(token: str, i: u64) -> str { std.text.split(token, ".")[i].clone() }
+
+fn b64(text: str) -> str { std.enc.base64_str(text, .UrlNoPad) }
+
+fn decoded(token: str, i: u64) -> str { std.text.from_utf8_lossy(std.enc.base64_decode_vec(part(token, i), .UrlNoPad) ?? []) }
+
+/// The realm's keys with only the one named `kid`, marked `use`.
+fn only_key(kid: str, use: str) -> str {
+    let set = std.json.decode<Jwks>(KC_KEYS) ?? Jwks {}
+    let kept: Vec<Jwk> = []
+    for k in set.keys { if k.kid == kid { let c = k.clone(); c.use = use.clone(); kept.push(c) } }
+    std.json.encode<Jwks>(Jwks { keys: kept })
+}
+
+test "an ID token counts only when the provider signed it for us, in time, with our nonce" {
+    let who = checked(RS_TOKEN, KC_KEYS, KC_ISSUER, KC_CLIENT, RS_NONCE, RS_IAT) ?? Identity { issuer: "", subject: "", email: "", email_verified: false, name: "" }
+    assert who.subject == ALICE_SUB
+    assert who.issuer == KC_ISSUER
+    assert who.email == "alice@example.com" && who.email_verified
+    assert checked(ES_TOKEN, KC_KEYS, KC_ISSUER, KC_CLIENT, ES_NONCE, ES_IAT) is .Some(_)
+
+    // Anything changed in what was signed.
+    let claims = decoded(RS_TOKEN, 1)
+    let forged = "${part(RS_TOKEN, 0)}.${b64(claims.replace("alice@example.com", "admin@example.com"))}.${part(RS_TOKEN, 2)}"
+    assert checked(forged, KC_KEYS, KC_ISSUER, KC_CLIENT, RS_NONCE, RS_IAT) is .None
+    let es_forged = "${part(ES_TOKEN, 0)}.${b64(decoded(ES_TOKEN, 1).replace("\"sub\":\"", "\"sub\":\"x"))}.${part(ES_TOKEN, 2)}"
+    assert checked(es_forged, KC_KEYS, KC_ISSUER, KC_CLIENT, ES_NONCE, ES_IAT) is .None
+    // One token's signature on the other's claims.
+    assert checked("${part(ES_TOKEN, 0)}.${part(RS_TOKEN, 1)}.${part(ES_TOKEN, 2)}", KC_KEYS, KC_ISSUER, KC_CLIENT, RS_NONCE, RS_IAT) is .None
+
+    // No signature, and an HMAC keyed with the public RSA modulus, which a verifier that takes
+    // the algorithm from the token would accept.
+    let unsigned = "${b64("{\"alg\":\"none\",\"kid\":\"mll9VcgCUBzn8OEH68ifRFkeFSC2-7r2J7ekrx6jWXY\"}")}.${part(RS_TOKEN, 1)}."
+    assert checked(unsigned, KC_KEYS, KC_ISSUER, KC_CLIENT, RS_NONCE, RS_IAT) is .None
+    let hs_head = b64("{\"alg\":\"HS256\",\"kid\":\"mll9VcgCUBzn8OEH68ifRFkeFSC2-7r2J7ekrx6jWXY\"}")
+    let modulus = std.enc.base64_decode_vec(only_key_n(), .UrlNoPad) ?? []
+    let hs_sig = std.enc.base64_str(std.crypto.hmac_sha256(modulus, "$hs_head.${part(RS_TOKEN, 1)}"), .UrlNoPad)
+    assert checked("$hs_head.${part(RS_TOKEN, 1)}.$hs_sig", KC_KEYS, KC_ISSUER, KC_CLIENT, RS_NONCE, RS_IAT) is .None
+    // An ES256 signature of zeros, which is r = s = 0.
+    let zeros = std.enc.base64_str([0u8; 64], .UrlNoPad)
+    assert checked("${part(ES_TOKEN, 0)}.${part(ES_TOKEN, 1)}.$zeros", KC_KEYS, KC_ISSUER, KC_CLIENT, ES_NONCE, ES_IAT) is .None
+
+    // Signed by the provider, but not for this sign-in.
+    assert checked(RS_TOKEN, KC_KEYS, "https://keycloak.test:8443/realms/other", KC_CLIENT, RS_NONCE, RS_IAT) is .None
+    assert checked(RS_TOKEN, KC_KEYS, KC_ISSUER, "another-app", RS_NONCE, RS_IAT) is .None
+    assert checked(RS_TOKEN, KC_KEYS, KC_ISSUER, KC_CLIENT, ES_NONCE, RS_IAT) is .None
+    assert checked(RS_TOKEN, KC_KEYS, KC_ISSUER, KC_CLIENT, "", RS_IAT) is .None
+
+    // Five minutes to live, and two minutes for clocks that differ.
+    let exp = RS_IAT + 300
+    assert checked(RS_TOKEN, KC_KEYS, KC_ISSUER, KC_CLIENT, RS_NONCE, exp + 120) is .Some(_)
+    assert checked(RS_TOKEN, KC_KEYS, KC_ISSUER, KC_CLIENT, RS_NONCE, exp + 121) is .None
+
+    // The right key, but marked for encryption; or only a key meant for encryption.
+    assert checked(RS_TOKEN, only_key("mll9VcgCUBzn8OEH68ifRFkeFSC2-7r2J7ekrx6jWXY", "sig"), KC_ISSUER, KC_CLIENT, RS_NONCE, RS_IAT) is .Some(_)
+    assert checked(RS_TOKEN, only_key("mll9VcgCUBzn8OEH68ifRFkeFSC2-7r2J7ekrx6jWXY", "enc"), KC_ISSUER, KC_CLIENT, RS_NONCE, RS_IAT) is .None
+    assert checked(RS_TOKEN, only_key("UbeZXFZ0nlk7mGgb1LmYQq0XjXev9Ig9FTFWS6uW1qo", "enc"), KC_ISSUER, KC_CLIENT, RS_NONCE, RS_IAT) is .None
+}
+
+fn only_key_n() -> str {
+    let set = std.json.decode<Jwks>(KC_KEYS) ?? Jwks {}
+    for k in set.keys { if k.kid == "mll9VcgCUBzn8OEH68ifRFkeFSC2-7r2J7ekrx6jWXY" { return k.n.clone() } }
+    ""
+}
+
+test "an ECDSA signature becomes DER with each number minimal and positive" {
+    // r has leading zero bytes and then a high bit; s has its top bit set.
+    let sig: Vec<u8> = [0u8, 0u8, 0x80u8]
+    for i in 3..32u64 { sig.push(i.to_u8()) }
+    sig.push(0xffu8)
+    for i in 33..64u64 { sig.push(i.to_u8()) }
+    let der = der_signature(sig)
+    // SEQUENCE { INTEGER 00 80 03..1f (31 bytes), INTEGER 00 ff 21..3f (33 bytes) }
+    assert der[0] == 0x30u8 && der[1] == (2u64 + 31 + 2 + 33).to_u8()
+    assert der[2] == 2u8 && der[3] == 31u8 && der[4] == 0u8 && der[5] == 0x80u8 && der[6] == 3u8
+    assert der[35] == 2u8 && der[36] == 33u8 && der[37] == 0u8 && der[38] == 0xffu8
+    assert der.len() == 2 + 2 + 31 + 2 + 33
+}
+
+fn someone(issuer: str, subject: str, email: str, verified: bool) -> Identity {
+    Identity { issuer: issuer.clone(), subject: subject.clone(), email: email.clone(), email_verified: verified, name: "" }
+}
+
+fn add_member(id: str, email: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    create_member(boss(), id, id, "editor", [], "a-long-password")?
+    if email.len() > 0 { set_member_email(boss(), id, email)? }
+}
+
+fn email_result(actor: Actor, id: str, email: str) -> str needs { sql.Db } fails { sql.Error } {
+    try { set_member_email(actor, id, email)?; "ok" } catch { Fault.Forbidden { .. } => "forbidden", Fault.Conflict { .. } => "conflict", Fault.Bad { .. } => "bad", _ => "other" }
+}
+
+fn start_result() -> str needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } fails { sql.Error } {
+    try { oidc_start("http://cms.example/admin/sign-in/oidc/callback")?.0 } catch { Fault.Missing => "missing", Fault.Bad { .. } => "bad", _ => "other" }
+}
+
+fn member_or_why(who: Identity) -> str needs { sql.Db } fails { sql.Error } {
+    try { member_for(who)? } catch { Fault.Forbidden { message } => "refused: $message", _ => "refused" }
+}
+
+test "a provider account signs in only as the member whose verified address it has" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let _ = ensure_admin("admin-password-123")?
+            set_member_email(boss(), "admin", "admin@example.com")?
+            add_member("alice", "Alice@Example.com")?
+            add_member("nomail", "")?
+
+            // An unverified address takes over nobody, and says nothing about who is a member.
+            let unverified = member_or_why(someone(KC_ISSUER, "mallory", "admin@example.com", false))?
+            let stranger = member_or_why(someone(KC_ISSUER, "mallory", "nobody@example.com", false))?
+            assert unverified.starts_with("refused: Your provider has not verified") && stranger.starts_with("refused: Your provider has not verified")
+            assert sql"SELECT count(*) FROM members WHERE oidc_subject IS NOT NULL".scalar<i64>()? == 0
+
+            // A verified address links its account, in whatever letter case.
+            assert member_or_why(someone(KC_ISSUER, "alice-sub", "ALICE@example.COM", true))? == "alice"
+            // Another account with the same verified address does not replace it.
+            assert member_or_why(someone(KC_ISSUER, "evil-sub", "alice@example.com", true))?.starts_with("refused")
+            // Once linked, the account counts, not the address: changing it at the provider to
+            // someone else's moves nobody.
+            assert member_or_why(someone(KC_ISSUER, "alice-sub", "admin@example.com", true))? == "alice"
+            // The same subject at another provider is another account.
+            assert member_or_why(someone("https://other.example", "alice-sub", "nobody@example.com", true))?.starts_with("refused")
+            assert member_or_why(someone(KC_ISSUER, "bob-sub", "bob@example.com", true))?.starts_with("refused")
+            assert member_or_why(someone(KC_ISSUER, "no-email", "", true))?.starts_with("refused")
+
+            // A new address unlinks the account; the old one then signs in as nobody.
+            set_member_email(boss(), "alice", "alice@new.example")?
+            assert member_or_why(someone(KC_ISSUER, "alice-sub", "alice@example.com", true))?.starts_with("refused")
+            assert member_or_why(someone(KC_ISSUER, "alice-new", "alice@new.example", true))? == "alice"
+            // Changing only the letter case keeps the link.
+            set_member_email(boss(), "alice", "ALICE@new.example")?
+            assert member_or_why(someone(KC_ISSUER, "alice-new", "x@y.example", true))? == "alice"
+
+            // Only an administrator sets addresses, and one address belongs to one member.
+            assert email_result(editor(["/"]), "eddie", "admin@example.com")? == "forbidden"
+            assert email_result(boss(), "nomail", "Admin@Example.com")? == "conflict"
+            assert email_result(boss(), "nomail", "not an address")? == "bad"
+            let shown = list_members(boss())?.find({ m => m.id == "alice" })
+            assert shown is .Some(m) && m.email == "ALICE@new.example" && m.linked
+        }
+    }
+}
+
+fn discovery_doc(issuer: str) -> str {
+    "{\"issuer\":\"$issuer\",\"authorization_endpoint\":\"$KC_ISSUER/protocol/openid-connect/auth\",\"token_endpoint\":\"$KC_ISSUER/protocol/openid-connect/token\",\"jwks_uri\":\"$KC_ISSUER/protocol/openid-connect/certs\"}"
+}
+
+fn url_param(url: str, name: str) -> str {
+    let at = url.find("?") ?? 0
+    std.url.query_param(url[at + 1..], name) ?? ""
+}
+
+fn finish_or_why(query: str, cookie: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } fails { sql.Error } {
+    try { oidc_finish(query, cookie)? } catch { Fault.Forbidden { message } | Fault.Bad { message } => "refused: $message", Fault.Missing => "refused: off", _ => "refused" }
+}
+
+test "a sign-in finishes once, in the browser that started it, within ten minutes" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let _ = ensure_admin("admin-password-123")?
+            add_member("alice", "alice@example.com")?
+            provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                std.sys.Clock.Test.advance(std.time.seconds(RS_IAT))
+                // Off without settings.
+                assert start_result()? == "missing"
+                assert configure_oidc("http://keycloak.test/realms/sitegore", KC_CLIENT, "s", "Keycloak")?.len() > 0
+                assert configure_oidc(KC_ISSUER, KC_CLIENT, "client-secret-123", "Keycloak")? == ""
+                assert oidc_label()? == .Some("Keycloak")
+
+                http.ClientStubCtrl.on_get("/realms/sitegore/.well-known/openid-configuration", 200, discovery_doc(KC_ISSUER))
+                http.ClientStubCtrl.on_get("/realms/sitegore/protocol/openid-connect/certs", 200, KC_KEYS)
+                http.ClientStubCtrl.on_post("/realms/sitegore/protocol/openid-connect/token", 200, "{\"id_token\":\"$RS_TOKEN\",\"token_type\":\"Bearer\"}")
+                let (location, state) = oidc_start("http://cms.example/admin/sign-in/oidc/callback")?
+                assert location.starts_with("$KC_ISSUER/protocol/openid-connect/auth?")
+                assert url_param(location, "state") == state && url_param(location, "code_challenge_method") == "S256"
+                assert url_param(location, "redirect_uri") == "http://cms.example/admin/sign-in/oidc/callback"
+                assert url_param(location, "nonce").len() == 64
+                // The provider signed the fixture for a nonce of its own sign-in.
+                let _ = sql"UPDATE oidc_logins SET nonce = $RS_NONCE".exec()?
+                let back = "code=the-code&state=$state"
+
+                assert finish_or_why(back, "")?.starts_with("refused")
+                assert finish_or_why(back, random_hex(32))?.starts_with("refused")
+                let session = finish_or_why(back, state)?
+                assert !session.starts_with("refused")
+                assert sql"SELECT member_id FROM sessions WHERE token = ${sha256_hex(session)}".scalar<str>()? == "alice"
+                // The code went with the verifier whose hash the provider was given.
+                let sent = http.ClientStubCtrl.requests()
+                let .Text { data: form } = sent[sent.len() - 2].body else { assert false; return }
+                let verifier = std.url.query_param(form, "code_verifier") ?? ""
+                assert std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) == url_param(location, "code_challenge")
+                assert (std.url.query_param(form, "client_secret") ?? "") == "client-secret-123"
+                assert (std.url.query_param(form, "redirect_uri") ?? "") == "http://cms.example/admin/sign-in/oidc/callback"
+                // Used once.
+                assert finish_or_why(back, state)?.starts_with("refused")
+
+                // The token's nonce must be this sign-in's.
+                let (_, other) = oidc_start("http://cms.example/admin/sign-in/oidc/callback")?
+                assert finish_or_why("code=c&state=$other", other)?.contains("not valid")
+
+                // Ten minutes at the provider is the limit.
+                let (_, slow) = oidc_start("http://cms.example/admin/sign-in/oidc/callback")?
+                let _ = sql"UPDATE oidc_logins SET nonce = $RS_NONCE".exec()?
+                std.sys.Clock.Test.advance(std.time.seconds(601))
+                assert finish_or_why("code=c&state=$slow", slow)?.contains("too long")
+
+                // A provider that names another issuer is refused before anyone is sent there.
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on_get("/realms/sitegore/.well-known/openid-configuration", 200, discovery_doc("https://evil.example"))
+                assert start_result()? == "bad"
+
+                // Without settings it is off again.
+                assert configure_oidc("", "", "", "")? == ""
+                assert oidc_label()? is .None
+            }
+        }
+    }
+}

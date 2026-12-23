@@ -72,17 +72,19 @@ fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
         let reach = if m.role == "editor" { if paths.len() == 0 { "No paths yet" } else { std.text.join(paths, ", ") } } else { "" }
         rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a><span class=\"chip\">${m.role}</span><span class=\"meta\">$reach</span></li>")
     }
+    let email_field = member_email_input(oidc_label()?, "", false)
     screen(ctx, "Members", "/admin/members", false, kit.html"""
         <header class="head"><h1>Members</h1></header><ul class="lines">$rows</ul>
         <details class="box"><summary>Add a member</summary><form class="narrow" method="post" action="/admin/members">${token(ctx)}
         <div class="two"><label class="field"><span>Username</span><input name="id" autocapitalize="none" autocomplete="off" required></label><label class="field"><span>Name</span><input name="name" autocomplete="off"></label></div>
-        ${role_inputs("editor")}${paths_input([])}<label class="field"><span>First password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. They can change it under their name.</small></label>
+        $email_field${role_inputs("editor")}${paths_input([])}<label class="field"><span>First password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. They can change it under their name.</small></label>
         <button class="primary">Add member</button></form></details>
         """)
 }
 
 fn create_member_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     create_member(ctx.actor, f.get("id").trim(), f.get("name"), f.get("role"), f.lines("paths"), f.get("password"))?
+    if f.get("email").trim().len() > 0 { set_member_email(ctx.actor, f.get("id").trim(), f.get("email"))? }
     redirect("/admin/members?done=created")
 }
 
@@ -92,7 +94,7 @@ fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sq
     let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
     screen(ctx, m.name, "/admin/members", false, kit.html"""
         <header class="head"><a class="back" href="/admin/members" aria-label="All members">${icon("back")}</a><h1>${m.name}</h1><span class="meta">${m.id}</span></header>
-        <form class="narrow" method="post">${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${role_inputs(m.role)}${paths_input(paths)}
+        <form class="narrow" method="post">${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, m.email, m.linked)}${role_inputs(m.role)}${paths_input(paths)}
         <div class="row"><button name="do" value="save" class="primary">Save</button>$remove</div></form>
         <form class="narrow box" method="post">${token(ctx)}<h2>Set a new password</h2><label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>This signs them out everywhere.</small></label>
         <button name="do" value="password">Set password</button></form>
@@ -110,7 +112,15 @@ fn member_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db, st
         return redirect("/admin/members?done=password")
     }
     update_member(ctx.actor, id, f.get("name"), f.get("role"), f.lines("paths"))?
+    if f.has("email") { set_member_email(ctx.actor, id, f.get("email"))? }
     redirect("/admin/members?done=saved")
+}
+
+/// The address a member signs in with through the provider; nothing without one.
+priv fn member_email_input(provider: Option<str>, email: str, linked: bool) -> kit.html.Html {
+    let .Some(label) = provider else { return kit.html"" }
+    let note = if linked { "Linked to their account at $label. A new address unlinks it." } else { "They can sign in with $label once it has verified this address." }
+    kit.html"<label class=\"field\"><span>Email</span><input type=\"email\" name=\"email\" value=\"$email\" autocomplete=\"off\"><small>$note</small></label>"
 }
 
 /// A key or signing secret that is shown once, right after it was made.

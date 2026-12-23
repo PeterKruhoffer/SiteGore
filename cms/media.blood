@@ -134,15 +134,17 @@ pub const READ_SLICE: i64 = 64 * 1024
 
 /// Answers file downloads and uploads on threads of their own. A process answers every other
 /// request on one thread, so a 10 MB file read in 160 queries, or written in one, held up everything
-/// else it was answering. An upload runs the same transaction as any other change.
+/// else it was answering. An upload runs the same transaction as any other change. Signing in
+/// through a provider runs here too, as it waits for the provider.
 pub layer FileRequests(pool: sql.pg.Pool): http.WorkerHandler
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client }
 {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let pattern: str = (req.route_pattern() ?? "").to_owned()
         let res = try {
             provide { sql.pg.Pooled(pool) } {
-                if pattern.starts_with("/api/") { api(req, pattern)? } else if req.method() == .Post { change(req, pattern)? } else { serve_media(req.param(0) ?? "")? }
+                if pattern.starts_with(OIDC_PATH) { oidc_route(req, pattern)? }
+                else if pattern.starts_with("/api/") { api(req, pattern)? } else if req.method() == .Post { change(req, pattern)? } else { serve_media(req.param(0) ?? "")? }
             }
         } catch {
             // As in [[Cms]]'s `handle`.

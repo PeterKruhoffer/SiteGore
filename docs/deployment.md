@@ -49,6 +49,22 @@ Each worker answers requests on one thread, and stores and reads media files on 
 
 More workers than CPU cores gain nothing. Set `SITEGORE_WORKERS=1` on a machine with one core.
 
+## Sign in through a provider
+
+Members can also sign in through an OpenID Connect provider, such as Google Workspace, Microsoft Entra or Keycloak. Without these settings nothing changes. With them, the sign-in page gets a button, and signing in with a password keeps working.
+
+| Variable | What it is |
+| --- | --- |
+| `SITEGORE_OIDC_ISSUER` | The provider's issuer, an `https://` address. Google: `https://accounts.google.com`. Entra: `https://login.microsoftonline.com/<tenant id>/v2.0`. Keycloak: `https://<host>/realms/<realm>`. |
+| `SITEGORE_OIDC_CLIENT_ID`, `SITEGORE_OIDC_CLIENT_SECRET` | The app you register at the provider, a confidential web app. |
+| `SITEGORE_OIDC_LABEL` | The button says "Sign in with" this, such as `Google`. |
+
+Register `https://<your CMS>/admin/sign-in/oidc/callback` as the app's redirect address, exactly. The CMS asks for `openid email profile`.
+
+Only members can sign in this way. An administrator gives a member an email address on their page under Members. The first time someone signs in, the provider's account is linked to the member with that address, but only when the provider says it has verified the address (`email_verified`, or `xms_edov` from Entra, which you add as an optional claim). After that the account signs in as that member whatever its address becomes, and no other account can link to the member. Giving the member a new address unlinks the account.
+
+The sign-in uses the authorization code flow with PKCE, `state` and `nonce`. The state is also kept in a cookie, so a sign-in started in one browser cannot be finished in another, and each one can be finished once, within ten minutes. The ID token comes straight from the provider over TLS, and the CMS still checks its RS256 or ES256 signature against the provider's published keys, its issuer, audience, expiry and nonce. The CMS reads the provider's settings and keys at each sign-in, so a provider that changes its keys needs no restart. A sign-in waits for the provider on the threads that store files, not on the thread that answers other requests.
+
 ## Deploy to Railway
 
 `.railway/railway.ts` declares three things in a Railway project: a `Postgres` database (Railway's `postgres-ssl:18`), the `sitegore` CMS service and the `site` service. Both services build the root `Dockerfile`; the site's start command is `site`. Both listen on port 8080 and use `/health` as Railway's health check.

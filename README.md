@@ -42,6 +42,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 - **Pages** in a tree of paths, with templates, regions and components. Components can hold other components, up to five levels deep. Drafts save while you type, with undo. Moving a page moves the pages below it, and old addresses can redirect.
 - **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site. One component can go offline at once without publishing the rest of the draft.
 - **Editing on the page**: the draft shows in your own site inside the editor. Click a text and type, format rich text, and move, add, duplicate, hide or remove components there. The form beside it stays in step.
+- **Single sign-on**, optional, through an OpenID Connect provider such as Google Workspace, Microsoft Entra or Keycloak, for members an administrator has added. See [Sign in through a provider](docs/deployment.md#sign-in-through-a-provider).
 - **Review**: editors work under the paths they are given and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
 - **Deleted** pages and shared content can be restored for 30 days.
 - **History** of every published version, compared with the draft, and restored into it.
@@ -87,7 +88,7 @@ Paste `https://<your CMS>/mcp` into an app that supports MCP and sign-in. It ope
 
 ## Know before you rely on it
 
-- Blood's cryptography, including TLS and the Argon2id behind passwords, has had no outside audit.
+- Blood's cryptography, including TLS, the Argon2id behind passwords and the RSA and ECDSA checks of a provider's ID tokens, has had no outside audit. Blood's TLS speaks TLS 1.3 only, so a provider that offers only TLS 1.2 cannot be used.
 - A runtime error in Blood, such as an integer overflow, ends the process instead of one request. The CMS serves from several worker processes and starts one again when it stops, so such a bug fails the requests that worker holds, not the CMS. See [Workers](docs/deployment.md#workers).
 - SiteGore builds with a copy of Blood's HTTP package that accepts up to 100 header lines and 32 KiB of headers per request, instead of 32 lines and 8 KiB. See `vendor/http/PATCHES.md`.
 - Blood's PostgreSQL client connects over IPv4 only and refuses a certificate it cannot verify, hence `sslmode=disable` on private networks.

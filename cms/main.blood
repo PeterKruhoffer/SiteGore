@@ -11,6 +11,10 @@ struct Config {
     assets: str,
     demo: bool,
     workers: u64,
+    oidc_issuer: str,
+    oidc_client_id: str,
+    oidc_client_secret: str,
+    oidc_label: str,
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -28,6 +32,10 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         assets: env("SITEGORE_ASSETS", "cms/assets"),
         demo: env("SITEGORE_DEMO", "") == "true",
         workers: std.num.max<u64>(1, std.num.parse_u64(env("SITEGORE_WORKERS", "4")) ?? 4),
+        oidc_issuer: env("SITEGORE_OIDC_ISSUER", ""),
+        oidc_client_id: env("SITEGORE_OIDC_CLIENT_ID", ""),
+        oidc_client_secret: env("SITEGORE_OIDC_CLIENT_SECRET", ""),
+        oidc_label: env("SITEGORE_OIDC_LABEL", ""),
     }
 }
 
@@ -51,7 +59,7 @@ fn prepare(config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random 
         store_key("environment", "SITEGORE_API_KEY", config.api_key, "environment")?
     }
     if config.preview_url.len() > 0 { set_setting("preview_url", config.preview_url)? }
-    ""
+    configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
 }
 
 /// Publishes scheduled pages, expires others and sends webhooks, every few seconds, on its own

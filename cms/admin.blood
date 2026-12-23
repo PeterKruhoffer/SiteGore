@@ -218,11 +218,15 @@ fn login(req: http.Request, post: bool) -> http.Response needs { sql.Db, std.sys
         }
     }
     let warn = kit.html.when(problem.len() > 0, kit.html"<p class=\"warn\" role=\"alert\">$problem</p>")
+    let provider = match oidc_label()? {
+        .Some(label) => kit.html"<p class=\"or\">or</p><a class=\"button\" href=\"$OIDC_PATH\">Sign in with $label</a>",
+        .None => kit.html"",
+    }
     bare("Sign in", kit.html"""
         <form class="card-box login" method="post" action="/admin/login"><svg class="drop" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z"/></svg>
         <h1>Sign in to SiteGore</h1>$warn
         <label class="field"><span>Username</span><input name="username" value="$username" autocomplete="username" autocapitalize="none" required autofocus></label>
         <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" required></label>
-        <button class="primary">Sign in</button></form>
+        <button class="primary">Sign in</button>$provider</form>
         """, if problem.len() > 0 { 401 } else { 200 })
 }
