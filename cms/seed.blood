@@ -1,0 +1,64 @@
+/// Starter content for an empty database: definitions to build with and a Home draft.
+namespace sitegore
+
+fn text_field(name: str, label: str, kind: Kind, required: bool = false) -> Field {
+    Field { name: name.clone(), label: label.clone(), kind, required }
+}
+
+/// A one-paragraph rich-text value.
+fn rich(text: str) -> str {
+    let run = std.json.object()
+    run.push("type", std.json.Value.Str("text"))
+    run.push("text", std.json.Value.Str(text.clone()))
+    let head = r#"{"type":"doc","content":[{"type":"paragraph","content":["#
+    "$head${run.finish().encode()}]}]}"
+}
+
+fn values(pairs: [(str, str)]) -> std.json.Value {
+    let out = std.json.object()
+    for p in pairs { out.push(p.0, std.json.Value.Str(p.1.clone())) }
+    out.finish()
+}
+
+pub fn starter_types() -> Vec<ComponentType> {
+    [
+        ComponentType { id: "hero", name: "Hero", description: "A large opening with a title, a short text and a button", renderer: "hero", fields: [
+            text_field("eyebrow", "Eyebrow", .Text), text_field("title", "Title", .Text, true), text_field("body", "Body", .Richtext),
+            text_field("button_label", "Button label", .Text), text_field("button_url", "Button link", .Url), text_field("image", "Image", .Media),
+        ] },
+        ComponentType { id: "text", name: "Text", description: "A heading and body text", renderer: "text", fields: [
+            text_field("title", "Title", .Text), text_field("body", "Body", .Richtext, true), text_field("image", "Image", .Media),
+        ] },
+        ComponentType { id: "callout", name: "Callout", description: "A highlighted message with a button", renderer: "callout", fields: [
+            text_field("title", "Title", .Text, true), text_field("body", "Body", .Richtext),
+            text_field("button_label", "Button label", .Text), text_field("button_url", "Button link", .Url),
+        ] },
+        ComponentType { id: "cards", name: "Cards", description: "A row of cards, each with a title and an optional link", renderer: "cards", fields: [
+            text_field("title", "Title", .Text),
+            Field { name: "cards", label: "Cards", kind: .Group, fields: [
+                text_field("title", "Title", .Text, true), text_field("body", "Body", .Textarea), text_field("link", "Link", .Page),
+            ] },
+        ] },
+    ]
+}
+
+pub fn seed() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if setting("preview_secret")?.len() == 0 { set_setting("preview_secret", random_hex(32))? }
+    if sql"SELECT count(*) FROM definitions".scalar<i64>()? > 0 { return }
+    let types = starter_types()
+    for t in types { put_definition<ComponentType>(COMPONENT_TYPE, t.id, t)? }
+    put_definition<Template>(TEMPLATE, "standard", Template {
+        id: "standard", name: "Standard page", description: "Any mix of components",
+        regions: [Region { name: "main", allowed_component_types: [t.id.clone() for t in types], max_components: 30 }],
+        fields: [text_field("nav_title", "Menu title", .Text), text_field("hide_in_menu", "Hide in the menu", .Boolean), text_field("order", "Menu order", .Number)],
+    })?
+    let home = Page {
+        id: "home", title: "Home", slug: "/", template_id: "standard", fields: empty_fields(), revision: 1,
+        components: [
+            Component { id: "welcome-hero", type_id: "hero", slot: "main", fields: values([
+                ("eyebrow", "Welcome"), ("title", "Build your site"), ("body", rich("Edit this page in the admin, then publish it.")),
+            ]) },
+        ],
+    }
+    store_page(Actor { id: "sitegore", name: "SiteGore", role: .Admin, paths: [] }, home)?
+}

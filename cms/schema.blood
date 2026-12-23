@@ -1,0 +1,62 @@
+/// The database: every table, as migrations that run once each at startup.
+namespace sitegore
+
+const TABLES: str = """
+    CREATE TABLE cms_lock(id INT PRIMARY KEY);
+    INSERT INTO cms_lock VALUES (1);
+    CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE definitions(kind TEXT NOT NULL, id TEXT NOT NULL, doc TEXT NOT NULL, PRIMARY KEY (kind, id));
+    CREATE TABLE pages(
+        id TEXT PRIMARY KEY, slug TEXT NOT NULL, title TEXT NOT NULL, template_id TEXT NOT NULL, doc TEXT NOT NULL,
+        revision BIGINT NOT NULL, published_revision BIGINT, updated_at BIGINT NOT NULL, updated_by TEXT NOT NULL,
+        CONSTRAINT pages_slug UNIQUE (slug) DEFERRABLE INITIALLY DEFERRED);
+    CREATE TABLE snapshots(
+        page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+        doc TEXT NOT NULL, summary TEXT NOT NULL, revision BIGINT NOT NULL, published_at BIGINT NOT NULL,
+        published_by TEXT NOT NULL, unpublish_at BIGINT, unpublish_by TEXT);
+    CREATE TABLE live_aliases(path TEXT PRIMARY KEY, page_id TEXT NOT NULL REFERENCES snapshots(page_id) ON DELETE CASCADE);
+    CREATE TABLE schedules(
+        page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, doc TEXT NOT NULL, revision BIGINT NOT NULL,
+        publish_at BIGINT NOT NULL, unpublish_at BIGINT, by_member TEXT NOT NULL, error TEXT NOT NULL DEFAULT '');
+    CREATE TABLE reviews(
+        page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, submission_id TEXT NOT NULL, doc TEXT NOT NULL,
+        revision BIGINT NOT NULL, status TEXT NOT NULL, submitted_by TEXT NOT NULL, submitted_at BIGINT NOT NULL,
+        feedback TEXT NOT NULL DEFAULT '', reviewed_by TEXT, publish_at BIGINT, unpublish_at BIGINT);
+    CREATE TABLE history(
+        id BIGSERIAL PRIMARY KEY, page_id TEXT REFERENCES pages(id) ON DELETE CASCADE, item_id TEXT, event TEXT NOT NULL,
+        revision BIGINT NOT NULL, title TEXT NOT NULL, slug TEXT NOT NULL, by_member TEXT NOT NULL, at BIGINT NOT NULL,
+        note TEXT NOT NULL DEFAULT '', doc TEXT);
+    CREATE INDEX history_page ON history(page_id, id DESC);
+    CREATE INDEX history_item ON history(item_id, id DESC);
+    CREATE TABLE items(
+        id TEXT PRIMARY KEY, type_id TEXT NOT NULL, name TEXT NOT NULL, doc TEXT NOT NULL, revision BIGINT NOT NULL,
+        published_revision BIGINT, updated_at BIGINT NOT NULL, updated_by TEXT NOT NULL);
+    CREATE TABLE live_items(
+        item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, type_id TEXT NOT NULL, doc TEXT NOT NULL);
+    CREATE TABLE media(
+        id TEXT PRIMARY KEY, filename TEXT NOT NULL, content_type TEXT NOT NULL, size BIGINT NOT NULL,
+        alt TEXT NOT NULL DEFAULT '', folder TEXT NOT NULL DEFAULT '', uploaded_by TEXT NOT NULL, created_at BIGINT NOT NULL);
+    CREATE TABLE media_bytes(media_id TEXT PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE, bytes BYTEA NOT NULL);
+    CREATE TABLE members(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, paths TEXT NOT NULL DEFAULT '[]',
+        password TEXT NOT NULL, created_at BIGINT NOT NULL);
+    CREATE TABLE sessions(
+        token TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, csrf TEXT NOT NULL,
+        expires_at BIGINT NOT NULL);
+    CREATE TABLE login_failures(username TEXT NOT NULL, at BIGINT NOT NULL);
+    CREATE INDEX login_failures_username ON login_failures(username);
+    CREATE TABLE api_keys(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, hint TEXT NOT NULL, created_by TEXT NOT NULL,
+        created_at BIGINT NOT NULL, last_used_at BIGINT);
+    CREATE TABLE webhooks(
+        id TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT NOT NULL, created_at BIGINT NOT NULL);
+    CREATE TABLE deliveries(
+        id BIGSERIAL PRIMARY KEY, webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE, event_id TEXT NOT NULL,
+        event TEXT NOT NULL, payload TEXT NOT NULL, created_at BIGINT NOT NULL, attempts BIGINT NOT NULL DEFAULT 0,
+        next_at BIGINT, delivered_at BIGINT, error TEXT NOT NULL DEFAULT '');
+    CREATE INDEX deliveries_due ON deliveries(next_at) WHERE next_at IS NOT NULL;
+    """
+
+pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.migrate([sql.Migration { version: 1, name: "tables", up: TABLES }])?
+}

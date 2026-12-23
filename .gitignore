@@ -1,0 +1,6 @@
+.blood/
+.amp/in/
+.amp/portals/
+/build/
+*.log
+.env

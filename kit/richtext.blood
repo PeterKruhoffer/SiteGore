@@ -1,0 +1,131 @@
+/// Rich text: ProseMirror JSON, as Tiptap and BaddieCore write it, turned into HTML.
+namespace sitegore.kit
+
+/// How deep rich text may nest, for readers and writers alike.
+pub const MAX_RICH_DEPTH: u64 = 20
+
+/// `value` as HTML with all text escaped. Links under `/media/` get `cms_url` in front, because
+/// the CMS serves those files. A value that is not a rich-text document shows as plain paragraphs.
+pub fn rich_text_html(value: str, cms_url: str) -> http.SafeHtml {
+    let out = http.HtmlBuf.new()
+    if value.starts_with("{") {
+        let doc = std.json.Value.parse(value) ?? std.json.Value.Null
+        push_children(mut out, doc, cms_url, 0)
+    } else {
+        for line in value.lines() {
+            if line.trim().len() > 0 { out.elem("p", [], line) }
+        }
+    }
+    out.finish()
+}
+
+/// `value` as one line of plain text, for excerpts and search.
+pub fn rich_text_plain(value: str) -> str {
+    if !value.starts_with("{") { return value.clone() }
+    let out = ""
+    let doc = std.json.Value.parse(value) ?? std.json.Value.Null
+    push_plain(mut out, doc, 0)
+    out.trim()
+}
+
+/// A link target that is safe to put in `href`: a site path, an anchor, or an http(s) or mail address.
+pub fn is_safe_url(url: str) -> bool {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == '\\' { return false }
+    }
+    if url.starts_with("/") { return !url.starts_with("//") }
+    if url.starts_with("#") { return true }
+    let lower = std.text.lower(url)
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("tel:")
+}
+
+pub fn type_of(node: std.json.Value) -> view str {
+    if node.get_view("type") is .Some(t) {
+        if t.as_str_view() is .Some(name) { return name }
+    }
+    ""
+}
+
+priv fn push_children(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, depth: u64) {
+    if depth > MAX_RICH_DEPTH { return }
+    if node.get_view("content") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { push_node(mut out, child, cms_url, depth + 1) }
+        }
+    }
+}
+
+priv fn push_node(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, depth: u64) {
+    let kind = type_of(node)
+    if kind == "text" {
+        push_text(mut out, node, cms_url)
+        return
+    }
+    if kind == "hardBreak" {
+        out.raw("<br>")
+        return
+    }
+    let tag = if kind == "paragraph" { "p" }
+        else if kind == "heading" { if heading_level(node) == 3 { "h3" } else { "h2" } }
+        else if kind == "bulletList" { "ul" }
+        else if kind == "orderedList" { "ol" }
+        else if kind == "listItem" { "li" }
+        else if kind == "blockquote" { "blockquote" }
+        else { return }
+    out.open(tag, [])
+    push_children(mut out, node, cms_url, depth)
+    out.close(tag)
+}
+
+pub fn heading_level(node: std.json.Value) -> i64 {
+    if node.get_view("attrs") is .Some(attrs) {
+        if attrs.get_view("level") is .Some(level) { return level.as_i64() ?? 2 }
+    }
+    2
+}
+
+pub fn mark_href(mark: std.json.Value) -> str {
+    if mark.get_view("attrs") is .Some(attrs) {
+        if attrs.get_view("href") is .Some(href) { return href.as_str() ?? "" }
+    }
+    ""
+}
+
+priv fn push_text(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str) {
+    let opened: Vec<str> = []
+    if node.get_view("marks") is .Some(marks) {
+        for i in 0..marks.len() {
+            let .Some(mark) = marks.at_view(i) else { break }
+            let kind = type_of(mark)
+            if kind == "link" {
+                let href = mark_href(mark)
+                if !is_safe_url(href) { continue }
+                out.open("a", [("href", if href.starts_with("/media/") { "$cms_url$href" } else { href })])
+                opened.push("a")
+                continue
+            }
+            let tag = if kind == "bold" { "strong" }
+                else if kind == "italic" { "em" }
+                else if kind == "underline" { "u" }
+                else if kind == "strike" { "s" }
+                else { continue }
+            out.open(tag, [])
+            opened.push(tag.clone())
+        }
+    }
+    if node.get_view("text") is .Some(text) { out.text(text.as_str() ?? "") }
+    opened.reverse()
+    for tag in opened { out.close(tag) }
+}
+
+priv fn push_plain(mut out: str, node: std.json.Value, depth: u64) {
+    if depth > MAX_RICH_DEPTH { return }
+    if node.get_view("text") is .Some(text) { out.push(text.as_str() ?? "") }
+    if node.get_view("content") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { push_plain(mut out, child, depth + 1) }
+        }
+        out.push(" ")
+    }
+}

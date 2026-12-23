@@ -1,0 +1,62 @@
+/// Reads content the way sites get it: snapshots, with links and shared items resolved as they
+/// are live right now.
+namespace sitegore
+
+pub fn live_links(ids: Vec<str>) -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 { return [] }
+    sql"SELECT page_id AS id, slug, title FROM snapshots WHERE page_id IN ${sql.list(ids)} ORDER BY page_id".query_as<PageLink>()?
+}
+
+/// The pages that items link to.
+priv fn add_item_pages(items: Vec<PublishedItem>, mut into: Refs) {
+    for item in items { collect_refs(item.definitions, item.fields, mut into) }
+}
+
+pub fn content_of(snap: Snapshot, drafts: bool) -> Content needs { sql.Db } fails { sql.Error, Fault } {
+    let refs = page_refs(snap.page, snap.template, snap.component_types)
+    let items = resolve_items(refs.items, drafts)?
+    add_item_pages(items, mut refs)
+    Content {
+        page: snap.page.clone(), template: snap.template.clone(), component_types: snap.component_types.clone(),
+        media: snap.media.clone(), links: live_links(refs.pages)?, items,
+    }
+}
+
+pub fn live_content(slug: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(doc) = sql"SELECT doc FROM snapshots WHERE slug = $slug".scalar_opt<str>()? else { return .None }
+    .Some(content_of(from_doc<Snapshot>(doc)?, false)?)
+}
+
+/// Where a live alias leads.
+pub fn alias_target(path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT s.slug FROM live_aliases a JOIN snapshots s ON s.page_id = a.page_id WHERE a.path = $path".scalar_opt<str>()?
+}
+
+/// The saved draft of a page as it would look live, gaps included. With `drafts`, so are its items.
+pub fn draft_content(id: str, drafts: bool) -> Content needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
+    content_of(snapshot_unchecked(from_doc<Page>(doc)?, known()?)?, drafts)?
+}
+
+/// A preview token names one page and expires. It reads nothing without an API key next to it.
+/// An editing token also shows item drafts.
+pub fn preview_token(page_id: str, editing: bool) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let head = "${if editing { "edit" } else { "view" }}.${now() + 3600}.$page_id"
+    "$head.${preview_signature(head)?}"
+}
+
+priv fn preview_signature(head: str) -> str needs { sql.Db } fails { sql.Error } {
+    let key = setting("preview_secret")?
+    std.enc.hex_str(std.crypto.hmac_sha256(key, head))
+}
+
+pub struct Preview { page_id: str, editing: bool }
+
+pub fn read_preview_token(token: str) -> Option<Preview> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let parts = std.text.split(token, ".")
+    if parts.len() != 4 { return .None }
+    let expected = preview_signature("${parts[0]}.${parts[1]}.${parts[2]}")?
+    if !std.crypto.ct_eq(expected, parts[3]) { return .None }
+    if (std.num.parse_i64(parts[1]) ?? 0) < now() { return .None }
+    .Some(Preview { page_id: parts[2].clone(), editing: parts[0] == "edit" })
+}

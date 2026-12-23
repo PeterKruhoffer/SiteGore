@@ -1,0 +1,16 @@
+namespace sitegore.kit
+
+test "rich text renders marks, lists and links, and escapes text" {
+    let doc = r#"{"type":"doc","content":[{"type":"heading","attrs":{"level":3},"content":[{"type":"text","text":"A < B"}]},{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"one","marks":[{"type":"bold"},{"type":"link","attrs":{"href":"/media/x/a.pdf"}}]}]}]}]}]}"#
+    assert rich_text_html(doc, "https://cms.example").as_str() == r#"<h3>A &lt; B</h3><ul><li><p><strong><a href="https://cms.example/media/x/a.pdf">one</a></strong></p></li></ul>"#
+}
+
+test "unsafe links keep their text and lose the link" {
+    let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"link","attrs":{"href":"javascript:alert(1)"}}]}]}]}"#
+    assert rich_text_html(doc, "").as_str() == "<p>x</p>"
+    assert !is_safe_url("//evil.example") && !is_safe_url("java\nscript:x") && is_safe_url("/about#team")
+}
+
+test "plain values become paragraphs" {
+    assert rich_text_html("one\n\ntwo <b>", "").as_str() == "<p>one</p><p>two &lt;b&gt;</p>"
+}

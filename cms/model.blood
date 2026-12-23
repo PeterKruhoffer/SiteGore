@@ -1,0 +1,223 @@
+/// The content model: definitions, drafts and published content, with BaddieCore's JSON shapes.
+namespace sitegore
+
+/// Why a request could not be carried out, in words for the person who made it.
+@derive(Eq, Show)
+pub enum Fault {
+    Bad { message: str },
+    Missing,
+    Forbidden { message: str },
+    Conflict { message: str },
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Kind { Text, Textarea, Url, Richtext, Media, File, Boolean, Number, Date, Select, Page, Group, Item, Items }
+
+pub const KINDS: [Kind; 14] = [.Text, .Textarea, .Richtext, .Url, .Media, .File, .Boolean, .Number, .Date, .Select, .Page, .Item, .Items, .Group]
+
+@derive(Eq, std.Json)
+pub struct Choice {
+    value: str,
+    label: str,
+}
+
+@derive(Eq, std.Json)
+pub struct Field {
+    name: str,
+    label: str,
+    kind: Kind,
+    required: bool = false,
+    @std.Json(omit_empty: true) options: Vec<Choice> = [],
+    @std.Json(omit_empty: true) fields: Vec<Field> = [],
+    @std.Json(omit_empty: true) item_types: Vec<str> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct ComponentType {
+    id: str,
+    name: str,
+    description: str = "",
+    renderer: str = "external",
+    fields: Vec<Field> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct Region {
+    name: str,
+    allowed_component_types: Vec<str> = [],
+    max_components: u64 = 20,
+}
+
+@derive(Eq, std.Json)
+pub struct Template {
+    id: str,
+    name: str,
+    description: str = "",
+    regions: Vec<Region> = [],
+    fields: Vec<Field> = [],
+}
+
+@derive(Eq, std.Json)
+pub struct ItemType {
+    id: str,
+    name: str,
+    description: str = "",
+    fields: Vec<Field> = [],
+}
+
+/// `fields` holds one value per field name, shaped by the field's [[Kind]].
+@derive(Eq, std.Json)
+pub struct Component {
+    id: str,
+    type_id: str,
+    @std.Json(rename: "region") slot: str,
+    fields: std.json.Value,
+    hidden: bool = false,
+}
+
+@derive(Eq, std.Json)
+pub struct Seo {
+    title: str = "",
+    description: str = "",
+    image: Option<str> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Page {
+    id: str,
+    title: str,
+    slug: str,
+    aliases: Vec<str> = [],
+    template_id: str,
+    components: Vec<Component> = [],
+    seo: Seo = Seo {},
+    fields: std.json.Value,
+    revision: i64,
+    published_revision: Option<i64> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Item {
+    id: str,
+    type_id: str,
+    name: str,
+    fields: std.json.Value,
+    revision: i64,
+    published_revision: Option<i64> = .None,
+}
+
+@derive(Eq, std.Json, sql.Row)
+pub struct Media {
+    id: str,
+    filename: str,
+    content_type: str,
+    size: i64,
+    alt: str,
+    folder: str = "",
+    uploaded_by: str,
+    created_at: i64,
+}
+
+@derive(Eq, std.Json, sql.Row)
+pub struct PageLink {
+    id: str,
+    slug: str,
+    title: str,
+}
+
+/// What a publication stores: the page with the definitions and media it had then.
+@derive(std.Json)
+pub struct Snapshot {
+    page: Page,
+    template: Template,
+    component_types: Vec<ComponentType> = [],
+    media: Vec<Media> = [],
+}
+
+@derive(std.Json)
+pub struct ItemSnapshot {
+    item: Item,
+    item_type: ItemType,
+    media: Vec<Media> = [],
+}
+
+/// An item as sites get it. `unpublished` marks a draft in an editing preview.
+@derive(std.Json)
+pub struct PublishedItem {
+    id: str,
+    type_id: str,
+    name: str,
+    fields: std.json.Value,
+    revision: i64,
+    definitions: Vec<Field> = [],
+    media: Vec<Media> = [],
+    unpublished: bool = false,
+}
+
+/// What a site renders: a snapshot plus the links and items that are live right now.
+@derive(std.Json)
+pub struct Content {
+    page: Page,
+    template: Template,
+    component_types: Vec<ComponentType> = [],
+    media: Vec<Media> = [],
+    links: Vec<PageLink> = [],
+    items: Vec<PublishedItem> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role { Admin, Reviewer, Editor }
+
+/// The signed-in member and what they may touch.
+pub struct Actor {
+    id: str,
+    name: str,
+    role: Role,
+    paths: Vec<str>,
+}
+
+pub fn Role.parse(raw: str) -> Role {
+    if raw == "admin" { .Admin } else if raw == "reviewer" { .Reviewer } else { .Editor }
+}
+
+pub fn Role.id(r: Role) -> str {
+    match r {
+        .Admin => "admin",
+        .Reviewer => "reviewer",
+        .Editor => "editor",
+    }
+}
+
+pub fn Actor.is_admin(a: Actor) -> bool { a.role == .Admin }
+
+/// Administrators and reviewers decide what goes live.
+pub fn Actor.can_publish(a: Actor) -> bool { a.role != .Editor }
+
+pub fn Actor.can_edit(a: Actor, path: str) -> bool {
+    if a.role != .Editor { return true }
+    for grant in a.paths {
+        if is_within(path, grant) { return true }
+    }
+    false
+}
+
+/// Whether `path` is `root` or below it, by whole segments.
+pub fn is_within(path: str, root: str) -> bool {
+    root == "/" || path == root || path.starts_with("$root/")
+}
+
+pub fn parent_path(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { end = i }
+    }
+    if end == 0 { "/" } else { path[0..end].clone() }
+}
+
+pub fn empty_fields() -> std.json.Value { std.json.object().finish() }
+
+/// A stored document as `T`. The CMS wrote it, so a failure means the database was changed by hand.
+pub fn from_doc<T: std.Json>(doc: str) -> T fails { Fault } {
+    std.json.decode<T>(doc) catch { bad => fail Fault.Bad { message: "stored content is damaged: ${bad.format()}" } }
+}

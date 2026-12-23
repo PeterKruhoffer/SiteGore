@@ -1,0 +1,156 @@
+/// Members, passwords and sessions.
+namespace sitegore
+
+const SESSION_SECONDS: i64 = 12 * 60 * 60
+const SESSION_COOKIE: str = "sitegore_session"
+/// Failed sign-ins one username may have in [[LOGIN_WINDOW]] seconds.
+const LOGIN_FAILURES: i64 = 8
+const LOGIN_WINDOW: i64 = 600
+
+@derive(sql.Row)
+pub struct MemberRow { id: str, name: str, role: str, paths: str, created_at: i64 }
+
+@derive(sql.Row)
+struct SessionRow { id: str, name: str, role: str, paths: str, csrf: str }
+
+pub struct Session { actor: Actor, csrf: str }
+
+/// Argon2id with OWASP's parameters: 19 MiB, two passes, one lane.
+fn hash_password(password: str, salt: str) -> str {
+    let digest = std.crypto.argon2id(password, salt, 19456, 2, 1, 32) catch { _ => [] }
+    assert digest.len() == 32
+    std.enc.hex_str(digest)
+}
+
+fn new_password(password: str) -> str needs { std.sys.Random } fails { Fault } {
+    if password.len() < 10 || password.len() > 1024 { fail .Bad { message: "A password needs at least 10 characters" } }
+    let salt = random_hex(16)
+    "argon2id$$$salt$$${hash_password(password, salt)}"
+}
+
+priv fn password_matches(stored: str, password: str) -> bool {
+    let parts = std.text.split(stored, "$")
+    parts.len() == 3 && std.crypto.ct_eq(hash_password(password, parts[1]), parts[2])
+}
+
+/// Signs in and returns the session token for the cookie. Unknown usernames take as long as wrong
+/// passwords and give the same answer.
+pub fn sign_in(username: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let id = username.trim()
+    let since = now() - LOGIN_WINDOW
+    let _ = sql"DELETE FROM login_failures WHERE at < $since".exec()?
+    if sql"SELECT count(*) FROM login_failures WHERE username = $id".scalar<i64>()? >= LOGIN_FAILURES {
+        fail .Forbidden { message: "Too many failed attempts for this username. Wait ten minutes and try again" }
+    }
+    let stored = sql"SELECT password FROM members WHERE id = $id".scalar_opt<str>()?
+    let ok = password_matches(stored ?? "argon2id$$00$$00", password) && stored is .Some(_)
+    if !ok || password.len() > 1024 {
+        let at = now()
+        let _ = sql"INSERT INTO login_failures(username, at) VALUES($id, $at)".exec()?
+        fail .Bad { message: "The username or password is wrong" }
+    }
+    let _ = sql"DELETE FROM login_failures WHERE username = $id".exec()?
+    start_session(id)?
+}
+
+fn start_session(member_id: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let token = random_hex(32)
+    let t = now()
+    let _ = sql"DELETE FROM sessions WHERE expires_at < $t".exec()?
+    let _ = sql"INSERT INTO sessions(token, member_id, csrf, expires_at) VALUES(${sha256_hex(token)}, $member_id, ${random_hex(16)}, ${t + SESSION_SECONDS})".exec()?
+    token
+}
+
+pub fn sign_out(token: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE token = ${sha256_hex(token)}".exec()?
+}
+
+pub fn session_of(req: http.Request) -> Option<Session> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(token) = session_token(req) else { return .None }
+    let t = now()
+    let .Some(row) = sql"""
+        SELECT m.id, m.name, m.role, m.paths, s.csrf FROM sessions s JOIN members m ON m.id = s.member_id
+        WHERE s.token = ${sha256_hex(token)} AND s.expires_at > $t
+        """.query_opt<SessionRow>()? else { return .None }
+    let paths = std.json.decode<Vec<str>>(row.paths) ?? []
+    .Some(Session { actor: Actor { id: row.id.clone(), name: row.name.clone(), role: Role.parse(row.role), paths }, csrf: row.csrf.clone() })
+}
+
+pub fn session_token(req: http.Request) -> Option<str> {
+    let .Some(header) = req.header("cookie") else { return .None }
+    http.Cookie.get(header, SESSION_COOKIE)
+}
+
+pub fn session_cookie(token: str, secure: bool, seconds: u64) -> str {
+    http.Cookie.format(SESSION_COOKIE, token, http.CookieOptions { secure, max_age: .Some(seconds) }) ?? ""
+}
+
+/// Makes sure somebody can sign in: with no administrator yet, creates `admin` with `password`.
+pub fn ensure_admin(password: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if sql"SELECT count(*) FROM members WHERE role = 'admin'".scalar<i64>()? > 0 { return true }
+    if password.len() == 0 { return false }
+    let hashed = new_password(password)?
+    let t = now()
+    let _ = sql"INSERT INTO members(id, name, role, password, created_at) VALUES('admin', 'Administrator', 'admin', $hashed, $t) ON CONFLICT (id) DO UPDATE SET role = 'admin', password = excluded.password".exec()?
+    true
+}
+
+pub fn list_members() -> Vec<MemberRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, role, paths, created_at FROM members ORDER BY lower(name)".query_as<MemberRow>()?
+}
+
+priv fn need_admin(actor: Actor) -> () fails { Fault } {
+    if !actor.is_admin() { fail .Forbidden { message: "Only administrators can do this" } }
+}
+
+pub fn create_member(actor: Actor, id: str, name: str, role: str, paths: Vec<str>, password: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    need_admin(actor)?
+    let ok = id.len() > 0 && id.len() <= 100
+    for i in 0..id.len() { if id.byte(i) <= 32 { ok = false } }
+    if !ok { fail .Bad { message: "A username has no spaces and up to 100 characters" } }
+    for p in paths { check_path(p)? }
+    if sql"SELECT id FROM members WHERE id = $id".scalar_opt<str>()? is .Some(_) { fail .Conflict { message: "Somebody already has the username $id" } }
+    let hashed = new_password(password)?
+    let shown = if name.trim().len() == 0 { id.clone() } else { name.trim() }
+    let t = now()
+    let _ = sql"INSERT INTO members(id, name, role, paths, password, created_at) VALUES($id, $shown, ${Role.parse(role).id()}, ${std.json.encode<Vec<str>>(paths)}, $hashed, $t)".exec()?
+}
+
+pub fn update_member(actor: Actor, id: str, name: str, role: str, paths: Vec<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    for p in paths { check_path(p)? }
+    let shown = if name.trim().len() == 0 { id.clone() } else { name.trim() }
+    if sql"UPDATE members SET name = $shown, role = ${Role.parse(role).id()}, paths = ${std.json.encode<Vec<str>>(paths)} WHERE id = $id".exec()? == 0 { fail .Missing }
+    keep_an_admin()?
+}
+
+pub fn delete_member(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if actor.id == id { fail .Conflict { message: "You cannot remove yourself" } }
+    if sql"DELETE FROM members WHERE id = $id".exec()? == 0 { fail .Missing }
+    keep_an_admin()?
+}
+
+priv fn keep_an_admin() -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if sql"SELECT count(*) FROM members WHERE role = 'admin'".scalar<i64>()? == 0 { fail .Conflict { message: "At least one administrator must remain" } }
+}
+
+/// Sets a member's password and ends all their sessions.
+pub fn reset_password(actor: Actor, id: str, password: str) -> () needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let hashed = new_password(password)?
+    if sql"UPDATE members SET password = $hashed WHERE id = $id".exec()? == 0 { fail .Missing }
+    let _ = sql"DELETE FROM sessions WHERE member_id = $id".exec()?
+}
+
+/// Changes the actor's own password, ends their other sessions and returns a new session token.
+pub fn change_password(actor: Actor, current: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let stored = sql"SELECT password FROM members WHERE id = ${actor.id}".scalar<str>()?
+    if !password_matches(stored, current) { fail .Bad { message: "Your current password is wrong" } }
+    let hashed = new_password(password)?
+    let _ = sql"UPDATE members SET password = $hashed WHERE id = ${actor.id}".exec()?
+    let _ = sql"DELETE FROM sessions WHERE member_id = ${actor.id}".exec()?
+    start_session(actor.id)?
+}

@@ -1,0 +1,91 @@
+/// The media library: images and PDFs, stored in the database so the CMS needs no disk.
+namespace sitegore
+
+pub const MAX_UPLOAD: u64 = 10 * 1024 * 1024
+
+fn media_by_ids(ids: Vec<str>) -> Vec<Media> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 { return [] }
+    sql"SELECT id, filename, content_type, size, alt, folder, uploaded_by, created_at FROM media WHERE id IN ${sql.list(ids)} ORDER BY id".query_as<Media>()?
+}
+
+pub fn list_media() -> Vec<Media> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, filename, content_type, size, alt, folder, uploaded_by, created_at FROM media ORDER BY created_at DESC, id".query_as<Media>()?
+}
+
+/// The type the leading bytes say it is. The name and the browser's claim are not trusted.
+pub fn sniff(bytes: [u8]) -> Option<str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return .Some("image/png") }
+    if bytes.starts_with(b"\xff\xd8\xff") { return .Some("image/jpeg") }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return .Some("image/gif") }
+    if bytes.starts_with(b"%PDF-") { return .Some("application/pdf") }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes[8..].starts_with(b"WEBP") { return .Some("image/webp") }
+    if bytes.len() >= 12 && bytes[4..].starts_with(b"ftypavif") { return .Some("image/avif") }
+    .None
+}
+
+pub fn add_media(actor: Actor, filename: str, bytes: [u8]) -> Media needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if bytes.len() == 0 { fail .Bad { message: "The file is empty" } }
+    let .Some(content_type) = sniff(bytes) else { fail .Bad { message: "Upload a PNG, JPEG, GIF, WebP or AVIF image, or a PDF" } }
+    let name = clean_filename(filename)
+    if content_type == "application/pdf" && !std.text.lower(name).ends_with(".pdf") { name.push(".pdf") }
+    let media = Media { id: random_hex(12), filename: name, content_type, size: bytes.len().to_i64(), alt: "", uploaded_by: actor.id.clone(), created_at: now() }
+    let _ = sql"INSERT INTO media(id, filename, content_type, size, uploaded_by, created_at) VALUES(${media.id}, ${media.filename}, ${media.content_type}, ${media.size}, ${media.uploaded_by}, ${media.created_at})".exec()?
+    let _ = sql"INSERT INTO media_bytes(media_id, bytes) VALUES(${media.id}, ${bytes.to_vec()})".exec()?
+    media
+}
+
+priv fn clean_filename(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if c < 32 || c == '/' || c == '\\' || c == '"' || c == 127 { continue }
+        out.push(std.text.from_scalar(c))
+        if out.len() >= 200 { break }
+    }
+    let name = out.trim()
+    if name.len() == 0 { "file" } else { name }
+}
+
+pub fn describe_media(id: str, alt: str, folder: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if folder.trim().len() > 80 { fail .Bad { message: "A folder name has up to 80 characters" } }
+    if sql"UPDATE media SET alt = ${alt.trim()}, folder = ${folder.trim()} WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+/// The paths and names of everything that uses the file, in a draft, live or on a schedule.
+pub fn media_users(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let out = draft_users(known()?, { refs => refs.media.contains(id) })?
+    for row in sql"SELECT doc FROM snapshots UNION ALL SELECT doc FROM schedules UNION ALL SELECT doc FROM reviews WHERE status = 'submitted'".query_as<DocRow>()? {
+        let snap = from_doc<Snapshot>(row.doc)?
+        if snap.media.any({ m => m.id == id }) && !out.contains(snap.page.slug) { out.push(snap.page.slug.clone()) }
+    }
+    for row in sql"SELECT doc FROM live_items".query_as<DocRow>()? {
+        let snap = from_doc<ItemSnapshot>(row.doc)?
+        if snap.media.any({ m => m.id == id }) && !out.contains(snap.item.name) { out.push(snap.item.name.clone()) }
+    }
+    out
+}
+
+pub fn delete_media(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let users = media_users(id)?
+    if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
+    if sql"DELETE FROM media WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+@derive(sql.Row)
+struct BytesRow { content_type: str, filename: str, bytes: Vec<u8> }
+
+/// `GET /media/{id}` and `/media/{id}/{filename}`. Files never change, so browsers keep them.
+pub fn serve_media(id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT m.content_type, m.filename, b.bytes FROM media m JOIN media_bytes b ON b.media_id = m.id WHERE m.id = $id".query_opt<BytesRow>()? else {
+        return http.Response.text(404, "Not found")
+    }
+    let BytesRow { content_type, filename, bytes } = move row
+    let res = http.Response.bytes(200, move bytes).with_content_type(content_type)
+        .with_header("Cache-Control", "public, max-age=31536000, immutable")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
+    if content_type != "application/pdf" { return res }
+    let name = ""
+    std.url.encode_component(mut name, filename)
+    res.with_header("Content-Disposition", "attachment; filename*=UTF-8''$name")
+}

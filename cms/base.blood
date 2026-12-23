@@ -1,0 +1,35 @@
+/// The services the CMS runs on, and small helpers over them.
+namespace sitegore
+
+/// Every change to content happens in one transaction that holds the lock row, so checks made
+/// before a write still hold when it commits, also with several servers on one database.
+pub fn lock() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE cms_lock SET id = 1".exec()?
+}
+
+/// Now, in Unix seconds.
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// `n` random bytes as hex. A machine without randomness cannot run the CMS, so that traps.
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(n) catch { _ => [] }
+    assert bytes.len() == n
+    std.enc.hex_str(bytes)
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(text)
+    std.enc.hex_str(digest)
+}
+
+pub fn bad(move message: str) -> Fault { .Bad { message } }
+pub fn conflict(move message: str) -> Fault { .Conflict { message } }
+pub fn forbidden(move message: str) -> Fault { .Forbidden { message } }
+
+pub fn setting(key: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM settings WHERE key = $key".scalar_opt<str>()? ?? ""
+}
+
+pub fn set_setting(key: str, value: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO settings(key, value) VALUES($key, $value) ON CONFLICT (key) DO UPDATE SET value = excluded.value".exec()?
+}

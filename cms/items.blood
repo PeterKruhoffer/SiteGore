@@ -1,0 +1,187 @@
+/// Shared content: typed entries outside the page tree that pages and other items refer to.
+/// Publishing one changes every live page that shows it, without publishing those pages again.
+namespace sitegore
+
+@derive(sql.Row)
+pub struct ItemRow { id: str, type_id: str, name: str, revision: i64, published_revision: Option<i64>, updated_at: i64, updated_by: str }
+
+pub fn list_items() -> Vec<ItemRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, type_id, name, revision, published_revision, updated_at, updated_by FROM items ORDER BY lower(name), id".query_as<ItemRow>()?
+}
+
+pub fn load_item(id: str) -> Item needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(doc) = sql"SELECT doc FROM items WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
+    from_doc<Item>(doc)?
+}
+
+priv fn store_item(actor: Actor, item: Item) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let doc = std.json.encode<Item>(item)
+    let at = now()
+    let _ = sql"""
+        INSERT INTO items(id, type_id, name, doc, revision, published_revision, updated_at, updated_by)
+        VALUES(${item.id}, ${item.type_id}, ${item.name}, $doc, ${item.revision}, ${item.published_revision}, $at, ${actor.id})
+        ON CONFLICT (id) DO UPDATE SET name = excluded.name, doc = excluded.doc, revision = excluded.revision,
+            published_revision = excluded.published_revision, updated_at = excluded.updated_at, updated_by = excluded.updated_by
+        """.exec()?
+}
+
+priv fn item_history(item: Item, event: str, actor: Actor, doc: Option<str>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now()
+    let _ = sql"""
+        INSERT INTO history(item_id, event, revision, title, slug, by_member, at, doc)
+        VALUES(${item.id}, $event, ${item.revision}, ${item.name}, '', ${actor.id}, $at, $doc)
+        """.exec()?
+}
+
+pub fn list_item_history(id: str) -> Vec<HistoryRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, event, revision, title, slug, by_member, at, note, doc IS NOT NULL AS has_doc FROM history WHERE item_id = $id ORDER BY id DESC LIMIT 200".query_as<HistoryRow>()?
+}
+
+pub fn create_item(actor: Actor, type_id: str, name: str) -> Item needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let item = Item { id: "${slug_or(name, "item")}-${random_hex(4)}", type_id: type_id.clone(), name: name.trim(), fields: empty_fields(), revision: 1 }
+    if item.name.len() == 0 { fail .Bad { message: "Give it a name" } }
+    if known()?.item_type(type_id) is .None { fail .Bad { message: "Choose what kind of content it is" } }
+    store_item(actor, item)?
+    item
+}
+
+pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let old = load_item(item.id)?
+    if old.revision != item.revision { fail .Conflict { message: "Someone else saved this after you opened it. Reload to see their version" } }
+    let k = known()?
+    let .Some(def) = k.item_type(old.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
+    for p in check_item(item, def, k) { if !p.missing { fail .Bad { message: p.message.clone() } } }
+    item.type_id = old.type_id.clone()
+    item.revision = old.revision + 1
+    item.published_revision = old.published_revision
+    store_item(actor, item)?
+    item
+}
+
+pub fn publish_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator publishes shared content" } }
+    let item = load_item(id)?
+    if item.revision != revision { fail .Conflict { message: "It changed after you opened it. Reload to see the latest version" } }
+    let k = known()?
+    let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
+    let problems = check_item(item, def, k)
+    if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
+    item.published_revision = .Some(revision)
+    let refs = Refs {}
+    collect_refs(def.fields, item.fields, mut refs)
+    let doc = std.json.encode<ItemSnapshot>(ItemSnapshot { item: item.clone(), item_type: def, media: media_by_ids(refs.media)? })
+    let _ = sql"INSERT INTO live_items(item_id, type_id, doc) VALUES($id, ${item.type_id}, $doc) ON CONFLICT (item_id) DO UPDATE SET doc = excluded.doc".exec()?
+    let item_doc = std.json.encode<Item>(item)
+    let _ = sql"UPDATE items SET doc = $item_doc, published_revision = $revision WHERE id = $id".exec()?
+    item_history(item, "published", actor, .Some(doc))?
+    announce(Event { event: "item.published", item_id: .Some(id.clone()), revision: .Some(revision), paths: [l.slug.clone() for l in pages_showing(id)?] })?
+}
+
+pub fn unpublish_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator unpublishes shared content" } }
+    let item = load_item(id)?
+    let paths = [l.slug.clone() for l in pages_showing(id)?]
+    if sql"DELETE FROM live_items WHERE item_id = $id".exec()? == 0 { return }
+    item.published_revision = .None
+    let doc = std.json.encode<Item>(item)
+    let _ = sql"UPDATE items SET doc = $doc, published_revision = NULL WHERE id = $id".exec()?
+    item_history(item, "unpublished", actor, .None)?
+    announce(Event { event: "item.unpublished", item_id: .Some(id.clone()), paths })?
+}
+
+pub fn restore_item(actor: Actor, id: str, entry: i64) -> Item needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let item = load_item(id)?
+    let .Some(doc) = sql"SELECT doc FROM history WHERE id = $entry AND item_id = $id".scalar_opt<str>()? else { fail .Missing }
+    let ItemSnapshot { item: old, .. } = from_doc<ItemSnapshot>(doc)?
+    item.name = old.name.clone()
+    item.fields = old.fields.clone()
+    save_item(actor, move item)?
+}
+
+pub fn delete_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if !actor.is_admin() { fail .Forbidden { message: "Only administrators can delete shared content" } }
+    let _ = load_item(id)?
+    let k = known()?
+    let users = draft_users(k, { refs => refs.items.contains(id) })?
+    if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
+    unpublish_item(actor, id)?
+    let _ = sql"DELETE FROM items WHERE id = $id".exec()?
+    let _ = sql"DELETE FROM history WHERE item_id = $id".exec()?
+}
+
+/// The paths of page drafts and the names of item drafts whose references match.
+fn draft_users(k: Known, matches: Refs -> bool) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<str> = []
+    for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
+        let page = from_doc<Page>(row.doc)?
+        let .Some(template) = k.template(page.template_id) else { continue }
+        if matches(page_refs(page, template, k.component_types)) { out.push(page.slug.clone()) }
+    }
+    for name in item_users(k, matches)? { out.push(name.clone()) }
+    out
+}
+
+/// Live items as sites get them, starting from `ids` and following references between items.
+/// Each comes once, sorted by ID. With `drafts`, current drafts take the place of live versions.
+pub fn resolve_items(ids: Vec<str>, drafts: bool) -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<PublishedItem> = []
+    let seen: Vec<str> = ids.clone()
+    let next = ids.clone()
+    while next.len() > 0 {
+        let found = if drafts { draft_items(next)? } else {
+            let rows = sql"SELECT doc FROM live_items WHERE item_id IN ${sql.list(next)}".query_as<DocRow>()?
+            let live: Vec<PublishedItem> = []
+            for row in rows { live.push(published_item(from_doc<ItemSnapshot>(row.doc)?)) }
+            live
+        }
+        next = []
+        for item in move found {
+            let refs = Refs {}
+            collect_refs(item.definitions, item.fields, mut refs)
+            for id in refs.items {
+                if !seen.contains(id) {
+                    seen.push(id.clone())
+                    next.push(id.clone())
+                }
+            }
+            out.push(item)
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+pub fn published_item(s: ItemSnapshot) -> PublishedItem {
+    PublishedItem {
+        id: s.item.id.clone(), type_id: s.item.type_id.clone(), name: s.item.name.clone(), fields: s.item.fields.clone(),
+        revision: s.item.revision, definitions: s.item_type.fields.clone(), media: s.media.clone(),
+    }
+}
+
+fn draft_items(ids: Vec<str>) -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    let out: Vec<PublishedItem> = []
+    for row in sql"SELECT doc FROM items WHERE id IN ${sql.list(ids)}".query_as<DocRow>()? {
+        let item = from_doc<Item>(row.doc)?
+        let .Some(def) = k.item_type(item.type_id) else { continue }
+        let refs = Refs {}
+        collect_refs(def.fields, item.fields, mut refs)
+        let changed = item.published_revision != .Some(item.revision)
+        out.push(PublishedItem { unpublished: changed, ..published_item(ItemSnapshot { item, item_type: def, media: media_by_ids(refs.media)? }) })
+    }
+    out
+}
+
+/// The live pages that show the item, directly or through other live items.
+pub fn pages_showing(id: str) -> Vec<PageLink> needs { sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<PageLink> = []
+    for row in sql"SELECT doc FROM snapshots ORDER BY slug".query_as<DocRow>()? {
+        let snap = from_doc<Snapshot>(row.doc)?
+        let refs = page_refs(snap.page, snap.template, snap.component_types)
+        if refs.items.len() == 0 { continue }
+        if refs.items.contains(id) || resolve_items(refs.items, false)?.any({ i => i.id == id }) {
+            out.push(PageLink { id: snap.page.id.clone(), slug: snap.page.slug.clone(), title: snap.page.title.clone() })
+        }
+    }
+    out
+}

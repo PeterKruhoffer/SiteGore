@@ -1,0 +1,94 @@
+/// Routes, and the transaction and error handling around every request.
+namespace sitegore
+
+const PATHS: [str; 11] = [
+    "/health", "/media/{id}", "/media/{id}/{filename}", "/api/headless/content", "/api/headless/pages", "/api/headless/query",
+    "/api/headless/items", "/api/headless/items/{id}", "/api/headless/preview", "/", "/assets/{file}",
+]
+
+pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..PATHS.len() { b.add(.Get, PATHS[i], i.to_u32())? }
+        let id: u32 = 100
+        for path in ADMIN_PATHS {
+            b.add(.Get, path, id)?
+            b.add(.Post, path, id + 1)?
+            id += 2
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let pattern: str = (req.route_pattern() ?? "").to_owned()
+        try { respond(assets, req, pattern)? } catch {
+            Fault.Missing => failure_page(pattern, 404, "Not found", "It may have been deleted."),
+            Fault.Bad { message } => failure_page(pattern, 400, "That did not work", message),
+            Fault.Forbidden { message } => failure_page(pattern, 403, "You cannot do this", message),
+            Fault.Conflict { message } => failure_page(pattern, 409, "That did not work", message),
+            err => {
+                std.sys.Stdio.eprintln("error: ${req.method()} $pattern: ${std.text.show(err)}")
+                failure_page(pattern, 503, "Something went wrong", "The database did not answer. Try again in a moment.")
+            }
+        }
+    }
+}
+
+priv fn failure_page(pattern: str, status: u16, title: str, message: str) -> http.Response {
+    if pattern.starts_with("/admin") { error_page(status, title, message) } else { api_error(status, message) }
+}
+
+fn respond(assets: Assets, req: http.Request, pattern: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    if pattern.starts_with("/api/headless/") { return headless(req, pattern[14..])?.with_header("Cache-Control", "no-store") }
+    if pattern.starts_with("/media/") { return serve_media(req.param(0) ?? "")? }
+    if pattern == "/assets/{file}" { return assets.serve(req.param(0) ?? "") }
+    if pattern == "/health" {
+        let _ = sql"SELECT 1".scalar<i64>()?
+        return http.Response.text(200, "ok")
+    }
+    if pattern == "/" { return redirect("/admin") }
+    // Signing in stands alone, so that a failed attempt is still counted.
+    if req.method() == .Post && pattern != "/admin/login" { change(req, pattern)? } else { admin(req, pattern)? }
+}
+
+pub fn redirect(to: str) -> http.Response { http.Response.empty(303).with_header("Location", to) }
+
+/// Answers a request that changes something, in one transaction under the lock. A failure rolls
+/// everything back.
+fn change(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let id = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
+    let out = provide { sql.InTx(id) } {
+        lock()?
+        admin(req, pattern)?
+    }
+    sql.Db.commit(id)?
+    done = true
+    out
+}
+
+/// The stylesheet and scripts, read once at startup.
+pub struct Assets { files: Vec<(str, str)> }
+
+pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, str)> = []
+    for name in ["admin.css", "admin.js", "bridge.js"] {
+        files.push((name.clone(), std.sys.Fs.read_text("$dir/$name") catch {
+            std.Malformed { .. } => "",
+            e => fail e,
+        }))
+    }
+    Assets { files }
+}
+
+pub fn Assets.serve(a: Assets, name: str) -> http.Response {
+    for file in a.files {
+        if file.0 == name {
+            let kind = if name.ends_with(".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" }
+            return http.Response.text(200, file.1.clone()).with_content_type(kind).with_header("Cache-Control", "no-cache")
+        }
+    }
+    http.Response.text(404, "Not found")
+}

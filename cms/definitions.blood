@@ -1,0 +1,139 @@
+/// Component types, templates and item types: what editors can build with.
+namespace sitegore
+
+const COMPONENT_TYPE: str = "component_type"
+const TEMPLATE: str = "template"
+const ITEM_TYPE: str = "item_type"
+
+@derive(sql.Row)
+struct DocRow { doc: str }
+
+@derive(sql.Row)
+struct IdPair { id: str, value: str }
+
+fn definitions<T: std.Json>(kind: str) -> Vec<T> needs { sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<T> = []
+    let rows = sql"SELECT doc FROM definitions WHERE kind = $kind ORDER BY id".query_as<DocRow>()?
+    for row in rows { out.push(from_doc<T>(row.doc)?) }
+    out
+}
+
+pub fn known() -> Known needs { sql.Db } fails { sql.Error, Fault } {
+    let k = Known {
+        component_types: definitions<ComponentType>(COMPONENT_TYPE)?,
+        templates: definitions<Template>(TEMPLATE)?,
+        item_types: definitions<ItemType>(ITEM_TYPE)?,
+    }
+    k.component_types.sort_by { a, b => a.name.cmp(b.name) }
+    k.templates.sort_by { a, b => a.name.cmp(b.name) }
+    k.item_types.sort_by { a, b => a.name.cmp(b.name) }
+    for id in sql.column<str>(sql"SELECT id FROM pages")? { let _ = k.pages.insert(id.clone()) }
+    for row in sql"SELECT id, type_id AS value FROM items".query_as<IdPair>()? { k.items.insert(row.id.clone(), row.value.clone()) }
+    for row in sql"SELECT id, content_type AS value FROM media".query_as<IdPair>()? { k.media.insert(row.id.clone(), row.value.clone()) }
+    k
+}
+
+fn put_definition<T: std.Json>(kind: str, id: str, value: T) -> () needs { sql.Db } fails { sql.Error } {
+    let doc = std.json.encode<T>(value)
+    let _ = sql"INSERT INTO definitions(kind, id, doc) VALUES($kind, $id, $doc) ON CONFLICT (kind, id) DO UPDATE SET doc = excluded.doc".exec()?
+}
+
+priv fn check_named(id: str, name: str) -> () fails { Fault } {
+    if name.trim().len() == 0 { fail .Bad { message: "Give it a name" } }
+    let ok = id.len() > 0 && id.len() <= 200
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { ok = false }
+    }
+    if !ok { fail .Bad { message: "An ID uses letters, numbers, hyphens and underscores" } }
+}
+
+pub fn save_component_type(def: ComponentType) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    check_named(def.id, def.name)?
+    if def.fields.len() == 0 { fail .Bad { message: "A component type needs at least one field" } }
+    check_definition_fields(def.fields, k, false)?
+    put_definition<ComponentType>(COMPONENT_TYPE, def.id, def)?
+    recheck_drafts()?
+}
+
+pub fn save_template(def: Template) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    check_named(def.id, def.name)?
+    check_definition_fields(def.fields, k, false)?
+    let seen: Vec<str> = []
+    for r in def.regions {
+        if r.name.trim().len() == 0 { fail .Bad { message: "Every region needs a name" } }
+        if seen.contains(r.name) { fail .Bad { message: "Two regions are called ${r.name}" } }
+        seen.push(r.name.clone())
+        if r.max_components == 0 { fail .Bad { message: "${r.name} must hold at least one component" } }
+        for id in r.allowed_component_types {
+            if k.component_type(id) is .None { fail .Bad { message: "${r.name} allows a component type that does not exist: $id" } }
+        }
+    }
+    put_definition<Template>(TEMPLATE, def.id, def)?
+    recheck_drafts()?
+}
+
+pub fn save_item_type(def: ItemType) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    // The type may accept itself, so it has to exist before its fields are checked.
+    check_named(def.id, def.name)?
+    put_definition<ItemType>(ITEM_TYPE, def.id, def)?
+    check_definition_fields(def.fields, known()?, false)?
+    recheck_drafts()?
+}
+
+/// Refuses a definition change that breaks an existing draft, naming the first draft it breaks.
+/// A value that is merely missing is fine: the editor asks for it before the next publication.
+priv fn recheck_drafts() -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
+        let page = from_doc<Page>(row.doc)?
+        for p in check_page(page, k) {
+            if !p.missing { fail .Conflict { message: "This would break the page ${page.slug}: ${p.message}" } }
+        }
+    }
+    for row in sql"SELECT doc FROM items ORDER BY name".query_as<DocRow>()? {
+        let item = from_doc<Item>(row.doc)?
+        let .Some(def) = k.item_type(item.type_id) else { continue }
+        for p in check_item(item, def, k) {
+            if !p.missing { fail .Conflict { message: "This would break ${item.name}: ${p.message}" } }
+        }
+    }
+}
+
+priv fn delete_definition(kind: str, id: str, users: Vec<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
+    if sql"DELETE FROM definitions WHERE kind = $kind AND id = $id".exec()? == 0 { fail .Missing }
+}
+
+pub fn delete_component_type(id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let users: Vec<str> = []
+    for t in known()?.templates {
+        if t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the template ${t.name}") }
+    }
+    for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
+        let page = from_doc<Page>(row.doc)?
+        if page.components.any({ c => c.type_id == id }) { users.push("the page ${page.slug}") }
+    }
+    delete_definition(COMPONENT_TYPE, id, users)?
+}
+
+pub fn delete_template(id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let users = sql.column<str>(sql"SELECT 'the page ' || slug FROM pages WHERE template_id = $id ORDER BY slug")?
+    delete_definition(TEMPLATE, id, users)?
+}
+
+pub fn delete_item_type(id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let users = sql.column<str>(sql"SELECT name FROM items WHERE type_id = $id ORDER BY name")?
+    let k = known()?
+    for t in k.templates { if accepts_type(t.fields, id) { users.push("the template ${t.name}") } }
+    for t in k.component_types { if accepts_type(t.fields, id) { users.push("the component type ${t.name}") } }
+    for t in k.item_types { if t.id != id && accepts_type(t.fields, id) { users.push("the shared content type ${t.name}") } }
+    delete_definition(ITEM_TYPE, id, users)?
+}
+
+priv fn accepts_type(fields: Vec<Field>, id: str) -> bool {
+    for f in fields { if f.item_types.contains(id) || accepts_type(f.fields, id) { return true } }
+    false
+}

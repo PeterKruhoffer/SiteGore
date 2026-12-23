@@ -1,0 +1,10 @@
+/// An example site that shows what SiteGore publishes. It shares no code with the CMS.
+Package {
+    name: "site"
+    version: "0.1.0"
+    entry: "site.main"
+    deps: [
+        Dep { name: "sitegore.kit", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

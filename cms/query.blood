@@ -1,0 +1,271 @@
+/// Listings over published pages and live items: filtered and sorted by their fields, and paged.
+/// The parameters are BaddieCore's.
+namespace sitegore
+
+/// A page as listings return it, without its components.
+@derive(std.Json)
+pub struct PageSummary {
+    id: str,
+    title: str,
+    slug: str,
+    template_id: str,
+    revision: i64,
+    fields: std.json.Value,
+}
+
+@derive(std.Json)
+pub struct Listing {
+    pages: Vec<PageSummary>,
+    total: u64,
+    offset: u64,
+    limit: u64,
+    media: Vec<Media>,
+    links: Vec<PageLink>,
+    items: Vec<PublishedItem>,
+}
+
+@derive(std.Json)
+pub struct ItemListing {
+    items: Vec<PublishedItem>,
+    total: u64,
+    offset: u64,
+    limit: u64,
+    related: Vec<PublishedItem>,
+    links: Vec<PageLink>,
+}
+
+@derive(Copy, Eq)
+enum Op { Gt, Gte, Lt, Lte }
+
+struct Filter { name: str, values: Vec<str> }
+struct Range { name: str, op: Op, value: str }
+
+/// `name` is `title`, `slug` or a field; `is_field` tells a field called `title` from the title.
+struct SortKey { name: str, is_field: bool, descending: bool }
+
+pub struct Query {
+    parent: Option<str> = .None,
+    under: Option<str> = .None,
+    /// Any of these templates or item types; empty means all.
+    types: Vec<str> = [],
+    token: Option<str> = .None,
+    equals: Vec<Filter> = [],
+    ranges: Vec<Range> = [],
+    sort: Vec<SortKey> = [],
+    fields: Option<Vec<str>> = .None,
+    limit: u64 = 20,
+    offset: u64 = 0,
+}
+
+/// What filtering and sorting look at. `key` breaks ties.
+struct Entry { title: str, key: str, fields: std.json.Value, at: u64 }
+
+pub fn Query.parse(raw: str, of_pages: bool) -> Query fails { Fault } {
+    let q = Query {}
+    let seen: Vec<str> = []
+    for pair in http.Form.parse(raw) {
+        let key = pair.0.clone()
+        let value = pair.1.clone()
+        if key == "parent" || key == "under" || key == "token" || key == "sort" || key == "fields" || key == "limit" || key == "offset" {
+            if seen.contains(key) { fail .Bad { message: "$key can appear only once" } }
+            seen.push(key.clone())
+        }
+        if of_pages && (key == "parent" || key == "under") {
+            check_path(value)?
+            if key == "parent" { q.parent = .Some(value) } else { q.under = .Some(value) }
+        } else if key == (if of_pages { "template" } else { "type" }) {
+            q.types.push(value)
+        } else if key == "token" && !of_pages {
+            q.token = .Some(value)
+        } else if key == "limit" {
+            q.limit = std.num.parse_u64(value) ?? 0
+            if q.limit < 1 || q.limit > 100 { fail .Bad { message: "limit must be a number from 1 to 100" } }
+        } else if key == "offset" {
+            q.offset = std.num.parse_u64(value) catch { _ => fail .Bad { message: "offset must be a whole number" } }
+        } else if key == "fields" {
+            q.fields = .Some([name.clone() for name in std.text.split(value, ",") if name.len() > 0])
+        } else if key == "sort" {
+            for part in std.text.split(value, ",") { q.sort.push(parse_sort(part, of_pages)?) }
+        } else if key.starts_with("field.") {
+            q.add_filter(key[6..].clone(), value)?
+        } else {
+            fail .Bad { message: "unknown query parameter: $key" }
+        }
+    }
+    q
+}
+
+priv fn parse_sort(part: str, of_pages: bool) -> SortKey fails { Fault } {
+    let descending = part.starts_with("-")
+    let name: str = if descending { part[1..].clone() } else { part.clone() }
+    if name.starts_with("field.") && name.len() > 6 { return SortKey { name: name[6..].clone(), is_field: true, descending } }
+    let ok = if of_pages { name == "title" || name == "slug" } else { name == "name" }
+    if !ok { fail .Bad { message: "sort must be ${if of_pages { "title, slug" } else { "name" }} or field.<name>, each optionally with - in front" } }
+    SortKey { name: if name == "name" { "title" } else { name }, is_field: false, descending }
+}
+
+fn Query.add_filter(mut q: Query, spec: str, value: str) -> () fails { Fault } {
+    let parts = std.text.split(spec, ".")
+    if parts.len() > 2 || parts[0].len() == 0 { fail .Bad { message: "unknown filter: field.$spec" } }
+    if parts.len() == 2 {
+        let op: Op = if parts[1] == "gt" { .Gt } else if parts[1] == "gte" { .Gte } else if parts[1] == "lt" { .Lt } else if parts[1] == "lte" { .Lte }
+            else { fail .Bad { message: "unknown filter operator in field.$spec; use gt, gte, lt or lte" } }
+        q.ranges.push(Range { name: parts[0].clone(), op, value: value.clone() })
+        return
+    }
+    if q.equals.find_index({ f => f.name == spec }) is .Some(i) { q.equals[i].values.push(value.clone()) } else {
+        q.equals.push(Filter { name: spec.clone(), values: [value.clone()] })
+    }
+}
+
+/// Orders two values of one field: numbers by size, text by code point, false before true.
+priv fn compare_values(a: std.json.Value, b: std.json.Value) -> Ordering {
+    if a.is_number() && b.is_number() {
+        let x = a.as_f64() ?? 0.0
+        let y = b.as_f64() ?? 0.0
+        return if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    if a.is_bool() && b.is_bool() { return (a.as_bool() ?? false).cmp(b.as_bool() ?? false) }
+    (a.as_str() ?? "").cmp(b.as_str() ?? "")
+}
+
+priv fn is_unset(value: Option<view std.json.Value>) -> bool {
+    let .Some(v) = value else { return true }
+    v.is_null() || (v.is_str() && (v.as_str() ?? "").len() == 0) || (v.is_array() && v.len() == 0)
+}
+
+priv fn equals_any(value: Option<view std.json.Value>, wanted: Vec<str>) -> bool {
+    let .Some(v) = value else { return wanted.contains("") || wanted.contains("false") }
+    if is_unset(value) { return wanted.contains("") || wanted.contains("false") }
+    if v.is_bool() { return wanted.contains(if v.as_bool() ?? false { "true" } else { "false" }) }
+    if v.is_number() {
+        let n = v.as_f64() ?? 0.0
+        return wanted.any({ w => (std.num.parse_f64(w) ?? std.f64.NAN) == n })
+    }
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(entry) { if entry.is_str() && wanted.contains(entry.as_str() ?? "") { return true } }
+        }
+        return false
+    }
+    wanted.contains(v.as_str() ?? "")
+}
+
+fn Query.matches(q: Query, fields: std.json.Value) -> bool {
+    for f in q.equals { if !equals_any(fields.get_view(f.name), f.values) { return false } }
+    for r in q.ranges {
+        let value = fields.get_view(r.name)
+        if is_unset(value) { return false }
+        let .Some(v) = value else { return false }
+        let order: Ordering = if v.is_number() {
+            let limit = std.num.parse_f64(r.value) catch { _ => return false }
+            compare_values(v, std.json.Value.from_f64(limit))
+        } else if v.is_str() { (v.as_str() ?? "").cmp(r.value) } else { return false }
+        let ok = match r.op {
+            .Gt => order is .Greater,
+            .Gte => !(order is .Less),
+            .Lt => order is .Less,
+            .Lte => !(order is .Greater),
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Unset values come last in both directions.
+priv fn compare_entries(q: Query, a: Entry, b: Entry) -> Ordering {
+    for s in q.sort {
+        let order: Ordering = if !s.is_field {
+            if s.name == "title" { a.title.cmp(b.title) } else { a.key.cmp(b.key) }
+        } else {
+            let x = a.fields.get_view(s.name)
+            let y = b.fields.get_view(s.name)
+            let no_x = is_unset(x)
+            let no_y = is_unset(y)
+            if no_x && no_y { continue }
+            if no_x { return .Greater }
+            if no_y { return .Less }
+            compare_values(x ?? std.json.Value.Null, y ?? std.json.Value.Null)
+        }
+        if order is .Equal { continue }
+        if !s.descending { return order }
+        return if order is .Less { .Greater } else { .Less }
+    }
+    a.key.cmp(b.key)
+}
+
+/// The indexes of the entries on the asked-for page, and how many matched in all.
+fn Query.run(q: Query, move entries: Vec<Entry>) -> (Vec<u64>, u64) {
+    entries.retain({ e => q.matches(e.fields) })
+    entries.sort_by { a, b => compare_entries(q, a, b) }
+    let total = entries.len()
+    let out: Vec<u64> = []
+    for i in 0..total { if i >= q.offset && out.len() < q.limit { out.push(entries[i].at) } }
+    (out, total)
+}
+
+/// `fields` with only the asked-for names.
+fn Query.pick(q: Query, fields: std.json.Value) -> std.json.Value {
+    let .Some(names) = q.fields else { return fields.clone() }
+    let out = std.json.object()
+    for name in names { if fields.get_view(name) is .Some(v) { out.push(name, v.to_owned()) } }
+    out.finish()
+}
+
+pub fn query_pages(q: Query) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
+    let snaps: Vec<Snapshot> = []
+    for row in sql"SELECT summary AS doc FROM snapshots".query_as<DocRow>()? {
+        let snap = from_doc<Snapshot>(row.doc)?
+        let slug = snap.page.slug.clone()
+        if q.parent is .Some(p) { if slug == p || slug == "/" || parent_path(slug) != p { continue } }
+        if q.under is .Some(u) { if slug == u || !is_within(slug, u) { continue } }
+        if q.types.len() > 0 && !q.types.contains(snap.page.template_id) { continue }
+        snaps.push(snap)
+    }
+    let entries: Vec<Entry> = []
+    for i in 0..snaps.len() {
+        entries.push(Entry { title: snaps[i].page.title.clone(), key: snaps[i].page.slug.clone(), fields: snaps[i].page.fields.clone(), at: i })
+    }
+    let (picked, total) = q.run(move entries)
+    let pages: Vec<PageSummary> = []
+    let refs = Refs {}
+    let media: Vec<Media> = []
+    for i in picked {
+        let page = snaps[i].page.clone()
+        let fields = q.pick(page.fields)
+        collect_refs(snaps[i].template.fields, fields, mut refs)
+        for m in snaps[i].media {
+            if refs.media.contains(m.id) && !media.any({ x => x.id == m.id }) { media.push(m.clone()) }
+        }
+        pages.push(PageSummary { id: page.id, title: page.title, slug: page.slug, template_id: page.template_id, revision: page.revision, fields })
+    }
+    media.sort_by { a, b => a.id.cmp(b.id) }
+    let items = resolve_items(refs.items, false)?
+    for item in items { collect_refs(item.definitions, item.fields, mut refs) }
+    Listing { pages, total, offset: q.offset, limit: q.limit, media, links: live_links(refs.pages)?, items }
+}
+
+pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails { sql.Error, Fault } {
+    let all: Vec<PublishedItem> = []
+    if drafts {
+        let ids = sql.column<str>(sql"SELECT id FROM items")?
+        if ids.len() > 0 { all = draft_items(ids)? }
+    } else {
+        for row in sql"SELECT doc FROM live_items".query_as<DocRow>()? { all.push(published_item(from_doc<ItemSnapshot>(row.doc)?)) }
+    }
+    if q.types.len() > 0 { all.retain({ i => q.types.contains(i.type_id) }) }
+    let entries: Vec<Entry> = []
+    for i in 0..all.len() { entries.push(Entry { title: all[i].name.clone(), key: all[i].id.clone(), fields: all[i].fields.clone(), at: i }) }
+    let (picked, total) = q.run(move entries)
+    let items: Vec<PublishedItem> = []
+    let refs = Refs {}
+    for i in picked {
+        let item = all[i].clone()
+        item.fields = q.pick(item.fields)
+        collect_refs(item.definitions, item.fields, mut refs)
+        items.push(item)
+    }
+    let related = resolve_items(refs.items, drafts)?
+    for item in related { collect_refs(item.definitions, item.fields, mut refs) }
+    ItemListing { items, total, offset: q.offset, limit: q.limit, related, links: live_links(refs.pages)? }
+}

@@ -1,0 +1,125 @@
+/// Starts the CMS: reads the environment, prepares the database and serves until told to stop.
+namespace sitegore
+
+struct Config {
+    database_url: str,
+    port: u16,
+    admin_password: str,
+    api_key: str,
+    preview_url: str,
+    assets: str,
+}
+
+priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.trim().len() == 0 { fallback.clone() } else { value.trim() }
+}
+
+priv fn read_config() -> Config needs { std.sys.Env } {
+    Config {
+        database_url: env("DATABASE_URL", ""),
+        port: (std.num.parse_u64(env("PORT", "3000")) ?? 3000).to_u16(),
+        admin_password: env("SITEGORE_ADMIN_PASSWORD", ""),
+        api_key: env("SITEGORE_API_KEY", ""),
+        preview_url: env("SITEGORE_PREVIEW_URL", ""),
+        assets: env("SITEGORE_ASSETS", "cms/assets"),
+    }
+}
+
+priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
+    let config = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+    config.max_size = 4
+    config.test_on_checkout = true
+    sql.pg.Pool.open(config)?
+}
+
+/// Tables, starter content, the first administrator and the settings given by the environment.
+/// Returns why the CMS cannot start, or "".
+fn prepare(config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    migrate()?
+    seed()?
+    if !ensure_admin(config.admin_password)? { return "Set SITEGORE_ADMIN_PASSWORD to create the first administrator, called admin" }
+    if config.api_key.len() > 0 {
+        if config.api_key.len() < 24 { return "SITEGORE_API_KEY needs at least 24 characters" }
+        store_key("environment", "SITEGORE_API_KEY", config.api_key, "environment")?
+    }
+    if config.preview_url.len() > 0 { set_setting("preview_url", config.preview_url)? }
+    ""
+}
+
+/// Publishes scheduled pages, expires others and sends webhooks, every few seconds, on its own
+/// connections so that a slow webhook never holds up an editor.
+priv fn background(database_url: str) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client, std.tasks.Tasks
+} {
+    let pool = open_pool(database_url) catch { _ => return }
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        while true {
+            try {
+                due_in_transaction()?
+                let _ = deliver_due()?
+            } catch { _ => std.sys.Stdio.eprintln("error: background work failed; trying again in 5 seconds") }
+            std.tasks.sleep(std.time.seconds(5)) catch { _ => return }
+        }
+    }
+}
+
+priv fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let id = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
+    provide { sql.InTx(id) } {
+        lock()?
+        let _ = run_due()?
+    }
+    sql.Db.commit(id)?
+    done = true
+}
+
+priv fn serve(config: Config) -> () needs {
+    http.App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
+    http.Client, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_on(http.ANY_ADDR, config.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("SiteGore listens on port ${config.port}")
+    let options = http.ServeOptions {
+        config: http.Config { max_body: MAX_UPLOAD + 1024 },
+    }
+    let url = config.database_url.clone()
+    scope {
+        let work = fork { background(url) }
+        defer std.tasks.Task.cancel(move work)
+        http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let config = read_config()
+        let why = try {
+            if config.database_url.len() == 0 { "Set DATABASE_URL to a PostgreSQL address" } else {
+                let assets = Assets.load(config.assets)?
+                let pool = open_pool(config.database_url)?
+                defer pool.close()
+                provide { sql.pg.Pooled(pool), Cms(assets) } {
+                    let problem = prepare(config)?
+                    if problem.len() == 0 { serve(config)? }
+                    problem
+                }
+            }
+        } catch {
+            sql.Error.Connection => "Cannot connect to PostgreSQL. Check DATABASE_URL, and add ?sslmode=disable when the server has no trusted certificate",
+            pg.Error.Config(message) => "DATABASE_URL is wrong: $message",
+            Fault.Bad { message } => message,
+            std.sys.IoError { path, kind } => "Cannot use $path: $kind",
+            _ => "The database refused the CMS's tables",
+        }
+        if why.len() == 0 { return 0 }
+        std.sys.Stdio.eprintln("SiteGore cannot start. $why")
+        1
+    }
+}

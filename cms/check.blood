@@ -1,0 +1,336 @@
+/// Checks drafts and definitions, and finds what field values refer to.
+namespace sitegore
+
+/// One thing wrong with a draft. `at` is the component it belongs to, or "" for the page itself.
+/// `missing` marks a required value that is still empty: a draft may have those, a publication not.
+@derive(Eq, Show)
+pub struct Problem {
+    at: str,
+    field: str,
+    message: str,
+    missing: bool = false,
+}
+
+/// The media, pages and items that field values name.
+pub struct Refs {
+    media: Vec<str> = [],
+    pages: Vec<str> = [],
+    items: Vec<str> = [],
+}
+
+/// What exists now, for checking references.
+pub struct Known {
+    component_types: Vec<ComponentType> = [],
+    templates: Vec<Template> = [],
+    item_types: Vec<ItemType> = [],
+    pages: Set<str> = Set.new<str>(),
+    /// Item ID to item type ID.
+    items: Map<str, str> = Map.new<str, str>(),
+    /// Media ID to content type.
+    media: Map<str, str> = Map.new<str, str>(),
+}
+
+pub fn Known.template(k: Known, id: str) -> Option<Template> { k.templates.find({ t => t.id == id }) }
+pub fn Known.component_type(k: Known, id: str) -> Option<ComponentType> { k.component_types.find({ t => t.id == id }) }
+pub fn Known.item_type(k: Known, id: str) -> Option<ItemType> { k.item_types.find({ t => t.id == id }) }
+
+/// The text of a string value, "" for anything else.
+pub fn text_of(values: std.json.Value, name: str) -> str {
+    if values.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+pub fn is_media_path(url: str) -> Option<str> {
+    if !url.starts_with("/media/") { return .None }
+    let rest: view str = url[7..]
+    let end = rest.find("/") ?? rest.len()
+    .Some(rest[0..end].clone())
+}
+
+pub fn collect_refs(defs: Vec<Field>, values: std.json.Value, mut refs: Refs) {
+    for def in defs {
+        let .Some(value) = values.get_view(def.name) else { continue }
+        match def.kind {
+            .Media | .File => push_ref(mut refs.media, value.as_str() ?? ""),
+            .Page => push_ref(mut refs.pages, value.as_str() ?? ""),
+            .Item => push_ref(mut refs.items, value.as_str() ?? ""),
+            .Items => for i in 0..value.len() {
+                if value.at_view(i) is .Some(v) { push_ref(mut refs.items, v.as_str() ?? "") }
+            },
+            .Url => if is_media_path(value.as_str() ?? "") is .Some(id) { push_ref(mut refs.media, id) },
+            .Richtext => {
+                let raw = value.as_str() ?? ""
+                if raw.starts_with("{") { collect_rich(std.json.Value.parse(raw) ?? .Null, mut refs, 0) }
+            },
+            .Group => for i in 0..value.len() {
+                if value.at_view(i) is .Some(entry) { collect_refs(def.fields, entry, mut refs) }
+            },
+            .Text | .Textarea | .Boolean | .Number | .Date | .Select => {},
+        }
+    }
+}
+
+priv fn push_ref(mut into: Vec<str>, id: str) {
+    if id.len() > 0 && !into.contains(id) { into.push(id.clone()) }
+}
+
+priv fn collect_rich(node: std.json.Value, mut refs: Refs, depth: u64) {
+    if depth > sitegore.kit.MAX_RICH_DEPTH { return }
+    if node.get_view("marks") is .Some(marks) {
+        for i in 0..marks.len() {
+            if marks.at_view(i) is .Some(mark) {
+                if is_media_path(sitegore.kit.mark_href(mark)) is .Some(id) { push_ref(mut refs.media, id) }
+            }
+        }
+    }
+    if node.get_view("content") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { collect_rich(child, mut refs, depth + 1) }
+        }
+    }
+}
+
+/// Everything a page refers to, in page fields, components and its social image.
+pub fn page_refs(page: Page, template: Template, types: Vec<ComponentType>) -> Refs {
+    let refs = Refs {}
+    collect_refs(template.fields, page.fields, mut refs)
+    for c in page.components {
+        if types.find({ t => t.id == c.type_id }) is .Some(def) { collect_refs(def.fields, c.fields, mut refs) }
+    }
+    if page.seo.image is .Some(id) { push_ref(mut refs.media, id) }
+    refs
+}
+
+/// Everything wrong with `page` against the definitions in `known`.
+pub fn check_page(page: Page, known: Known) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if page.title.trim().len() == 0 { out.push(Problem { at: "", field: "title", message: "The page needs a title", missing: true }) }
+    let .Some(template) = known.template(page.template_id) else {
+        out.push(Problem { at: "", field: "template_id", message: "The page's template no longer exists" })
+        return out
+    }
+    check_values(template.fields, page.fields, known, "", "", mut out)
+    if page.seo.image is .Some(id) {
+        if !known.is_image(id) { out.push(Problem { at: "", field: "seo.image", message: "The social image is no longer in the library" }) }
+    }
+    for c in page.components {
+        let .Some(def) = known.component_type(c.type_id) else {
+            out.push(Problem { at: c.id.clone(), field: "", message: "This component's type no longer exists. Remove the component" })
+            continue
+        }
+        let .Some(place) = template.regions.find({ r => r.name == c.slot }) else {
+            out.push(Problem { at: c.id.clone(), field: "", message: "The template has no region called ${c.slot}. Remove the component" })
+            continue
+        }
+        if !place.allowed_component_types.contains(c.type_id) {
+            out.push(Problem { at: c.id.clone(), field: "", message: "${def.name} is not allowed in ${c.slot}" })
+        }
+        check_values(def.fields, c.fields, known, c.id, "", mut out)
+    }
+    for place in template.regions {
+        let n: u64 = 0
+        for c in page.components { if c.slot == place.name { n += 1 } }
+        if n > place.max_components {
+            out.push(Problem { at: "", field: "", message: "${place.name} holds at most ${place.max_components} components, and has $n" })
+        }
+    }
+    out
+}
+
+pub fn check_item(item: Item, def: ItemType, known: Known) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if item.name.trim().len() == 0 { out.push(Problem { at: "", field: "name", message: "The item needs a name", missing: true }) }
+    check_values(def.fields, item.fields, known, "", "", mut out)
+    out
+}
+
+pub fn Known.is_image(k: Known, id: str) -> bool {
+    if k.media.get_view(id) is .Some(ct) { ct.starts_with("image/") } else { false }
+}
+
+priv fn wrong(mut out: Vec<Problem>, at: str, field: str, move message: str) {
+    out.push(Problem { at: at.clone(), field: field.clone(), message })
+}
+
+/// `prefix` is the group entry the values sit in, such as `cards/0/`.
+fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str, prefix: str, mut out: Vec<Problem>) {
+    for def in defs {
+        let path = "$prefix${def.name}"
+        let raw = text_of(values, def.name)
+        let empty = is_empty_value(def.kind, values.get_view(def.name))
+        if empty {
+            if def.required { out.push(Problem { at: at.clone(), field: path.clone(), message: "${def.label} is required", missing: true }) }
+            continue
+        }
+        let .Some(value) = values.get_view(def.name) else { continue }
+        match def.kind {
+            .Text | .Textarea => if !value.is_str() { wrong(mut out, at, path, "${def.label} must be text") },
+            .Boolean => if !value.is_bool() { wrong(mut out, at, path, "${def.label} must be yes or no") },
+            .Number => if !value.is_number() { wrong(mut out, at, path, "${def.label} must be a number") },
+            .Url => if !sitegore.kit.is_safe_url(raw) {
+                wrong(mut out, at, path, "${def.label} must be a path such as /about, or a full https:// address")
+            } else if is_media_path(raw) is .Some(id) {
+                if !known.media.contains(id) { wrong(mut out, at, path, "${def.label} links to a file that is no longer in the library") }
+            },
+            .Date => if !is_date(raw) { wrong(mut out, at, path, "${def.label} must be a date such as 2026-12-24") },
+            .Select => if !def.options.any({ o => o.value == raw }) { wrong(mut out, at, path, "${def.label} must be one of its options") },
+            .Media => if !known.is_image(raw) { wrong(mut out, at, path, "${def.label} names an image that is no longer in the library") },
+            .File => if (known.media.get_cloned(raw) ?? "") != "application/pdf" { wrong(mut out, at, path, "${def.label} names a PDF that is no longer in the library") },
+            .Page => if !known.pages.contains(raw) { wrong(mut out, at, path, "${def.label} links to a page that no longer exists") },
+            .Item => check_item_ref(def, raw, known, at, path, mut out),
+            .Items => for i in 0..value.len() {
+                if value.at_view(i) is .Some(v) { check_item_ref(def, v.as_str() ?? "", known, at, path, mut out) }
+            },
+            .Richtext => {
+                if rich_problem(raw) is .Some(why) { wrong(mut out, at, path, "${def.label} $why") }
+                let refs = Refs {}
+                collect_refs([def.clone()], values, mut refs)
+                for id in refs.media {
+                    if !known.media.contains(id) { wrong(mut out, at, path, "${def.label} links to a file that is no longer in the library") }
+                }
+            },
+            .Group => if !value.is_array() {
+                wrong(mut out, at, path, "${def.label} must be a list")
+            } else {
+                for i in 0..value.len() {
+                    if value.at_view(i) is .Some(entry) { check_values(def.fields, entry, known, at, "$path/$i/", mut out) }
+                }
+            },
+        }
+    }
+}
+
+priv fn check_item_ref(def: Field, id: str, known: Known, at: str, path: str, mut out: Vec<Problem>) {
+    match known.items.get_cloned(id) {
+        .None => wrong(mut out, at, path, "${def.label} names shared content that no longer exists"),
+        .Some(type_id) => if !def.item_types.contains(type_id) { wrong(mut out, at, path, "${def.label} does not accept that kind of shared content") },
+    }
+}
+
+fn is_empty_value(kind: Kind, value: Option<view std.json.Value>) -> bool {
+    let .Some(v) = value else { return true }
+    if v.is_null() { return true }
+    match kind {
+        .Boolean | .Number => false,
+        .Items | .Group => v.is_array() && v.len() == 0,
+        .Richtext => {
+            let raw = v.as_str() ?? ""
+            v.is_str() && sitegore.kit.rich_text_plain(raw).len() == 0
+        },
+        .Text | .Textarea | .Url | .Media | .File | .Date | .Select | .Page | .Item => v.is_str() && (v.as_str() ?? "").trim().len() == 0,
+    }
+}
+
+pub fn is_date(raw: str) -> bool {
+    if raw.len() != 10 { return false }
+    (try std.time.parse_date(raw)).is_ok()
+}
+
+/// Why `raw` is not rich text the CMS accepts, or `.None`.
+pub fn rich_problem(raw: str) -> Option<str> {
+    if !raw.starts_with("{") { return .None }
+    let doc = std.json.Value.parse(raw) catch { _ => return .Some("is not valid rich text") }
+    if sitegore.kit.type_of(doc) != "doc" { return .Some("is not a rich-text document") }
+    rich_node_problem(doc, 0)
+}
+
+const RICH_NODES: [str; 9] = ["doc", "paragraph", "text", "hardBreak", "heading", "bulletList", "orderedList", "listItem", "blockquote"]
+const RICH_MARKS: [str; 5] = ["bold", "italic", "underline", "strike", "link"]
+
+priv fn is_one_of(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn rich_node_problem(node: std.json.Value, depth: u64) -> Option<str> {
+    if depth > sitegore.kit.MAX_RICH_DEPTH { return .Some("is nested too deeply") }
+    let kind = sitegore.kit.type_of(node)
+    if !is_one_of(RICH_NODES, kind) { return .Some("has unsupported content: $kind") }
+    if kind == "heading" {
+        let level = sitegore.kit.heading_level(node)
+        if level != 2 && level != 3 { return .Some("has an unsupported heading level") }
+    }
+    if node.get_view("marks") is .Some(marks) {
+        for i in 0..marks.len() {
+            let .Some(mark) = marks.at_view(i) else { break }
+            let name = sitegore.kit.type_of(mark)
+            if !is_one_of(RICH_MARKS, name) { return .Some("has unsupported formatting: $name") }
+            if name == "link" && !sitegore.kit.is_safe_url(sitegore.kit.mark_href(mark)) { return .Some("has a link that is not a path or a web address") }
+        }
+    }
+    if node.get_view("content") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) {
+                if rich_node_problem(child, depth + 1) is .Some(why) { return .Some(why) }
+            }
+        }
+    }
+    .None
+}
+
+/// A page path: `/`, or slash-separated segments of ASCII letters, digits, `-` and `_`.
+pub fn check_path(path: str) -> () fails { Fault } {
+    if path == "/" { return }
+    let ok = path.starts_with("/") && !path.ends_with("/") && !path.contains("//") && path.len() <= 2048
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '/') { ok = false }
+    }
+    if !ok { fail .Bad { message: "$path is not a valid path. Use letters, numbers and hyphens, such as /about/team" } }
+}
+
+/// `text` as a URL segment or ID: lowercase ASCII words joined by hyphens.
+pub fn slugify(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        let low = std.text.lower_char(c)
+        let part = if (low >= 'a' && low <= 'z') || (low >= '0' && low <= '9') { std.text.from_scalar(low) }
+            else if low == 0xE6 { "ae" } else if low == 0xF8 || low == 0xF6 { "oe" } else if low == 0xE5 { "aa" }
+            else if low == 0xE4 { "ae" } else if low == 0xFC { "ue" } else if low >= 0xE8 && low <= 0xEB { "e" }
+            else if low == 0x27 || low == 0x2019 { continue }
+            else { gap = true; continue }
+        if gap && out.len() > 0 { out.push("-") }
+        gap = false
+        out.push(part)
+        if out.len() >= 80 { break }
+    }
+    out
+}
+
+/// An ID that starts with the readable `text`, or with `fallback` when nothing in it is readable.
+pub fn slug_or(text: str, fallback: str) -> str {
+    let slug = slugify(text)
+    if slug.len() == 0 { fallback.clone() } else { slug }
+}
+
+pub fn check_definition_fields(fields: Vec<Field>, known: Known, in_group: bool) -> () fails { Fault } {
+    let seen: Vec<str> = []
+    for f in fields {
+        if !is_field_name(f.name) { fail .Bad { message: "\"${f.name}\" is not a valid field name. Use lowercase letters, numbers and underscores, starting with a letter" } }
+        if seen.contains(f.name) { fail .Bad { message: "Two fields are called ${f.name}" } }
+        seen.push(f.name.clone())
+        if f.label.trim().len() == 0 { fail .Bad { message: "Field ${f.name} needs a label" } }
+        if f.kind == .Boolean && f.required { fail .Bad { message: "${f.label} is a yes/no field, which cannot be required" } }
+        if f.kind == .Select && f.options.len() == 0 { fail .Bad { message: "${f.label} needs at least one option" } }
+        if f.kind == .Group {
+            if in_group { fail .Bad { message: "${f.label}: a group cannot hold another group" } }
+            if f.fields.len() == 0 { fail .Bad { message: "${f.label} needs at least one field of its own" } }
+            check_definition_fields(f.fields, known, true)?
+        }
+        if f.kind == .Item || f.kind == .Items {
+            if f.item_types.len() == 0 { fail .Bad { message: "${f.label} needs at least one kind of shared content to choose from" } }
+            for id in f.item_types {
+                if known.item_type(id) is .None { fail .Bad { message: "${f.label} accepts a kind of shared content that does not exist: $id" } }
+            }
+        }
+    }
+}
+
+priv fn is_field_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_') { return false }
+    }
+    true
+}

@@ -1,0 +1,61 @@
+/// The API sites read content from. Every route needs an API key, so a site calls it from its server.
+namespace sitegore
+
+@derive(std.Json)
+struct ApiError { error: str, @std.Json(omit_empty: true) redirect: Option<str> = .None }
+
+@derive(std.Json)
+struct OneItem { item: PublishedItem, related: Vec<PublishedItem>, links: Vec<PageLink> }
+
+fn api_error(status: u16, message: str) -> http.Response {
+    http.Response.json<ApiError>(status, ApiError { error: message.clone() })
+}
+
+priv fn param(req: http.Request, name: str) -> str {
+    let query = std.bytes.to_str(req.query()) ?? ""
+    std.url.query_param(query, name) ?? ""
+}
+
+/// Answers `/api/headless/...`; `route` is the part after that, as a pattern.
+pub fn headless(req: http.Request, route: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    if !has_key(req)? { return api_error(401, "send a valid API key as Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer") }
+    let query = std.bytes.to_str(req.query()) ?? ""
+    if route == "content" {
+        let slug = param(req, "slug")
+        if live_content(slug)? is .Some(content) { return http.Response.json<Content>(200, content) }
+        return http.Response.json<ApiError>(404, ApiError { error: "nothing is published at $slug", redirect: alias_target(slug)? })
+    }
+    if route == "pages" {
+        let q = Query { limit: std.u64.MAX, sort: [] }
+        return http.Response.json<Vec<PageSummary>>(200, query_pages(q)?.pages)
+    }
+    if route == "query" { return http.Response.json<Listing>(200, query_pages(Query.parse(query, true)?)?) }
+    if route == "items" {
+        let q = Query.parse(query, false)?
+        let drafts = item_drafts(q.token ?? "")?
+        return http.Response.json<ItemListing>(200, query_items(q, drafts)?)
+    }
+    if route == "items/{id}" {
+        let id = req.param(0) ?? ""
+        let drafts = item_drafts(param(req, "token"))?
+        let found = resolve_items([id.clone()], drafts)?
+        let .Some(item) = found.find({ i => i.id == id }) else { return api_error(404, "no such item is live") }
+        found.retain({ i => i.id != id })
+        let refs = Refs {}
+        collect_refs(item.definitions, item.fields, mut refs)
+        for other in found { collect_refs(other.definitions, other.fields, mut refs) }
+        return http.Response.json<OneItem>(200, OneItem { item, related: found, links: live_links(refs.pages)? })
+    }
+    if route == "preview" {
+        let .Some(p) = read_preview_token(param(req, "token"))? else { return api_error(403, "the preview link is invalid or has expired") }
+        return http.Response.json<Content>(200, draft_content(p.page_id, p.editing)?)
+    }
+    api_error(404, "no such route")
+}
+
+/// Whether an item request may see drafts: only with an editing-preview token.
+priv fn item_drafts(token: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    if token.len() == 0 { return false }
+    let .Some(p) = read_preview_token(token)? else { fail .Forbidden { message: "the preview link is invalid or has expired" } }
+    p.editing
+}

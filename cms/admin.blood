@@ -1,0 +1,6 @@
+namespace sitegore
+const ADMIN_PATHS: [str; 2] = ["/admin", "/admin/login"]
+fn error_page(status: u16, title: str, message: str) -> http.Response { http.Response.text(status, "$title: $message") }
+fn admin(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    http.Response.text(200, "admin")
+}

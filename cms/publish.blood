@@ -1,0 +1,281 @@
+/// Everything that changes the live site: publishing, unpublishing, schedules and reviews.
+namespace sitegore
+
+@derive(sql.Row)
+struct LiveRow { slug: str, title: str, revision: i64, published_at: i64, published_by: str, unpublish_at: Option<i64> }
+
+@derive(sql.Row)
+pub struct Schedule { page_id: str, revision: i64, publish_at: i64, unpublish_at: Option<i64>, by_member: str, error: str }
+
+@derive(sql.Row)
+pub struct Review {
+    page_id: str, submission_id: str, doc: str, revision: i64, status: str, submitted_by: str, submitted_at: i64,
+    feedback: str, reviewed_by: Option<str>, publish_at: Option<i64>, unpublish_at: Option<i64>,
+}
+
+@derive(sql.Row)
+pub struct HistoryRow {
+    id: i64, event: str, revision: i64, title: str, slug: str, by_member: str, at: i64, note: str, has_doc: bool,
+}
+
+pub fn live_page(id: str) -> Option<LiveRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT slug, title, revision, published_at, published_by, unpublish_at FROM snapshots WHERE page_id = $id".query_opt<LiveRow>()?
+}
+
+/// The draft exactly as publishing would put it live. Fails while something required is missing.
+pub fn snapshot_page(page: Page, k: Known) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
+    let live = page.clone()
+    live.components.retain({ c => !c.hidden })
+    let problems = check_page(live, k)
+    if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
+    snapshot_unchecked(move live, k)?
+}
+
+/// A snapshot of a draft that may still have gaps, for previews.
+fn snapshot_unchecked(move page: Page, k: Known) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
+    page.components.retain({ c => !c.hidden })
+    let .Some(template) = k.template(page.template_id) else { fail .Bad { message: "The page's template no longer exists" } }
+    let refs = page_refs(page, template, k.component_types)
+    let used: Vec<ComponentType> = [t.clone() for t in k.component_types if page.components.any({ c => c.type_id == t.id })]
+    Snapshot { page, template, component_types: used, media: media_by_ids(refs.media)? }
+}
+
+priv fn add_history(page: Page, event: str, actor_id: str, note: str, doc: Option<str>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now()
+    let _ = sql"""
+        INSERT INTO history(page_id, event, revision, title, slug, by_member, at, note, doc)
+        VALUES(${page.id}, $event, ${page.revision}, ${page.title}, ${page.slug}, $actor_id, $at, $note, $doc)
+        """.exec()?
+}
+
+/// Puts `snap` live in place of what the page had, and tells the webhooks.
+/// `unpublish_at` replaces the page's expiry; `.None` keeps the one it has.
+priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, via: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    let id = snap.page.id.clone()
+    let slug = snap.page.slug.clone()
+    let revision = snap.page.revision
+    let at = now()
+    let before = live_paths(id)?
+    let paths: Vec<str> = [slug.clone()]
+    for alias in snap.page.aliases { paths.push(alias.clone()) }
+    for path in paths {
+        let taken = sql"SELECT title FROM snapshots s WHERE page_id <> $id AND (slug = $path OR EXISTS (SELECT 1 FROM live_aliases a WHERE a.page_id = s.page_id AND a.path = $path))".scalar_opt<str>()?
+        if taken is .Some(title) { fail .Conflict { message: "$path is already live as $title" } }
+    }
+    let expiry = match unpublish_at {
+        .Some(t) => Option.Some(t),
+        .None => sql"SELECT unpublish_at FROM snapshots WHERE page_id = $id".scalar_opt<i64>()?,
+    }
+    snap.page.published_revision = .Some(revision)
+    let doc = std.json.encode<Snapshot>(snap)
+    let summary = std.json.encode<Snapshot>(Snapshot {
+        page: Page { components: [], ..snap.page.clone() }, template: snap.template.clone(), media: snap.media.clone(),
+    })
+    let _ = sql"""
+        INSERT INTO snapshots(page_id, slug, title, doc, summary, revision, published_at, published_by, unpublish_at, unpublish_by)
+        VALUES($id, $slug, ${snap.page.title}, $doc, $summary, $revision, $at, $actor_id, $expiry, $actor_id)
+        ON CONFLICT (page_id) DO UPDATE SET slug = excluded.slug, title = excluded.title, doc = excluded.doc,
+            summary = excluded.summary, revision = excluded.revision, published_at = excluded.published_at,
+            published_by = excluded.published_by, unpublish_at = excluded.unpublish_at, unpublish_by = excluded.unpublish_by
+        """.exec()?
+    let _ = sql"DELETE FROM live_aliases WHERE page_id = $id".exec()?
+    for alias in snap.page.aliases {
+        let _ = sql"INSERT INTO live_aliases(path, page_id) VALUES($alias, $id)".exec()?
+    }
+    let _ = sql"DELETE FROM schedules WHERE page_id = $id".exec()?
+    set_published(id, .Some(revision))?
+    add_history(snap.page, "published", actor_id, via, .Some(doc))?
+    for path in before { if !paths.contains(path) { paths.push(path.clone()) } }
+    announce(Event { event: "page.published", page_id: .Some(id), revision: .Some(revision), slug: .Some(slug), paths })?
+}
+
+/// Every path that answers with the page now: its live path and aliases.
+priv fn live_paths(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT slug FROM snapshots WHERE page_id = $id UNION ALL SELECT path FROM live_aliases WHERE page_id = $id")?
+}
+
+priv fn check_times(publish_at: Option<i64>, unpublish_at: Option<i64>) -> () needs { std.sys.Clock } fails { Fault } {
+    let t = now()
+    if publish_at is .Some(p) { if p <= t { fail .Bad { message: "The publishing time has already passed" } } }
+    if unpublish_at is .Some(u) {
+        if u <= (publish_at ?? t) { fail .Bad { message: "The page must go offline after it goes live, and in the future" } }
+    }
+}
+
+priv fn need_publisher(actor: Actor) -> () fails { Fault } {
+    if !actor.can_publish() { fail .Forbidden { message: "Editors submit pages for review. A reviewer or administrator publishes them" } }
+}
+
+priv fn same_revision(page: Page, revision: i64) -> () fails { Fault } {
+    if page.revision != revision { fail .Conflict { message: "The page changed after you opened it. Reload to see the latest version" } }
+}
+
+/// Publishes the saved draft now, or at `publish_at`.
+pub fn publish_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64>, unpublish_at: Option<i64>) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    need_publisher(actor)?
+    check_times(publish_at, unpublish_at)?
+    let page = load_page(actor, id)?
+    same_revision(page, revision)?
+    let snap = snapshot_page(page, known()?)?
+    match publish_at {
+        .None => go_live(actor.id, move snap, unpublish_at, "")?,
+        .Some(at) => schedule_snapshot(actor, snap, at, unpublish_at)?,
+    }
+}
+
+priv fn schedule_snapshot(actor: Actor, snap: Snapshot, at: i64, unpublish_at: Option<i64>) -> ()
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let doc = std.json.encode<Snapshot>(snap)
+    let _ = sql"""
+        INSERT INTO schedules(page_id, doc, revision, publish_at, unpublish_at, by_member)
+        VALUES(${snap.page.id}, $doc, ${snap.page.revision}, $at, $unpublish_at, ${actor.id})
+        ON CONFLICT (page_id) DO UPDATE SET doc = excluded.doc, revision = excluded.revision, publish_at = excluded.publish_at,
+            unpublish_at = excluded.unpublish_at, by_member = excluded.by_member, error = ''
+        """.exec()?
+    add_history(snap.page, "scheduled", actor.id, std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 }), .None)?
+}
+
+pub fn cancel_schedule(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    need_publisher(actor)?
+    let page = load_page(actor, id)?
+    if sql"DELETE FROM schedules WHERE page_id = $id".exec()? == 0 { fail .Missing }
+    add_history(page, "schedule_cancelled", actor.id, "", .None)?
+}
+
+pub fn schedule_of(id: str) -> Option<Schedule> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT page_id, revision, publish_at, unpublish_at, by_member, error FROM schedules WHERE page_id = $id".query_opt<Schedule>()?
+}
+
+/// Sets when the live page goes offline by itself; `.None` keeps it online.
+pub fn set_expiry(actor: Actor, id: str, at: Option<i64>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    need_publisher(actor)?
+    check_times(.None, at)?
+    let page = load_page(actor, id)?
+    if sql"UPDATE snapshots SET unpublish_at = $at, unpublish_by = ${actor.id} WHERE page_id = $id".exec()? == 0 {
+        fail .Conflict { message: "The page is not live" }
+    }
+    let note = match at { .Some(t) => std.time.format_rfc3339(std.time.Timestamp { ns: t * 1_000_000_000 }), .None => "" }
+    add_history(page, "expiry_changed", actor.id, note, .None)?
+}
+
+/// Takes the page offline at once. The draft and the pages below it stay as they are.
+pub fn unpublish_page(actor: Actor, id: str, via: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    need_publisher(actor)?
+    let page = load_page(actor, id)?
+    take_offline(actor.id, page, via)?
+}
+
+priv fn take_offline(actor_id: str, page: Page, via: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let paths = live_paths(page.id)?
+    if paths.len() == 0 { return }
+    let _ = sql"DELETE FROM snapshots WHERE page_id = ${page.id}".exec()?
+    set_published(page.id, .None)?
+    add_history(page, "unpublished", actor_id, via, .None)?
+    announce(Event { event: "page.unpublished", page_id: .Some(page.id.clone()), paths })?
+}
+
+pub fn submit_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64>, unpublish_at: Option<i64>) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    check_times(publish_at, unpublish_at)?
+    let page = load_page(actor, id)?
+    same_revision(page, revision)?
+    let doc = std.json.encode<Snapshot>(snapshot_page(page, known()?)?)
+    let submission = random_hex(8)
+    let at = now()
+    let _ = sql"""
+        INSERT INTO reviews(page_id, submission_id, doc, revision, status, submitted_by, submitted_at, publish_at, unpublish_at)
+        VALUES($id, $submission, $doc, $revision, 'submitted', ${actor.id}, $at, $publish_at, $unpublish_at)
+        ON CONFLICT (page_id) DO UPDATE SET submission_id = excluded.submission_id, doc = excluded.doc, revision = excluded.revision,
+            status = excluded.status, submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, feedback = '',
+            reviewed_by = NULL, publish_at = excluded.publish_at, unpublish_at = excluded.unpublish_at
+        """.exec()?
+    add_history(page, "submitted", actor.id, "", .None)?
+}
+
+pub fn review_of(id: str) -> Option<Review> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT page_id, submission_id, doc, revision, status, submitted_by, submitted_at, feedback, reviewed_by, publish_at, unpublish_at FROM reviews WHERE page_id = $id".query_opt<Review>()?
+}
+
+/// Approves or turns down exactly the submission the reviewer looked at.
+pub fn decide_review(actor: Actor, id: str, submission: str, approve: bool, feedback: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    need_publisher(actor)?
+    let page = load_page(actor, id)?
+    let .Some(review) = review_of(id)? else { fail .Missing }
+    if review.submission_id != submission || review.status != "submitted" { fail .Conflict { message: "This submission was already decided or replaced" } }
+    if !approve {
+        if feedback.trim().len() == 0 { fail .Bad { message: "Say what needs to change" } }
+        let _ = sql"UPDATE reviews SET status = 'changes_requested', feedback = $feedback, reviewed_by = ${actor.id} WHERE page_id = $id".exec()?
+        add_history(page, "changes_requested", actor.id, feedback, .None)?
+        return
+    }
+    let snap = snapshot_page(page, known()?)?
+    if page.revision != review.revision || std.json.encode<Snapshot>(snap) != review.doc {
+        fail .Conflict { message: "The page changed after it was submitted. Ask for a new submission" }
+    }
+    let _ = sql"UPDATE reviews SET status = 'approved', feedback = $feedback, reviewed_by = ${actor.id} WHERE page_id = $id".exec()?
+    add_history(page, "approved", actor.id, feedback, .None)?
+    let later = match review.publish_at { .Some(t) => t > now(), .None => false }
+    if later { schedule_snapshot(actor, snap, review.publish_at ?? 0, review.unpublish_at)? } else {
+        check_times(.None, review.unpublish_at)?
+        go_live(actor.id, move snap, review.unpublish_at, "review")?
+    }
+}
+
+pub fn page_history(id: str) -> Vec<HistoryRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, event, revision, title, slug, by_member, at, note, doc IS NOT NULL AS has_doc FROM history WHERE page_id = $id ORDER BY id DESC LIMIT 200".query_as<HistoryRow>()?
+}
+
+pub fn history_snapshot(page_id: str, entry: i64) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(doc) = sql"SELECT doc FROM history WHERE id = $entry AND page_id = $page_id".scalar_opt<str>()? else { fail .Missing }
+    from_doc<Snapshot>(doc)?
+}
+
+/// Copies a published version's content into the draft. The path and aliases stay as they are.
+pub fn restore_page(actor: Actor, id: str, entry: i64) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let page = load_page(actor, id)?
+    let Snapshot { page: old, .. } = history_snapshot(id, entry)?
+    page.title = old.title.clone()
+    page.template_id = old.template_id.clone()
+    page.components = old.components.clone()
+    page.seo = old.seo.clone()
+    page.fields = old.fields.clone()
+    save_page(actor, move page)?
+}
+
+/// Publishes what is due and takes expired pages offline. A schedule that cannot go live keeps its
+/// reason and waits for a person.
+pub fn run_due() -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let t = now()
+    let done: u64 = 0
+    for id in sql.column<str>(sql"SELECT page_id FROM schedules WHERE publish_at <= $t AND error = '' ORDER BY publish_at")? {
+        let .Some(s) = schedule_of(id)? else { continue }
+        let doc = sql"SELECT doc FROM schedules WHERE page_id = $id".scalar<str>()?
+        let why = try {
+            // A page whose whole online period passed while the server was down is never shown.
+            if s.unpublish_at is .Some(end) { if end <= t { fail Fault.Bad { message: "Its time online has already passed" } } }
+            go_live(s.by_member, from_doc<Snapshot>(doc)?, s.unpublish_at, "schedule")?
+            ""
+        } catch {
+            Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } => message,
+            Fault.Missing => "The page no longer exists",
+            _ => ?,
+        }
+        if why.len() > 0 { let _ = sql"UPDATE schedules SET error = $why WHERE page_id = $id".exec()? }
+        done += 1
+    }
+    for id in sql.column<str>(sql"SELECT page_id FROM snapshots WHERE unpublish_at <= $t")? {
+        let doc = sql"SELECT doc FROM pages WHERE id = $id".scalar<str>()?
+        let by = sql"SELECT coalesce(unpublish_by, published_by) FROM snapshots WHERE page_id = $id".scalar<str>()?
+        take_offline(by, from_doc<Page>(doc)?, "expiry")?
+        done += 1
+    }
+    done
+}

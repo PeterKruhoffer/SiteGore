@@ -1,0 +1,41 @@
+/// API keys: what a site sends to read content. Only a key's hash is stored.
+namespace sitegore
+
+@derive(sql.Row)
+pub struct KeyRow { id: str, name: str, hint: str, created_by: str, created_at: i64, last_used_at: Option<i64> }
+
+pub fn list_keys() -> Vec<KeyRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, hint, created_by, created_at, last_used_at FROM api_keys ORDER BY created_at DESC".query_as<KeyRow>()?
+}
+
+/// Creates a key and returns it. It is never shown again.
+pub fn create_key(actor: Actor, name: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if name.trim().len() == 0 { fail .Bad { message: "Name the site or app that will use the key" } }
+    let key = "sg_${random_hex(24)}"
+    store_key(random_hex(6), name.trim(), key, actor.id)?
+    key
+}
+
+fn store_key(id: str, name: str, key: str, by: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let t = now()
+    let hint: str = key[key.floor_char_boundary(key.len() - 4)..].clone()
+    let _ = sql"""
+        INSERT INTO api_keys(id, name, hash, hint, created_by, created_at) VALUES($id, $name, ${sha256_hex(key)}, $hint, $by, $t)
+        ON CONFLICT (id) DO UPDATE SET hash = excluded.hash, hint = excluded.hint
+        """.exec()?
+}
+
+pub fn delete_key(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if sql"DELETE FROM api_keys WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+/// Whether the request carries a valid key. Notes when a key was last used, to the minute.
+pub fn has_key(req: http.Request) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(key) = req.bearer() else { return false }
+    let .Some(id) = sql"SELECT id FROM api_keys WHERE hash = ${sha256_hex(key)}".scalar_opt<str>()? else { return false }
+    let t = now()
+    let _ = sql"UPDATE api_keys SET last_used_at = $t WHERE id = $id AND (last_used_at IS NULL OR last_used_at < ${t - 60})".exec()?
+    true
+}

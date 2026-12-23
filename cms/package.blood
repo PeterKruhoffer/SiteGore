@@ -1,0 +1,13 @@
+/// SiteGore: a headless CMS with an admin, on `pkg/http` and PostgreSQL.
+Package {
+    name: "sitegore"
+    version: "0.1.0"
+    entry: "sitegore.main"
+    deps: [
+        Dep { name: "sitegore.kit", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

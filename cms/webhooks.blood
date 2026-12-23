@@ -1,0 +1,107 @@
+/// Tells other systems when live content changes. Events are stored in the transaction that makes
+/// the change, so an event exists exactly when its change does; a background task sends them.
+namespace sitegore
+
+@derive(std.Json)
+pub struct Event {
+    id: str = "",
+    occurred_at: i64 = 0,
+    event: str,
+    @std.Json(omit_empty: true) page_id: Option<str> = .None,
+    @std.Json(omit_empty: true) item_id: Option<str> = .None,
+    revision: Option<i64> = .None,
+    slug: Option<str> = .None,
+    /// Every path whose content changed.
+    paths: Vec<str> = [],
+}
+
+fn announce(move event: Event) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    event.id = random_hex(16)
+    event.occurred_at = now()
+    let payload = std.json.encode<Event>(event)
+    let _ = sql"""
+        INSERT INTO deliveries(webhook_id, event_id, event, payload, created_at, next_at)
+        SELECT id, ${event.id}, ${event.event}, $payload, ${event.occurred_at}, ${event.occurred_at} FROM webhooks
+        """.exec()?
+}
+
+@derive(sql.Row)
+pub struct WebhookRow { id: str, url: str, created_at: i64 }
+
+@derive(sql.Row)
+pub struct DeliveryRow { id: i64, url: str, event: str, created_at: i64, attempts: i64, next_at: Option<i64>, delivered_at: Option<i64>, error: str }
+
+@derive(sql.Row)
+struct DueRow { id: i64, url: str, secret: str, event_id: str, payload: str, attempts: i64 }
+
+const MAX_ATTEMPTS: i64 = 10
+
+pub fn list_webhooks() -> Vec<WebhookRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, url, created_at FROM webhooks ORDER BY created_at".query_as<WebhookRow>()?
+}
+
+pub fn list_deliveries() -> Vec<DeliveryRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT d.id, w.url, d.event, d.created_at, d.attempts, d.next_at, d.delivered_at, d.error FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id ORDER BY d.id DESC LIMIT 50".query_as<DeliveryRow>()?
+}
+
+/// Adds an endpoint and returns the secret that signs its deliveries.
+pub fn create_webhook(actor: Actor, url: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if !(url.starts_with("https://") || url.starts_with("http://")) || !sitegore.kit.is_safe_url(url) { fail .Bad { message: "Enter a full http:// or https:// address" } }
+    let secret = random_hex(32)
+    let _ = sql"INSERT INTO webhooks(id, url, secret, created_at) VALUES(${random_hex(6)}, $url, $secret, ${now()})".exec()?
+    secret
+}
+
+pub fn delete_webhook(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if sql"DELETE FROM webhooks WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+/// Puts a delivery back in the queue.
+pub fn resend_delivery(actor: Actor, id: i64) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if sql"UPDATE deliveries SET next_at = ${now()}, attempts = 0, error = '' WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+/// Sends every due delivery once. A failed one is tried again after 30 seconds, then after twice as
+/// long each time up to an hour, ten times in all. Claiming a row for a minute before sending keeps
+/// two servers on one database from sending it at the same time.
+pub fn deliver_due() -> u64 needs { sql.Db, http.Client, std.sys.Clock } fails { sql.Error } {
+    let sent: u64 = 0
+    let t = now()
+    let due = sql"""
+        UPDATE deliveries d SET next_at = ${t + 60}, attempts = d.attempts + 1 FROM webhooks w
+        WHERE w.id = d.webhook_id AND d.id IN (SELECT id FROM deliveries WHERE next_at <= $t ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED)
+        RETURNING d.id, w.url, w.secret, d.event_id, d.payload, d.attempts
+        """.returning_all<DueRow>()?
+    for d in due {
+        let at = now()
+        let error = send_delivery(d, at)
+        sent += 1
+        if error.len() == 0 {
+            let _ = sql"UPDATE deliveries SET delivered_at = $at, next_at = NULL, error = '' WHERE id = ${d.id}".exec()?
+            continue
+        }
+        let wait: i64 = 30
+        for _ in 1i64..d.attempts { wait = std.num.min(wait * 2, 3600) }
+        let next: Option<i64> = if d.attempts >= MAX_ATTEMPTS { .None } else { .Some(at + wait) }
+        let _ = sql"UPDATE deliveries SET next_at = $next, error = $error WHERE id = ${d.id}".exec()?
+    }
+    sent
+}
+
+/// Why sending failed, or "" when the endpoint answered 2xx.
+priv fn send_delivery(d: DueRow, at: i64) -> str needs { http.Client } {
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(d.secret, "$at.${d.payload}"))
+    try {
+        let req = http.ClientRequest.post(d.url)
+            .with_json_body(d.payload)
+            .with_header("X-Sitegore-Delivery", d.event_id)?
+            .with_header("X-Sitegore-Timestamp", "$at")?
+            .with_header("X-Sitegore-Signature", "sha256=$signature")?
+            .with_timeout(http.ClientTimeout { total_ms: 10_000 })
+        let res = http.Client.execute(req)?
+        if res.is_ok() { "" } else { "HTTP ${res.status}" }
+    } catch { _ => "could not connect" }
+}
