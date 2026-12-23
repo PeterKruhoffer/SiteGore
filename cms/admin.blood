@@ -203,8 +203,8 @@ fn login(req: http.Request, post: bool) -> http.Response needs { sql.Db, std.sys
     if post {
         let f = Form.read(req)
         username = f.get("username")
-        let result: Option<str> = try {
-            Option.Some(sign_in(username, f.get("password"))?)
+        let result: Option<SignedIn> = try {
+            Option.Some(sign_in_on(username, f.get("password"), device_token(req))?)
         } catch {
             Fault.Bad { message } | Fault.Forbidden { message } | Fault.Conflict { message } | Fault.Unavailable { message } => {
                 problem = message
@@ -213,8 +213,9 @@ fn login(req: http.Request, post: bool) -> http.Response needs { sql.Db, std.sys
             Fault.Missing => Option.None,
             _ => ?,
         }
-        if result is .Some(session) {
-            return redirect("/admin").with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
+        if result is .Some(signed) {
+            return redirect("/admin").with_added_header("Set-Cookie", session_cookie(signed.session, is_secure(req), SESSION_SECONDS.to_u64()))
+                .with_added_header("Set-Cookie", device_cookie(signed.device, is_secure(req)))
         }
     }
     let warn = kit.html.when(problem.len() > 0, kit.html"<p class=\"warn\" role=\"alert\">$problem</p>")

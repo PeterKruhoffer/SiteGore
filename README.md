@@ -93,7 +93,7 @@ Paste `https://<your CMS>/mcp` into an app that supports MCP and sign-in. It ope
 - SiteGore builds with a copy of Blood's HTTP package that accepts up to 100 header lines and 32 KiB of headers per request, instead of 32 lines and 8 KiB. See `vendor/http/PATCHES.md`.
 - Blood's PostgreSQL client connects over IPv4 only and refuses a certificate it cannot verify, hence `sslmode=disable` on private networks.
 - A worker reads the body of an upload itself, so other requests on that worker can wait up to about 20 ms during a 10 MB upload. Storing the file and reading files run on threads of their own.
-- Eight wrong passwords lock a username for ten minutes, for its owner too.
+- Eight wrong passwords lock a username for ten minutes. A browser its member signed in from before keeps a device cookie and has eight tries of its own, so a guesser cannot lock them out of it; a new password forgets those browsers. Limit sign-in attempts per address at the reverse proxy too.
 
 ## Test
 
