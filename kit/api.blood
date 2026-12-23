@@ -1,0 +1,227 @@
+/// The JSON that `/api/headless/...` returns, as a site reads it. Unknown fields are ignored and
+/// missing ones take their defaults, so a site keeps working while the CMS grows.
+namespace sitegore.kit
+
+@derive(std.Json)
+pub struct Choice {
+    value: str,
+    label: str = "",
+}
+
+/// A field definition. `kind` is the CMS's kind name, such as `text`, `richtext`, `media` or `group`.
+@derive(std.Json)
+pub struct Field {
+    name: str,
+    label: str = "",
+    kind: str = "text",
+    required: bool = false,
+    options: Vec<Choice> = [],
+    fields: Vec<Field> = [],
+    item_types: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ComponentType {
+    id: str,
+    name: str = "",
+    renderer: str = "",
+    fields: Vec<Field> = [],
+}
+
+@derive(std.Json)
+pub struct Region {
+    name: str,
+}
+
+@derive(std.Json)
+pub struct Template {
+    id: str,
+    name: str = "",
+    regions: Vec<Region> = [],
+    fields: Vec<Field> = [],
+}
+
+/// One component on a page. `fields` maps field names to values.
+@derive(std.Json)
+pub struct Component {
+    id: str,
+    type_id: str,
+    @std.Json(rename: "region") slot: str = "main",
+    fields: std.json.Value = std.json.Value.Null,
+}
+
+@derive(std.Json)
+pub struct Seo {
+    title: str = "",
+    description: str = "",
+    image: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Page {
+    id: str,
+    title: str = "",
+    slug: str,
+    aliases: Vec<str> = [],
+    template_id: str = "",
+    components: Vec<Component> = [],
+    seo: Seo = Seo {},
+    fields: std.json.Value = std.json.Value.Null,
+    revision: i64 = 0,
+    published_revision: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct Media {
+    id: str,
+    filename: str = "",
+    content_type: str = "",
+    size: i64 = 0,
+    alt: str = "",
+}
+
+@derive(std.Json)
+pub struct PageLink {
+    id: str,
+    slug: str,
+    title: str = "",
+}
+
+/// Shared content. `unpublished` marks a draft shown in an editing preview.
+@derive(std.Json)
+pub struct Item {
+    id: str,
+    type_id: str,
+    name: str = "",
+    fields: std.json.Value = std.json.Value.Null,
+    revision: i64 = 0,
+    definitions: Vec<Field> = [],
+    media: Vec<Media> = [],
+    unpublished: bool = false,
+}
+
+/// One page with what it refers to: media, live pages and shared items.
+@derive(std.Json)
+pub struct Content {
+    page: Page,
+    template: Template,
+    component_types: Vec<ComponentType> = [],
+    media: Vec<Media> = [],
+    links: Vec<PageLink> = [],
+    items: Vec<Item> = [],
+}
+
+/// A page in a listing, without its components.
+@derive(std.Json)
+pub struct PageSummary {
+    id: str,
+    title: str = "",
+    slug: str,
+    template_id: str = "",
+    revision: i64 = 0,
+    fields: std.json.Value = std.json.Value.Null,
+}
+
+@derive(std.Json)
+pub struct Listing {
+    pages: Vec<PageSummary> = [],
+    total: u64 = 0,
+    offset: u64 = 0,
+    limit: u64 = 0,
+    media: Vec<Media> = [],
+    links: Vec<PageLink> = [],
+    items: Vec<Item> = [],
+}
+
+@derive(std.Json)
+pub struct ItemListing {
+    items: Vec<Item> = [],
+    total: u64 = 0,
+    offset: u64 = 0,
+    limit: u64 = 0,
+    related: Vec<Item> = [],
+    links: Vec<PageLink> = [],
+}
+
+@derive(std.Json)
+pub struct OneItem {
+    item: Item,
+    related: Vec<Item> = [],
+    links: Vec<PageLink> = [],
+}
+
+@derive(std.Json)
+pub struct ApiError {
+    error: str = "",
+    redirect: Option<str> = .None,
+}
+
+/// What a value refers to, gathered from a content response or a listing.
+pub struct Refs {
+    media: Vec<Media> = [],
+    links: Vec<PageLink> = [],
+    items: Vec<Item> = [],
+}
+
+pub fn Content.refs(c: Content) -> Refs {
+    let r = Refs { media: c.media.clone(), links: c.links.clone(), items: c.items.clone() }
+    for item in c.items { for m in item.media { if !r.media.any({ x => x.id == m.id }) { r.media.push(m.clone()) } } }
+    r
+}
+
+pub fn Listing.refs(l: Listing) -> Refs {
+    let r = Refs { media: l.media.clone(), links: l.links.clone(), items: l.items.clone() }
+    for item in l.items { for m in item.media { if !r.media.any({ x => x.id == m.id }) { r.media.push(m.clone()) } } }
+    r
+}
+
+pub fn ItemListing.refs(l: ItemListing) -> Refs {
+    let r = Refs { links: l.links.clone(), items: l.related.clone() }
+    for item in l.items { for m in item.media { if !r.media.any({ x => x.id == m.id }) { r.media.push(m.clone()) } } }
+    for item in l.related { for m in item.media { if !r.media.any({ x => x.id == m.id }) { r.media.push(m.clone()) } } }
+    r
+}
+
+pub fn Refs.media_of(r: Refs, id: str) -> Option<Media> {
+    if id.len() == 0 { return .None }
+    r.media.find({ m => m.id == id })
+}
+
+/// The live page a page field points at; `.None` when it is not live.
+pub fn Refs.link_of(r: Refs, id: str) -> Option<PageLink> {
+    if id.len() == 0 { return .None }
+    r.links.find({ l => l.id == id })
+}
+
+pub fn Refs.item_of(r: Refs, id: str) -> Option<Item> {
+    if id.len() == 0 { return .None }
+    r.items.find({ i => i.id == id })
+}
+
+/// The text of a string field, or "".
+pub fn text(fields: std.json.Value, name: str) -> str {
+    if fields.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+pub fn flag(fields: std.json.Value, name: str) -> bool {
+    if fields.get_view(name) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+pub fn number(fields: std.json.Value, name: str) -> Option<f64> {
+    if fields.get_view(name) is .Some(v) { if v.is_number() { return .Some(v.as_f64() ?? 0.0) } }
+    .None
+}
+
+/// The entries of a group or items field; non-objects and non-strings are left as they are.
+pub fn list(fields: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if fields.get_view(name) is .Some(v) {
+        for i in 0..v.len() { if v.at_view(i) is .Some(entry) { out.push(entry.to_owned()) } }
+    }
+    out
+}
+
+/// The IDs in an items field.
+pub fn ids(fields: std.json.Value, name: str) -> Vec<str> {
+    [v.as_str() ?? "" for v in list(fields, name) if v.is_str()]
+}

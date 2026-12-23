@@ -1,2 +1,75 @@
+/// The Claret & Co. website: pages from SiteGore, rendered on the server.
 namespace site
-pub fn main() {}
+
+/// What the site is told by its environment.
+pub struct Config {
+    /// Where this server reaches the CMS.
+    cms_url: str,
+    /// Where browsers reach the CMS, for media and the preview bridge.
+    public_url: str,
+    api_key: str,
+    port: u16,
+    /// This site's own address, for canonical links and the sitemap; "" takes it from each request.
+    site_url: str,
+    assets: str,
+}
+
+priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.trim().len() == 0 { fallback.clone() } else { value.trim() }
+}
+
+priv fn trim_slash(url: str) -> str {
+    let out = url.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn read_config() -> Config needs { std.sys.Env } {
+    let cms = trim_slash(env("SITEGORE_URL", ""))
+    Config {
+        public_url: trim_slash(env("SITEGORE_PUBLIC_URL", cms)),
+        cms_url: cms,
+        api_key: env("SITEGORE_API_KEY", ""),
+        port: (std.num.parse_u64(env("PORT", "4000")) ?? 4000).to_u16(),
+        site_url: trim_slash(env("SITE_URL", "")),
+        assets: env("SITE_ASSETS", "site/assets"),
+    }
+}
+
+priv fn serve(config: Config, assets: Assets) -> () needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, http.Client
+} fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen_on(http.ANY_ADDR, config.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("The site listens on port ${config.port} and reads ${config.cms_url}")
+    provide { Site(config, assets) } {
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let config = read_config()
+        let why = if config.cms_url.len() == 0 { "Set SITEGORE_URL to the CMS's address, such as http://localhost:3000" }
+            else if config.api_key.len() == 0 { "Set SITEGORE_API_KEY to an API key from the CMS" }
+            else { "" }
+        if why.len() > 0 {
+            std.sys.Stdio.eprintln("The site cannot start. $why")
+            return 1
+        }
+        let problem = try {
+            let assets = Assets.load(config.assets)?
+            serve(config, assets)?
+            ""
+        } catch {
+            std.sys.IoError { path, kind } => "Cannot use $path: $kind",
+            _ => "Two of its routes overlap",
+        }
+        if problem.len() == 0 { return 0 }
+        std.sys.Stdio.eprintln("The site cannot start. $problem")
+        1
+    }
+}

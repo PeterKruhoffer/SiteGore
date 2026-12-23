@@ -1,0 +1,5 @@
+/// `html"..."` in this package is the kit's escaping template.
+namespace site.html
+
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> sitegore.kit.html.Builder { sitegore.kit.html.begin(holes, static_bytes) }

@@ -1,0 +1,57 @@
+/// What a site adds so that editors can preview drafts inside the CMS: marks that tell the CMS's
+/// bridge which component and field an element shows, the bridge script, and the headers that let
+/// the CMS frame the page.
+namespace sitegore.kit
+
+/// The bridge's marks. Off for live pages, which carry none.
+@derive(Copy)
+pub struct Marks { on: bool }
+
+pub fn Marks.live() -> Marks { Marks { on: false } }
+pub fn Marks.preview() -> Marks { Marks { on: true } }
+
+/// ` data-sg-component="<id>"`, for a component's root element.
+pub fn Marks.component(m: Marks, id: str) -> html.Html {
+    html.when(m.on, html" data-sg-component=\"$id\"")
+}
+
+/// ` data-sg-field="<name>"`, for an element that shows one field.
+pub fn Marks.field(m: Marks, name: str) -> html.Html {
+    html.when(m.on, html" data-sg-field=\"$name\"")
+}
+
+/// The mark for a field inside entry `index` of a group, as `group/0/field`.
+pub fn Marks.entry_field(m: Marks, group: str, index: u64, name: str) -> html.Html {
+    html.when(m.on, html" data-sg-field=\"$group/$index/$name\"")
+}
+
+/// The scheme, host and port of `url`, such as `https://cms.example.com`.
+pub fn origin(url: str) -> str {
+    let start = (url.find("://") ?? 0) + 3
+    if start > url.len() { return url.clone() }
+    let end = url.find_from("/", start) ?? url.len()
+    url[0..end].clone()
+}
+
+/// The CMS's bridge script, for `<head>` in previews.
+pub fn bridge_script(public_url: str) -> html.Html {
+    html"<script src=\"$public_url/assets/bridge.js\" defer></script>"
+}
+
+/// Preview answers: only the CMS may frame them, and nobody may keep them.
+pub fn preview_response(move res: http.Response, public_url: str) -> http.Response {
+    res.with_header("Content-Security-Policy", "frame-ancestors ${origin(public_url)}")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Robots-Tag", "noindex")
+}
+
+/// Where browsers load a media file from.
+pub fn media_url(public_url: str, m: Media) -> str {
+    if m.filename.len() == 0 { return "$public_url/media/${m.id}" }
+    "$public_url/media/${m.id}/${encode(m.filename)}"
+}
+
+/// Rich text as markup, with media links pointing at the CMS.
+pub fn rich(value: str, public_url: str) -> html.Html {
+    html.Html.trusted(rich_text_html(value, public_url).into_str())
+}

@@ -1,0 +1,79 @@
+/// A small client for the headless API. It runs on the site's server: the API key never reaches a
+/// browser.
+namespace sitegore.kit
+
+pub struct Cms {
+    /// Where the site's server reaches the CMS, without a trailing slash.
+    url: str,
+    key: str,
+}
+
+/// Why the CMS gave no content.
+@derive(Show)
+pub enum CmsError {
+    /// Nothing answered, or it answered with something that is not the API.
+    Unreachable { message: str },
+    /// Nothing is published there. `redirect` is the page's path when the path is an alias.
+    NotFound { redirect: Option<str> },
+    /// The CMS refused, for example for a wrong API key or an expired preview token.
+    Refused { status: u16, message: str },
+}
+
+pub fn Cms.new(url: str, key: str) -> Cms {
+    let base = url.trim()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    Cms { url: base, key: key.trim() }
+}
+
+/// `value` encoded for a query string.
+pub fn encode(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+/// GET `/api/headless/{route}` and decode the answer as `T`.
+pub fn Cms.get<T: std.Json>(c: Cms, route: str) -> T needs { http.Client } fails { CmsError } {
+    let url = "${c.url}/api/headless/$route"
+    let options = http.RequestOptions {
+        bearer: .Some(c.key.clone()),
+        timeout: .Some(http.ClientTimeout { connect_ms: 2_000, headers_ms: 8_000, total_ms: 10_000, idle_ms: 5_000 }),
+    }
+    let res = http.Client.get(url, options) catch { e => fail .Unreachable { message: e.describe() } }
+    if res.status == 200 {
+        return res.json<T>() catch { e => fail .Unreachable { message: "the CMS sent JSON this site cannot read: ${e.describe()}" } }
+    }
+    let err = res.json<ApiError>() catch { _ => fail .Unreachable { message: "the CMS answered ${res.status} without an API error" } }
+    if res.status == 404 && route.starts_with("content?") { fail .NotFound { redirect: err.redirect } }
+    fail .Refused { status: res.status, message: err.error }
+}
+
+/// The live page at `slug`.
+pub fn Cms.content(c: Cms, slug: str) -> Content needs { http.Client } fails { CmsError } {
+    c.get<Content>("content?slug=${encode(slug)}")?
+}
+
+/// The draft a preview token names, gaps included.
+pub fn Cms.preview(c: Cms, token: str) -> Content needs { http.Client } fails { CmsError } {
+    c.get<Content>("preview?token=${encode(token)}")?
+}
+
+/// Every live page, without components: enough for menus, breadcrumbs and sitemaps.
+pub fn Cms.pages(c: Cms) -> Vec<PageSummary> needs { http.Client } fails { CmsError } {
+    c.get<Vec<PageSummary>>("pages")?
+}
+
+/// Live pages filtered, sorted and paged. `params` is a query string such as
+/// `parent=/journal&template=article&sort=-field.date&limit=6`; [[encode]] its values.
+pub fn Cms.query(c: Cms, params: str) -> Listing needs { http.Client } fails { CmsError } {
+    c.get<Listing>("query?$params")?
+}
+
+/// Live shared items, with the same parameters as [[Cms.query]] but `type` for the item type.
+pub fn Cms.items(c: Cms, params: str) -> ItemListing needs { http.Client } fails { CmsError } {
+    c.get<ItemListing>("items?$params")?
+}
+
+pub fn Cms.item(c: Cms, id: str) -> OneItem needs { http.Client } fails { CmsError } {
+    c.get<OneItem>("items/${encode(id)}")?
+}

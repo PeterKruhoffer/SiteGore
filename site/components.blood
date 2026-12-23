@@ -1,0 +1,432 @@
+/// One renderer per component type. Each root element carries the component's preview mark, and
+/// each element that shows one field carries that field's. A draft may leave required fields
+/// empty: previews show the gap, live pages never have one.
+namespace site
+
+/// Shows an editor that `label` is still empty; nothing on a live page.
+pub fn missing(marks: sitegore.kit.Marks, label: str) -> sitegore.kit.html.Html {
+    sitegore.kit.html.when(marks.on, html"<span class=\"gap\">$label is empty</span>")
+}
+
+/// `title` with its last word in italics, the house style for big headings.
+priv fn headline(title: str) -> sitegore.kit.html.Html {
+    let t = title.trim()
+    let space = t.len()
+    for i in 0..t.len() { if t.byte(i) == ' ' { space = i } }
+    if space == t.len() { return html"$t" }
+    let end = t.len()
+    while end > space + 1 && (t.byte(end - 1) == '.' || t.byte(end - 1) == '!' || t.byte(end - 1) == '?') { end -= 1 }
+    html"${t[0..space + 1].clone()}<em>${t[space + 1..end].clone()}</em>${t[end..].clone()}"
+}
+
+/// A link target from a URL field; media links go to the CMS.
+priv fn href(v: View, url: str) -> str {
+    if !sitegore.kit.is_safe_url(url) { return "" }
+    if url.starts_with("/media/") { "${v.config.public_url}$url" } else { url.clone() }
+}
+
+priv fn button(v: View, f: std.json.Value, class: str) -> sitegore.kit.html.Html {
+    let label = sitegore.kit.text(f, "button_label")
+    let url = href(v, sitegore.kit.text(f, "button_url"))
+    if label.len() == 0 && url.len() == 0 { return sitegore.kit.html.none() }
+    if label.len() == 0 { return missing(v.marks, "Button label") }
+    if url.len() == 0 { return html"${missing(v.marks, "Button link")}" }
+    html"<a class=\"btn $class\" href=\"$url\"${v.marks.field("button_label")}>$label <span aria-hidden=\"true\">→</span></a>"
+}
+
+priv fn rich(v: View, f: std.json.Value, name: str, class: str) -> sitegore.kit.html.Html {
+    let raw = sitegore.kit.text(f, name)
+    if sitegore.kit.rich_text_plain(raw).trim().len() == 0 { return sitegore.kit.html.none() }
+    html"<div class=\"$class\"${v.marks.field(name)}>${sitegore.kit.rich(raw, v.config.public_url)}</div>"
+}
+
+priv fn heading(v: View, f: std.json.Value, name: str, tag: str) -> sitegore.kit.html.Html {
+    let t = sitegore.kit.text(f, name)
+    if t.trim().len() == 0 { return sitegore.kit.html.none() }
+    if tag == "h3" { return html"<h3${v.marks.field(name)}>$t</h3>" }
+    html"<h2${v.marks.field(name)}>$t</h2>"
+}
+
+priv fn image(v: View, id: str, mark: sitegore.kit.html.Html, lazy: bool) -> sitegore.kit.html.Html {
+    let .Some(m) = v.refs().media_of(id) else { return sitegore.kit.html.none() }
+    let src = sitegore.kit.media_url(v.config.public_url, m)
+    let loading = sitegore.kit.html.when(lazy, html" loading=\"lazy\"")
+    html"<img src=\"$src\" alt=\"${m.alt}\"$loading$mark>"
+}
+
+/// One component. `is_title` gives a hero the page's `h1`.
+fn component(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component, is_title: bool) -> sitegore.kit.html.Html
+    needs { http.Client } fails { sitegore.kit.CmsError }
+{
+    let t = c.type_id
+    if t == "hero" { return hero(v, c, is_title) }
+    if t == "text" { return text_block(v, c) }
+    if t == "callout" { return callout(v, c) }
+    if t == "cards" { return cards(v, c) }
+    if t == "quote" { return quote(v, c) }
+    if t == "shelf" { return shelf(v, c) }
+    if t == "figure" { return figure(v, c) }
+    if t == "faq" { return faq(v, c) }
+    if t == "stats" { return stats(v, c) }
+    if t == "people" { return people(v, c) }
+    if t == "listing" { return listing(v, cms, c)? }
+    let name = match v.content.component_types.find({ x => x.id == t }) { .Some(def) => def.name.clone(), .None => t.clone() }
+    sitegore.kit.html.when(v.marks.on, html"<section class=\"block wrap\"${v.marks.component(c.id)}><p class=\"gap\">This site has no design for $name yet</p></section>")
+}
+
+priv fn hero(v: View, c: sitegore.kit.Component, is_title: bool) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let m = v.marks
+    let title = sitegore.kit.text(f, "title")
+    let heading = if title.trim().len() == 0 { html"<p class=\"hero__title\">${missing(m, "Title")}</p>" }
+        else if is_title { html"<h1 class=\"hero__title\"${m.field("title")}>${headline(title)}</h1>" }
+        else { html"<h2 class=\"hero__title\"${m.field("title")}>${headline(title)}</h2>" }
+    let eyebrow = sitegore.kit.text(f, "eyebrow")
+    let picture = image(v, sitegore.kit.text(f, "image"), m.field("image"), false)
+    let has_image = picture.as_str().len() > 0
+    let art = if has_image { html"<div class=\"hero__art\">$picture</div>" } else { html"<div class=\"hero__art hero__art--drop\" aria-hidden=\"true\">${brand_mark()}</div>" }
+    html"""
+        <section class="hero${if has_image { "" } else { " hero--plain" }}"${m.component(c.id)}>
+          <div class="hero__inner wrap">
+            <div class="hero__text">
+              ${sitegore.kit.html.when(eyebrow.len() > 0, html"<p class=\"eyebrow\"${m.field("eyebrow")}>$eyebrow</p>")}
+              $heading
+              ${rich(v, f, "body", "hero__body")}
+              ${button(v, f, "")}
+            </div>
+            $art
+          </div>
+        </section>
+        """
+}
+
+priv fn text_block(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let body = rich(v, f, "body", "prose")
+    let body_or_gap = if body.as_str().len() > 0 { body } else { missing(v.marks, "Body") }
+    let picture = image(v, sitegore.kit.text(f, "image"), v.marks.field("image"), true)
+    html"""
+        <section class="block text wrap wrap--narrow"${v.marks.component(c.id)}>
+          ${heading(v, f, "title", "h2")}
+          $body_or_gap
+          ${sitegore.kit.html.when(picture.as_str().len() > 0, html"<figure class=\"text__image\">$picture</figure>")}
+        </section>
+        """
+}
+
+priv fn callout(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let title = heading(v, f, "title", "h2")
+    html"""
+        <aside class="callout"${v.marks.component(c.id)}>
+          <div class="callout__inner wrap">
+            <div class="callout__text">
+              ${if title.as_str().len() > 0 { title } else { missing(v.marks, "Title") }}
+              ${rich(v, f, "body", "prose prose--light")}
+            </div>
+            ${button(v, f, "btn--light")}
+          </div>
+        </aside>
+        """
+}
+
+/// "1" as "01", for numbering.
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn cards(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let m = v.marks
+    let refs = v.refs()
+    let entries = sitegore.kit.list(f, "cards")
+    let out: Vec<sitegore.kit.html.Html> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let title = sitegore.kit.text(e, "title")
+        let body = sitegore.kit.text(e, "body")
+        let link = match refs.link_of(sitegore.kit.text(e, "link")) {
+            .Some(l) => html"<a class=\"card__link\" href=\"${l.slug}\"${m.entry_field("cards", i, "link")}>${l.title} <span aria-hidden=\"true\">→</span></a>",
+            .None => sitegore.kit.html.none(),
+        }
+        let heading = if title.len() > 0 { html"<h3${m.entry_field("cards", i, "title")}>$title</h3>" } else { missing(m, "Card title") }
+        out.push(html"""
+            <li class="card">
+              <span class="card__no" aria-hidden="true">${two_digits(i + 1)}</span>
+              $heading
+              ${sitegore.kit.html.when(body.len() > 0, html"<p${m.entry_field("cards", i, "body")}>$body</p>")}
+              $link
+            </li>
+            """)
+    }
+    html"""
+        <section class="block wrap"${m.component(c.id)}>
+          ${heading(v, f, "title", "h2")}
+          <ul class="cards">$out</ul>
+        </section>
+        """
+}
+
+priv fn quote(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let m = v.marks
+    let words = sitegore.kit.text(f, "quote")
+    let name = sitegore.kit.text(f, "name")
+    let role = sitegore.kit.text(f, "role")
+    let said = if words.len() > 0 { html"<blockquote${m.field("quote")}><p>$words</p></blockquote>" } else { missing(m, "Quote") }
+    let who = sitegore.kit.html.when(name.len() > 0 || role.len() > 0, html"""
+        <figcaption><span class="quote__name"${m.field("name")}>$name</span>${sitegore.kit.html.when(role.len() > 0, html"<span class=\"quote__role\"${m.field("role")}>$role</span>")}</figcaption>
+        """)
+    html"<figure class=\"quote wrap\"${m.component(c.id)}><span class=\"quote__mark\" aria-hidden=\"true\">“</span>$said$who</figure>"
+}
+
+/// A `#rgb` or `#rrggbb` colour, or the house red for anything else.
+pub fn swatch(raw: str) -> str {
+    let s = raw.trim()
+    let ok = (s.len() == 4 || s.len() == 7) && s.starts_with("#")
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { ok = false }
+    }
+    if ok { s } else { "#b3121f" }
+}
+
+/// The label of a select value, from the item's own field definitions.
+priv fn option_label(item: sitegore.kit.Item, field: str, value: str) -> str {
+    for def in item.definitions {
+        if def.name != field { continue }
+        for o in def.options { if o.value == value { return o.label.clone() } }
+    }
+    value.clone()
+}
+
+priv fn price(n: f64) -> str {
+    let whole = std.f64.floor(n)
+    if whole == n { return "£${whole.to_i64()}" }
+    let pence = std.f64.round((n - whole) * 100.0).to_i64()
+    "£${whole.to_i64()}.${if pence < 10 { "0" } else { "" }}$pence"
+}
+
+priv fn shelf(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let m = v.marks
+    let refs = v.refs()
+    let out: Vec<sitegore.kit.html.Html> = []
+    for id in sitegore.kit.ids(f, "shades") {
+        let .Some(s) = refs.item_of(id) else { continue }
+        let sf = s.fields
+        let number = match sitegore.kit.number(sf, "number") { .Some(n) => html"<p class=\"shade__no\">No. ${std.f64.round(n).to_i64()}</p>", .None => sitegore.kit.html.none() }
+        let viscosity = sitegore.kit.text(sf, "viscosity")
+        let facts: Vec<sitegore.kit.html.Html> = []
+        if viscosity.len() > 0 { facts.push(html"<div><dt>Pours</dt><dd>${option_label(s, "viscosity", viscosity)}</dd></div>") }
+        if sitegore.kit.number(sf, "price") is .Some(p) { facts.push(html"<div><dt>Per litre</dt><dd>${price(p)}</dd></div>") }
+        let badges: Vec<sitegore.kit.html.Html> = []
+        if sitegore.kit.flag(sf, "mouth_safe") { badges.push(html"<span class=\"badge\">Mouth-safe</span>") }
+        if s.unpublished { badges.push(html"<span class=\"badge badge--draft\">Draft</span>") }
+        out.push(html"""
+            <li class="shade" style="--swatch: ${swatch(sitegore.kit.text(sf, "swatch"))}">
+              <span class="shade__swatch" aria-hidden="true"></span>
+              $number
+              <h3>${s.name}</h3>
+              <p class="shade__tagline">${sitegore.kit.text(sf, "tagline")}</p>
+              <p class="shade__desc">${sitegore.kit.text(sf, "description")}</p>
+              <dl class="shade__facts">$facts</dl>
+              ${sitegore.kit.html.when(badges.len() > 0, html"<p class=\"shade__badges\">$badges</p>")}
+            </li>
+            """)
+    }
+    let intro = sitegore.kit.text(f, "intro")
+    let list = if out.len() > 0 { html"<ul class=\"shades\"${m.field("shades")}>$out</ul>" } else { missing(m, "Shades") }
+    html"""
+        <section class="block shelf wrap"${m.component(c.id)}>
+          <div class="block__head">
+            ${heading(v, f, "title", "h2")}
+            ${sitegore.kit.html.when(intro.len() > 0, html"<p${m.field("intro")}>$intro</p>")}
+          </div>
+          $list
+        </section>
+        """
+}
+
+priv fn figure(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let m = v.marks
+    let picture = image(v, sitegore.kit.text(f, "image"), m.field("image"), true)
+    let shown = if picture.as_str().len() > 0 { picture } else { html"<div class=\"gap gap--block\">${missing(m, "Image")}</div>" }
+    let caption = sitegore.kit.text(f, "caption")
+    let wide = sitegore.kit.flag(f, "wide")
+    html"""
+        <figure class="figure${if wide { " figure--wide" } else { " wrap wrap--narrow" }}"${m.component(c.id)}>
+          $shown
+          ${sitegore.kit.html.when(caption.len() > 0, html"<figcaption${m.field("caption")}>$caption</figcaption>")}
+        </figure>
+        """
+}
+
+priv fn faq(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let m = v.marks
+    let entries = sitegore.kit.list(f, "entries")
+    let out: Vec<sitegore.kit.html.Html> = []
+    for i in 0..entries.len() {
+        let q = sitegore.kit.text(entries[i], "question")
+        let a = sitegore.kit.text(entries[i], "answer")
+        out.push(html"""
+            <details class="faq__item">
+              <summary${m.entry_field("entries", i, "question")}>${if q.len() > 0 { html"$q" } else { missing(m, "Question") }}</summary>
+              <p${m.entry_field("entries", i, "answer")}>${if a.len() > 0 { html"$a" } else { missing(m, "Answer") }}</p>
+            </details>
+            """)
+    }
+    html"""
+        <section class="block faq wrap wrap--narrow"${m.component(c.id)}>
+          ${heading(v, f, "title", "h2")}
+          ${if out.len() > 0 { html"$out" } else { missing(m, "Questions") }}
+        </section>
+        """
+}
+
+priv fn stats(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let m = v.marks
+    let entries = sitegore.kit.list(f, "entries")
+    let out: Vec<sitegore.kit.html.Html> = []
+    for i in 0..entries.len() {
+        let value = sitegore.kit.text(entries[i], "value")
+        let label = sitegore.kit.text(entries[i], "label")
+        out.push(html"""
+            <div class="stat">
+              <p class="stat__value"${m.entry_field("entries", i, "value")}>${if value.len() > 0 { html"$value" } else { missing(m, "Figure") }}</p>
+              <p class="stat__label"${m.entry_field("entries", i, "label")}>$label</p>
+            </div>
+            """)
+    }
+    html"""
+        <section class="stats"${m.component(c.id)}>
+          <div class="wrap">
+            ${heading(v, f, "title", "h2")}
+            <div class="stats__grid">${if out.len() > 0 { html"$out" } else { missing(m, "Figures") }}</div>
+          </div>
+        </section>
+        """
+}
+
+priv fn people(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
+    let f = c.fields
+    let m = v.marks
+    let refs = v.refs()
+    let out: Vec<sitegore.kit.html.Html> = []
+    for id in sitegore.kit.ids(f, "people") {
+        let .Some(p) = refs.item_of(id) else { continue }
+        let face = image(v, sitegore.kit.text(p.fields, "portrait"), sitegore.kit.html.none(), true)
+        out.push(html"""
+            <li class="person">
+              <div class="person__face">$face</div>
+              <h3>${p.name}</h3>
+              <p class="person__role">${sitegore.kit.text(p.fields, "role")}</p>
+              <p class="person__bio">${sitegore.kit.text(p.fields, "bio")}</p>
+            </li>
+            """)
+    }
+    let intro = sitegore.kit.text(f, "intro")
+    html"""
+        <section class="block people wrap"${m.component(c.id)}>
+          <div class="block__head">
+            ${heading(v, f, "title", "h2")}
+            ${sitegore.kit.html.when(intro.len() > 0, html"<p${m.field("intro")}>$intro</p>")}
+          </div>
+          ${if out.len() > 0 { html"<ul class=\"people__grid\"${m.field("people")}>$out</ul>" } else { missing(m, "People") }}
+        </section>
+        """
+}
+
+/// A card for a page in a listing: picture, category, date, title, teaser and author.
+fn teaser_card(v: View, refs: sitegore.kit.Refs, p: sitegore.kit.PageSummary, featured: bool) -> sitegore.kit.html.Html {
+    let f = p.fields
+    let picture = match refs.media_of(sitegore.kit.text(f, "image")) {
+        .Some(m) => html"<div class=\"teaser__image\"><img src=\"${sitegore.kit.media_url(v.config.public_url, m)}\" alt=\"\" loading=\"lazy\"></div>",
+        .None => html"<div class=\"teaser__image teaser__image--none\" aria-hidden=\"true\">${brand_mark()}</div>",
+    }
+    let category = match refs.item_of(sitegore.kit.text(f, "category")) { .Some(c) => html"<span class=\"tag\">${c.name}</span>", .None => sitegore.kit.html.none() }
+    let date = sitegore.kit.text(f, "date")
+    let when = sitegore.kit.html.when(date.len() > 0, html"<time datetime=\"$date\">${long_date(date)}</time>")
+    let author = match refs.item_of(sitegore.kit.text(f, "author")) { .Some(a) => html"<p class=\"teaser__by\">By ${a.name}</p>", .None => sitegore.kit.html.none() }
+    let teaser = sitegore.kit.text(f, "teaser")
+    html"""
+        <li class="teaser${if featured { " teaser--featured" } else { "" }}">
+          <a class="teaser__link" href="${p.slug}">
+            $picture
+            <div class="teaser__text">
+              <p class="teaser__meta">$category$when</p>
+              <h3>${p.title}</h3>
+              ${sitegore.kit.html.when(teaser.len() > 0, html"<p class=\"teaser__teaser\">$teaser</p>")}
+              $author
+            </div>
+          </a>
+        </li>
+        """
+}
+
+/// A link to the listing's page with a category and a page number; defaults are left out.
+priv fn listing_href(slug: str, category: str, page: u64) -> str {
+    let params: Vec<str> = []
+    if category.len() > 0 { params.push("category=${sitegore.kit.encode(category)}") }
+    if page > 1 { params.push("page=$page") }
+    if params.len() == 0 { slug.clone() } else { "$slug?${std.text.join(params, "&")}" }
+}
+
+priv fn listing(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let f = c.fields
+    let m = v.marks
+    let refs = v.refs()
+    let here = v.content.page.slug.clone()
+    let parent = match refs.link_of(sitegore.kit.text(f, "source")) { .Some(l) => l.slug.clone(), .None => here.clone() }
+    let template = sitegore.kit.text(f, "template")
+    let limit: u64 = match sitegore.kit.number(f, "limit") { .Some(n) => std.num.clamp(std.f64.round(n).to_u64(), 1, 24), .None => 6 }
+    let filters = sitegore.kit.flag(f, "filters")
+    let fixed = sitegore.kit.text(f, "category")
+    let category = if fixed.len() > 0 { fixed.clone() } else if filters { param(v.query, "category") } else { "" }
+    let page_no: u64 = if filters { std.num.max(1, std.num.parse_u64(param(v.query, "page")) ?? 1) } else { 1 }
+    let sort = if template == "article" { "-field.date,title" } else { "field.order,title" }
+    let q = "parent=${sitegore.kit.encode(parent)}&sort=$sort&limit=$limit&offset=${(page_no - 1) * limit}"
+    if template.len() > 0 { q.push("&template=${sitegore.kit.encode(template)}") }
+    if category.len() > 0 { q.push("&field.category=${sitegore.kit.encode(category)}") }
+    let found = cms.query(q)?
+    let found_refs = found.refs()
+    let featured = filters && page_no == 1 && category.len() == 0
+    let cards: Vec<sitegore.kit.html.Html> = []
+    for i in 0..found.pages.len() { cards.push(teaser_card(v, found_refs, found.pages[i], featured && i == 0)) }
+
+    let chips = sitegore.kit.html.none()
+    let category_name = ""
+    if filters && fixed.len() == 0 {
+        let all = cms.items("type=category&sort=name&limit=100")?
+        let links: Vec<sitegore.kit.html.Html> = [html"<li><a href=\"$here\"${sitegore.kit.html.when(category.len() == 0, html" aria-current=\"true\"")}>All</a></li>"]
+        for cat in all.items {
+            if cat.id == category { category_name = cat.name.clone() }
+            let on = sitegore.kit.html.when(cat.id == category, html" aria-current=\"true\"")
+            links.push(html"<li><a href=\"${listing_href(here, cat.id, 1)}\"$on>${cat.name}</a></li>")
+        }
+        chips = html"<nav class=\"chips\" aria-label=\"Categories\"><ul>$links</ul></nav>"
+    }
+    let pages = (found.total + limit - 1) / limit
+    let pager = sitegore.kit.html.none()
+    if filters && pages > 1 {
+        let newer = if page_no > 1 { html"<a rel=\"prev\" href=\"${listing_href(here, category, page_no - 1)}\">← Newer</a>" } else { html"<span></span>" }
+        let older = if page_no < pages { html"<a rel=\"next\" href=\"${listing_href(here, category, page_no + 1)}\">Older →</a>" } else { html"<span></span>" }
+        pager = html"<nav class=\"pager\" aria-label=\"Pages\">$newer<span class=\"pager__where\">Page $page_no of $pages</span>$older</nav>"
+    }
+    let empty = if found.total == 0 && category_name.len() > 0 { html"<p class=\"empty\">Nothing is filed under $category_name yet. <a href=\"$here\">See everything</a>.</p>" }
+        else if cards.len() == 0 && page_no > 1 { html"<p class=\"empty\">There is no page $page_no. <a href=\"${listing_href(here, category, 1)}\">Back to the first page</a>.</p>" }
+        else if cards.len() == 0 { html"<p class=\"empty\">Nothing here yet. The ink is still wet.</p>" }
+        else { sitegore.kit.html.none() }
+    let title = heading(v, f, "title", "h2")
+    let all_link = sitegore.kit.html.when(!filters && parent != here, html"<a class=\"more__all\" href=\"$parent\">All articles</a>")
+    html"""
+        <section class="block listing wrap"${m.component(c.id)}>
+          ${sitegore.kit.html.when(title.as_str().len() > 0 || all_link.as_str().len() > 0, html"<div class=\"block__head\">$title$all_link</div>")}
+          $chips
+          ${sitegore.kit.html.when(cards.len() > 0, html"<ul class=\"teasers\">$cards</ul>")}
+          $empty
+          $pager
+        </section>
+        """
+}

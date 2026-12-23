@@ -1,0 +1,177 @@
+/// Routes: pages by path, previews, the sitemap and the site's own files. Pages are never cached
+/// for long, so a publication shows on the next request.
+namespace site
+
+/// The stylesheet, icon and fonts, read once at startup.
+pub struct Assets { files: Vec<(str, Vec<u8>)> }
+
+const ASSET_FILES: [str; 5] = ["site.css", "favicon.svg", "fonts/fraunces.woff2", "fonts/fraunces-italic.woff2", "fonts/inter.woff2"]
+
+pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, Vec<u8>)> = []
+    for name in ASSET_FILES { files.push((name.clone(), std.sys.Fs.read("$dir/$name")?)) }
+    Assets { files }
+}
+
+priv fn content_type(name: str) -> str {
+    if name.ends_with(".css") { "text/css; charset=utf-8" }
+    else if name.ends_with(".svg") { "image/svg+xml" }
+    else if name.ends_with(".woff2") { "font/woff2" }
+    else { "application/octet-stream" }
+}
+
+pub fn Assets.serve(a: Assets, name: str) -> http.Response {
+    for file in a.files {
+        if file.0 == name {
+            // Fonts never change; the stylesheet may with a new release.
+            let cache = if name.ends_with(".woff2") { "public, max-age=31536000, immutable" } else { "public, max-age=300" }
+            return http.Response.bytes(200, file.1.clone()).with_content_type(content_type(name)).with_header("Cache-Control", cache)
+        }
+    }
+    http.Response.text(404, "Not found")
+}
+
+pub layer Site(config: Config, assets: Assets): http.App needs { http.Client, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/*path", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let path = std.text.from_utf8_slice(req.path()) ?? "/"
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        let cms = sitegore.kit.Cms.new(config.cms_url, config.api_key)
+        try { respond(config, assets, cms, req, path, query)? } catch {
+            sitegore.kit.CmsError.Unreachable { message } => {
+                std.sys.Stdio.eprintln("error: $path: the CMS did not answer: $message")
+                down_page(config)
+            },
+            sitegore.kit.CmsError.Refused { status, message } => {
+                std.sys.Stdio.eprintln("error: $path: the CMS refused with $status: $message")
+                down_page(config)
+            },
+            sitegore.kit.CmsError.NotFound { .. } => down_page(config),
+        }
+    }
+}
+
+/// The value of `name` in a query string, or "".
+pub fn param(query: str, name: str) -> str { std.url.query_param(query, name) ?? "" }
+
+/// This site's address, for links that leave the page, such as canonical links.
+priv fn base_url(config: Config, req: http.Request) -> str {
+    if config.site_url.len() > 0 { return config.site_url.clone() }
+    let host = req.header("x-forwarded-host") ?? req.header("host") ?? "localhost"
+    let proto = req.header("x-forwarded-proto") ?? "http"
+    "$proto://$host"
+}
+
+priv fn respond(config: Config, assets: Assets, cms: sitegore.kit.Cms, req: http.Request, path: str, query: str) -> http.Response
+    needs { http.Client } fails { sitegore.kit.CmsError }
+{
+    if path == "/health" { return http.Response.text(200, "ok").with_header("Cache-Control", "no-store") }
+    if path.starts_with("/assets/") { return assets.serve(path[8..].clone()) }
+    if path == "/favicon.svg" || path == "/favicon.ico" { return assets.serve("favicon.svg") }
+    let base = base_url(config, req)
+    if path == "/robots.txt" {
+        return http.Response.text(200, "User-agent: *\nDisallow: /preview\n\nSitemap: $base/sitemap.xml\n").with_header("Cache-Control", "no-cache")
+    }
+    if path == "/sitemap.xml" {
+        return http.Response.text(200, sitemap(cms.pages()?, base).as_str().to_owned())
+            .with_content_type("application/xml; charset=utf-8").with_header("Cache-Control", "no-cache")
+    }
+    if path == "/preview" { return preview(config, cms, param(query, "token"), base) }
+    if path.len() > 1 && path.ends_with("/") {
+        let trimmed = path.clone()
+        while trimmed.len() > 1 && trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+        return moved(trimmed, query)
+    }
+    let content = cms.content(path) catch {
+        sitegore.kit.CmsError.NotFound { redirect } => {
+            if redirect is .Some(to) { return moved(to, query) }
+            return not_found(config, cms.pages()?, base)
+        },
+        e => fail e,
+    }
+    let view = View {
+        config: config.clone(), content, pages: cms.pages()?, marks: sitegore.kit.Marks.live(), query: query.clone(), base: base.clone(),
+    }
+    page(view, cms)?.page(200).with_header("Cache-Control", "no-cache")
+}
+
+/// A permanent redirect that keeps the query string.
+priv fn moved(to: str, query: str) -> http.Response {
+    let target = if query.len() > 0 { "$to?$query" } else { to.clone() }
+    http.Response.empty(301).with_header("Location", target).with_header("Cache-Control", "no-cache")
+}
+
+/// The draft a preview token names, rendered like a live page and framed by the CMS.
+priv fn preview(config: Config, cms: sitegore.kit.Cms, token: str, base: str) -> http.Response needs { http.Client } {
+    let res = match (try preview_page(config, cms, token, base)) {
+        .Ok(h) => h.page(200),
+        .Err(e) => match e {
+            sitegore.kit.CmsError.Refused { status, message } => if status == 403 || status == 404 {
+                notice_page(403, "This preview has expired", "Preview links last an hour. Open the page in the CMS again for a fresh one.")
+            } else { notice_page(503, "The preview could not load", message) },
+            sitegore.kit.CmsError.Unreachable { message } => notice_page(503, "The preview could not load", message),
+            sitegore.kit.CmsError.NotFound { .. } => notice_page(404, "Nothing to preview", "The page may have been deleted."),
+        },
+    }
+    sitegore.kit.preview_response(res, config.public_url)
+}
+
+priv fn preview_page(config: Config, cms: sitegore.kit.Cms, token: str, base: str) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    if token.len() == 0 { fail .Refused { status: 403, message: "no token" } }
+    let view = View {
+        config: config.clone(), content: cms.preview(token)?, pages: cms.pages()?, marks: sitegore.kit.Marks.preview(), query: "", base: base.clone(),
+    }
+    page(view, cms)?
+}
+
+priv fn sitemap(pages: Vec<sitegore.kit.PageSummary>, base: str) -> sitegore.kit.html.Html {
+    let urls: Vec<sitegore.kit.html.Html> = [html"<url><loc>$base${p.slug}</loc></url>\n" for p in pages]
+    html"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n$urls</urlset>\n"
+}
+
+priv fn not_found(config: Config, pages: Vec<sitegore.kit.PageSummary>, base: str) -> http.Response {
+    let body = html"""
+        <section class="lost wrap">
+          <p class="eyebrow">Error 404</p>
+          <h1 class="lost__title">This page has <em>bled out</em>.</h1>
+          <p class="lede">Whatever was here has been mopped up, moved or was never poured in the first place.</p>
+          <p class="lost__actions"><a class="btn" href="/">Back to the shop front</a> <a class="btn btn--ghost" href="/journal">Read the Journal</a></p>
+        </section>
+        """
+    let head = Head { title: "Page not found · $BRAND", description: "", canonical: "", image: "", kind: "website", robots: "noindex" }
+    shell(config, pages, "/404", head, "lost", body, sitegore.kit.html.none(), false).page(404).with_header("Cache-Control", "no-cache")
+}
+
+/// A standalone page for when there is no content to show: it needs nothing from the CMS.
+priv fn notice_page(status: u16, title: str, message: str) -> http.Response {
+    let doc = html"""
+        <!doctype html>
+        <html lang="en-GB">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="robots" content="noindex">
+        <title>$title · $BRAND</title>
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+        <link rel="stylesheet" href="/assets/site.css?v=$ASSET_VERSION">
+        </head>
+        <body class="notice">
+        <main class="notice__box">
+          <a class="brand brand--large" href="/">${brand_mark()}<span class="brand__name">Claret <i>&amp;</i> Co.</span></a>
+          <h1>$title</h1>
+          <p class="lede">$message</p>
+        </main>
+        </body>
+        </html>
+        """
+    doc.page(status).with_header("Cache-Control", "no-store")
+}
+
+priv fn down_page(config: Config) -> http.Response {
+    notice_page(503, "We are mopping up", "The shop's pages are taking a short break while we clean the floor. Try again in a minute; nothing you were looking at has been lost.")
+        .with_header("Retry-After", "30")
+}
