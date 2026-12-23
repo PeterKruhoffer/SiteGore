@@ -167,7 +167,7 @@ fn draft_items(ids: Vec<str>) -> Vec<PublishedItem> needs { sql.Db } fails { sql
         let refs = Refs {}
         collect_refs(def.fields, item.fields, mut refs)
         let changed = item.published_revision != .Some(item.revision)
-        out.push(PublishedItem { unpublished: changed, ..published_item(ItemSnapshot { item, item_type: def, media: media_by_ids(refs.media)? }) })
+        out.push(PublishedItem { unpublished: if changed { .Some(true) } else { .None }, ..published_item(ItemSnapshot { item, item_type: def, media: media_by_ids(refs.media)? }) })
     }
     out
 }

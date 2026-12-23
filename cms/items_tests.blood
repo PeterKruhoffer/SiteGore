@@ -206,3 +206,30 @@ test "deletes refuse while something still uses the page, item or definition" {
         }
     }
 }
+
+test "live items carry no unpublished flag, editing previews mark changed drafts" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let a = person("Ann", "")?
+                publish_item(boss(), a.id, a.revision)?
+                let live = resolve_items([a.id.clone()], false)?
+                assert !std.json.encode<Vec<PublishedItem>>(live).contains("unpublished")
+                let same = resolve_items([a.id.clone()], true)?
+                assert same[0].unpublished is .None
+                let draft = load_item(a.id)?
+                draft.name = "Ann B"
+                let _ = save_item(boss(), move draft)?
+                let changed = resolve_items([a.id.clone()], true)?
+                assert std.json.encode<Vec<PublishedItem>>(changed).contains("\"unpublished\":true")
+            }
+        }
+    }
+}
