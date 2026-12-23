@@ -59,7 +59,8 @@ const TABLES: str = """
 
 pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let _ = sql.migrate([sql.Migration { version: 1, name: "tables", up: TABLES }, sql.Migration { version: 2, name: "undo", up: UNDO },
-        sql.Migration { version: 3, name: "live version", up: LIVE_VERSION }])?
+        sql.Migration { version: 3, name: "live version", up: LIVE_VERSION },
+        sql.Migration { version: 4, name: "item reviews", up: ITEM_REVIEWS }])?
 }
 
 const UNDO: str = """
@@ -77,4 +78,10 @@ const LIVE_VERSION: str = """
     CREATE TRIGGER live_changed AFTER INSERT OR UPDATE OR DELETE ON live_aliases FOR EACH STATEMENT EXECUTE FUNCTION live_changed();
     CREATE TRIGGER live_changed AFTER INSERT OR UPDATE OR DELETE ON live_items FOR EACH STATEMENT EXECUTE FUNCTION live_changed();
     CREATE TRIGGER live_changed AFTER INSERT OR DELETE OR UPDATE OF hash ON api_keys FOR EACH STATEMENT EXECUTE FUNCTION live_changed();
+    """
+
+const ITEM_REVIEWS: str = """
+    CREATE TABLE item_reviews(
+        item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, submission_id TEXT NOT NULL, revision BIGINT NOT NULL,
+        status TEXT NOT NULL, submitted_by TEXT NOT NULL, submitted_at BIGINT NOT NULL, feedback TEXT NOT NULL DEFAULT '', reviewed_by TEXT);
     """

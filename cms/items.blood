@@ -25,11 +25,11 @@ priv fn store_item(actor: Actor, item: Item) -> () needs { sql.Db, std.sys.Clock
         """.exec()?
 }
 
-priv fn item_history(item: Item, event: str, actor: Actor, doc: Option<str>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn item_history(item: Item, event: str, actor: Actor, doc: Option<str>, note: str = "") -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = now()
     let _ = sql"""
-        INSERT INTO history(item_id, event, revision, title, slug, by_member, at, doc)
-        VALUES(${item.id}, $event, ${item.revision}, ${item.name}, '', ${actor.id}, $at, $doc)
+        INSERT INTO history(item_id, event, revision, title, slug, by_member, at, doc, note)
+        VALUES(${item.id}, $event, ${item.revision}, ${item.name}, '', ${actor.id}, $at, $doc, $note)
         """.exec()?
 }
 
@@ -62,10 +62,7 @@ pub fn publish_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, 
     if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator publishes shared content" } }
     let item = load_item(id)?
     if item.revision != revision { fail .Conflict { message: "It changed after you opened it. Reload to see the latest version" } }
-    let k = known()?
-    let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
-    let problems = check_item(item, def, k)
-    if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
+    let def = ready_type(item)?
     item.published_revision = .Some(revision)
     let refs = Refs {}
     collect_refs(def.fields, item.fields, mut refs)
@@ -73,8 +70,57 @@ pub fn publish_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, 
     let _ = sql"INSERT INTO live_items(item_id, type_id, doc) VALUES($id, ${item.type_id}, $doc) ON CONFLICT (item_id) DO UPDATE SET doc = excluded.doc".exec()?
     let item_doc = std.json.encode<Item>(item)
     let _ = sql"UPDATE items SET doc = $item_doc, published_revision = $revision WHERE id = $id".exec()?
+    let _ = sql"UPDATE item_reviews SET status = 'approved', reviewed_by = ${actor.id} WHERE item_id = $id AND status = 'submitted' AND revision <= $revision".exec()?
     item_history(item, "published", actor, .Some(doc))?
     announce(Event { event: "item.published", item_id: .Some(id.clone()), revision: .Some(revision), paths: paths_showing(id)? })?
+}
+
+/// The item's type, once nothing required is missing.
+priv fn ready_type(item: Item) -> ItemType needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
+    let problems = check_item(item, def, k)
+    if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
+    def
+}
+
+@derive(sql.Row)
+pub struct ItemReview {
+    item_id: str, submission_id: str, revision: i64, status: str, submitted_by: str, submitted_at: i64, feedback: str, reviewed_by: Option<str>,
+}
+
+pub fn item_review_of(id: str) -> Option<ItemReview> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT item_id, submission_id, revision, status, submitted_by, submitted_at, feedback, reviewed_by FROM item_reviews WHERE item_id = $id".query_opt<ItemReview>()?
+}
+
+/// Asks a reviewer to publish this revision.
+pub fn submit_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let item = load_item(id)?
+    if item.revision != revision { fail .Conflict { message: "It changed after you opened it. Reload to see the latest version" } }
+    let _ = ready_type(item)?
+    let _ = sql"""
+        INSERT INTO item_reviews(item_id, submission_id, revision, status, submitted_by, submitted_at)
+        VALUES($id, ${random_hex(8)}, $revision, 'submitted', ${actor.id}, ${now()})
+        ON CONFLICT (item_id) DO UPDATE SET submission_id = excluded.submission_id, revision = excluded.revision, status = excluded.status,
+            submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, feedback = '', reviewed_by = NULL
+        """.exec()?
+    item_history(item, "submitted", actor, .None)?
+}
+
+/// Publishes exactly the submission the reviewer looked at, or sends it back.
+pub fn decide_item_review(actor: Actor, id: str, submission: str, approve: bool, feedback: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator decides on submissions" } }
+    let item = load_item(id)?
+    let .Some(review) = item_review_of(id)? else { fail .Missing }
+    if review.submission_id != submission || review.status != "submitted" { fail .Conflict { message: "This submission was already decided or replaced" } }
+    if approve && item.revision != review.revision { fail .Conflict { message: "It changed after it was submitted. Ask for a new submission" } }
+    if !approve && feedback.trim().len() == 0 { fail .Bad { message: "Say what needs to change" } }
+    let status = if approve { "approved" } else { "changes_requested" }
+    let _ = sql"UPDATE item_reviews SET status = $status, feedback = $feedback, reviewed_by = ${actor.id} WHERE item_id = $id".exec()?
+    item_history(item, status, actor, .None, feedback)?
+    if approve { publish_item(actor, id, item.revision)? }
 }
 
 pub fn unpublish_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -180,16 +226,22 @@ priv fn paths_showing(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, F
     out
 }
 
-/// The live pages that show the item, directly or through other live items.
-pub fn pages_showing(id: str) -> Vec<PageLink> needs { sql.Db } fails { sql.Error, Fault } {
+/// The live pages that show the item, directly or through other live items. An ID ends in random
+/// characters, so finding it quoted in a stored document means a reference, and nothing needs decoding.
+pub fn pages_showing(id: str) -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
     let out: Vec<PageLink> = []
-    for row in sql"SELECT doc FROM snapshots ORDER BY slug".query_as<DocRow>()? {
-        let snap = from_doc<Snapshot>(row.doc)?
-        let refs = page_refs(snap.page, snap.template, snap.component_types)
-        if refs.items.len() == 0 { continue }
-        if refs.items.contains(id) || resolve_items(refs.items, false)?.any({ i => i.id == id }) {
-            out.push(PageLink { id: snap.page.id.clone(), slug: snap.page.slug.clone(), title: snap.page.title.clone() })
+    let through: Vec<str> = [id.clone()]
+    let at: u64 = 0
+    while at < through.len() {
+        let quoted = "\"${through[at]}\""
+        for p in sql"SELECT page_id AS id, slug, title FROM snapshots WHERE strpos(doc, $quoted) > 0".query_as<PageLink>()? {
+            if !out.contains(p) { out.push(p.clone()) }
         }
+        for other in sql.column<str>(sql"SELECT item_id FROM live_items WHERE strpos(doc, $quoted) > 0")? {
+            if !through.contains(other) { through.push(other.clone()) }
+        }
+        at += 1
     }
+    out.sort_by { a, b => a.slug.cmp(b.slug) }
     out
 }

@@ -42,7 +42,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 - **Pages** in a tree of paths, with templates, regions and components. Drafts save while you type, with undo. Moving a page moves the pages below it, and old addresses can redirect.
 - **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site.
 - **Preview** of the draft in your own site, inside the editor. Clicking something in the page opens its field.
-- **Review**: editors work under the paths they are given and submit pages; reviewers approve them or ask for changes.
+- **Review**: editors work under the paths they are given and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
 - **History** of every published version, compared with the draft, and restored into it.
 - **Shared content**, such as an author or product, written once and shown on many pages.
 - **Media** in the database: images and PDFs up to 10 MB, recognised by content, not by name.

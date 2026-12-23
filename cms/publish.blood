@@ -87,6 +87,8 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
     }
     let _ = sql"DELETE FROM schedules WHERE page_id = $id".exec()?
     set_published(id, .Some(revision))?
+    // Publishing without the queue answers a submission of what is now live.
+    let _ = sql"UPDATE reviews SET status = 'approved', reviewed_by = $actor_id WHERE page_id = $id AND status = 'submitted' AND revision <= $revision".exec()?
     add_history(snap.page, "published", actor_id, via, .Some(doc))?
     for path in before { if !paths.contains(path) { paths.push(path.clone()) } }
     paths.sort()

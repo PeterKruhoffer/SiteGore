@@ -148,25 +148,50 @@ fn item_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql
     version_screen(ctx, "Earlier version of ${item.name}", "/admin/items", "/admin/items/$id", old.item.revision, [change_section(old.item_type.name, rows)])
 }
 
+/// A submission of a page or, when `slug` is empty, of shared content.
 @derive(sql.Row)
-struct ReviewRow { page_id: str, slug: str, title: str, status: str, submitted_by: str, submitted_at: i64, feedback: str, stale: bool }
+struct ReviewRow { id: str, slug: str, title: str, status: str, submitted_by: str, submitted_at: i64, feedback: str, stale: bool }
 
 fn reviews_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let rows = sql"""
-        SELECT r.page_id, p.slug, p.title, r.status, r.submitted_by, r.submitted_at, r.feedback, r.revision <> p.revision AS stale
-        FROM reviews r JOIN pages p ON p.id = r.page_id WHERE r.status <> 'approved' ORDER BY r.submitted_at
+        SELECT r.page_id AS id, p.slug, p.title, r.status, r.submitted_by, r.submitted_at, r.feedback, r.revision <> p.revision AS stale
+        FROM reviews r JOIN pages p ON p.id = r.page_id WHERE r.status <> 'approved'
+        UNION ALL SELECT r.item_id, '', i.name, r.status, r.submitted_by, r.submitted_at, r.feedback, r.revision <> i.revision
+        FROM item_reviews r JOIN items i ON i.id = r.item_id WHERE r.status <> 'approved' ORDER BY submitted_at
         """.query_as<ReviewRow>()?
-    rows.retain({ r => ctx.actor.can_edit(r.slug) })
+    rows.retain({ r => r.slug.len() == 0 || ctx.actor.can_edit(r.slug) })
     let waiting: Vec<kit.html.Html> = []
     let back: Vec<kit.html.Html> = []
     for r in rows {
-        let line = kit.html"<a href=\"/admin/pages/${r.page_id}\"><b>${r.title}</b><span class=\"path\">${r.slug}</span></a><span class=\"meta\">From ${r.submitted_by}, ${when_html(r.submitted_at)}</span>"
+        let to = if r.slug.len() == 0 { "/admin/items/${r.id}" } else { "/admin/pages/${r.id}" }
+        let line = kit.html"<a href=\"$to\"><b>${r.title}</b><span class=\"path\">${if r.slug.len() == 0 { "Shared content" } else { r.slug }}</span></a><span class=\"meta\">From ${r.submitted_by}, ${when_html(r.submitted_at)}</span>"
         if r.status == "submitted" {
             let changed = kit.html.when(r.stale, kit.html"<span class=\"chip edited\">Changed since</span>")
             waiting.push(kit.html"<li class=\"line\">$line$changed</li>")
         } else { back.push(kit.html"<li class=\"line\">$line<p>${r.feedback}</p></li>") }
     }
-    let none = kit.html.when(waiting.len() == 0, kit.html"<p class=\"empty\">No page is waiting for a review.</p>")
+    let none = kit.html.when(waiting.len() == 0, kit.html"<p class=\"empty\">Nothing is waiting for a review.</p>")
     let returned = kit.html.when(back.len() > 0, kit.html"<h2>Changes requested</h2><ul class=\"lines\">$back</ul>")
-    screen(ctx, "Reviews", "/admin/reviews", false, kit.html"<header class=\"head\"><h1>Reviews</h1></header>$none<ul class=\"lines\">$waiting</ul>$returned")
+    screen(ctx, "Reviews", "/admin/reviews", false, kit.html"<header class=\"head\"><h1>Reviews</h1></header>$none<ul class=\"lines\">$waiting</ul>$returned${coming_up(ctx)?}")
+}
+
+@derive(sql.Row)
+struct UpcomingRow { id: str, slug: str, title: str, at: i64, goes_live: bool, error: str }
+
+/// What will go live or offline by itself, soonest first.
+priv fn coming_up(ctx: Ctx) -> kit.html.Html needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT s.page_id AS id, p.slug, p.title, s.publish_at AS at, true AS goes_live, s.error FROM schedules s JOIN pages p ON p.id = s.page_id
+        UNION ALL SELECT s.page_id, p.slug, p.title, s.unpublish_at, false, '' FROM snapshots s JOIN pages p ON p.id = s.page_id WHERE s.unpublish_at IS NOT NULL
+        ORDER BY at
+        """.query_as<UpcomingRow>()?
+    rows.retain({ r => ctx.actor.can_edit(r.slug) })
+    if rows.len() == 0 { return kit.html.none() }
+    let lines = [kit.html"<li class=\"line\"><a href=\"/admin/pages/${r.id}\"><b>${r.title}</b><span class=\"path\">${r.slug}</span></a>${upcoming_state(r)}</li>" for r in rows]
+    kit.html"<h2>Coming up</h2><ul class=\"lines\">$lines</ul>"
+}
+
+priv fn upcoming_state(r: UpcomingRow) -> kit.html.Html {
+    if r.error.len() > 0 { return kit.html"<span class=\"chip edited\">Did not go live</span><p>${r.error}</p>" }
+    kit.html"<span class=\"meta\">${if r.goes_live { "Goes live" } else { "Goes offline" }} ${when_html(r.at)}</span>"
 }

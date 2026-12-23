@@ -233,3 +233,41 @@ test "live items carry no unpublished flag, editing previews mark changed drafts
         }
     }
 }
+
+test "an editor's shared content goes live only through the submission a reviewer saw" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let eddie = editor(["/news"])
+                let a = person("Ann", "")?
+                submit_item(eddie, a.id, a.revision)?
+                let .Some(first) = item_review_of(a.id)? else { assert false; return }
+                let own = try { decide_item_review(eddie, a.id, first.submission_id, true, "")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert own
+                // An edit after the submission is not what the reviewer looked at.
+                a.name = "Ann B"
+                a = save_item(eddie, move a)?
+                let stale = try { decide_item_review(reviewer(), a.id, first.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert stale && resolve_items([a.id.clone()], false)?.len() == 0
+                submit_item(eddie, a.id, a.revision)?
+                let replaced = try { decide_item_review(reviewer(), a.id, first.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert replaced
+                let .Some(second) = item_review_of(a.id)? else { assert false; return }
+                decide_item_review(reviewer(), a.id, second.submission_id, true, "")?
+                assert resolve_items([a.id.clone()], false)?[0].name == "Ann B"
+                // Publishing past the queue leaves nothing waiting in it.
+                submit_item(eddie, a.id, a.revision)?
+                publish_item(boss(), a.id, a.revision)?
+                let .Some(third) = item_review_of(a.id)? else { assert false; return }
+                assert third.status == "approved"
+            }
+        }
+    }
+}

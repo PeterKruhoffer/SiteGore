@@ -31,7 +31,7 @@ fn admin(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.s
     let ctx = Ctx {
         actor: session.actor, csrf: session.csrf, path: std.bytes.to_str(req.path()) ?? "/admin",
         notice: notice_text(std.url.query_param(query, "done") ?? ""),
-        waiting: if post { 0 } else { sql"SELECT count(*) FROM reviews WHERE status = 'submitted'".scalar<i64>()? },
+        waiting: if post { 0 } else { sql"SELECT (SELECT count(*) FROM reviews WHERE status = 'submitted') + (SELECT count(*) FROM item_reviews WHERE status = 'submitted')".scalar<i64>()? },
     }
     let id = req.param(0) ?? ""
     if post {
