@@ -8,6 +8,7 @@ struct Config {
     api_key: str,
     preview_url: str,
     assets: str,
+    demo: bool,
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -23,6 +24,7 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         api_key: env("SITEGORE_API_KEY", ""),
         preview_url: env("SITEGORE_PREVIEW_URL", ""),
         assets: env("SITEGORE_ASSETS", "cms/assets"),
+        demo: env("SITEGORE_DEMO", "") == "true",
     }
 }
 
@@ -38,6 +40,7 @@ priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
 fn prepare(config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     migrate()?
     seed()?
+    if config.demo { install_demo()? }
     if !ensure_admin(config.admin_password)? { return "Set SITEGORE_ADMIN_PASSWORD to create the first administrator, called admin" }
     if config.api_key.len() > 0 {
         if config.api_key.len() < 24 { return "SITEGORE_API_KEY needs at least 24 characters" }
