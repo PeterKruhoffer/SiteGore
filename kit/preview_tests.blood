@@ -1,0 +1,13 @@
+namespace sitegore.kit
+
+test "origin keeps the scheme, host and port and drops the path" {
+    assert origin("https://cms.example.com/admin/pages") == "https://cms.example.com"
+    assert origin("http://localhost:3000") == "http://localhost:3000"
+    assert origin("http://10.0.0.2:8080/x?y=/z") == "http://10.0.0.2:8080"
+}
+
+test "marks appear only in previews and escape their values" {
+    assert Marks.live().component("hero-1").as_str() == ""
+    assert Marks.preview().component("a\"b").as_str() == " data-sg-component=\"a&quot;b\""
+    assert Marks.preview().entry_field("cards", 2, "title").as_str() == " data-sg-field=\"cards/2/title\""
+}
