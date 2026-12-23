@@ -40,6 +40,9 @@ pub struct ComponentType {
     description: str = "",
     renderer: str = "external",
     fields: Vec<Field> = [],
+    /// Places inside each component of the type that hold other components, such as the
+    /// sections of an accordion.
+    @std.Json(omit_empty: true) regions: Vec<Region> = [],
 }
 
 @derive(Eq, std.Json)
@@ -71,7 +74,10 @@ pub struct ItemType {
 pub struct Component {
     id: str,
     type_id: str,
+    /// A region of the template, or of the parent's component type when `parent` is set.
     @std.Json(rename: "region") slot: str,
+    /// The component this one is inside; `.None` for one placed on the page itself.
+    @std.Json(omit_empty: true) parent: Option<str> = .None,
     fields: std.json.Value,
     hidden: bool = false,
 }

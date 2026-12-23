@@ -1,4 +1,5 @@
-/// Starts the CMS: reads the environment, prepares the database and serves until told to stop.
+/// Starts the CMS: reads the environment, prepares the database, then runs worker processes that
+/// serve until told to stop (see supervisor.blood).
 namespace sitegore
 
 struct Config {
@@ -9,6 +10,7 @@ struct Config {
     preview_url: str,
     assets: str,
     demo: bool,
+    workers: u64,
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -25,6 +27,7 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         preview_url: env("SITEGORE_PREVIEW_URL", ""),
         assets: env("SITEGORE_ASSETS", "cms/assets"),
         demo: env("SITEGORE_DEMO", "") == "true",
+        workers: std.num.max<u64>(1, std.num.parse_u64(env("SITEGORE_WORKERS", "4")) ?? 4),
     }
 }
 
@@ -39,6 +42,7 @@ priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
 /// Returns why the CMS cannot start, or "".
 fn prepare(config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     migrate()?
+    index_missing()?
     seed()?
     if config.demo { install_demo()? }
     if !ensure_admin(config.admin_password)? { return "Set SITEGORE_ADMIN_PASSWORD to create the first administrator, called admin" }
@@ -86,19 +90,23 @@ priv fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random } fai
     done = true
 }
 
-priv fn serve(config: Config) -> () needs {
+/// Serves as worker `n`. Every worker listens on the same port (SO_REUSEPORT), and the kernel
+/// hands each new connection to one of them. Worker 0 also does the background work, so that it
+/// runs once however many workers there are.
+priv fn serve(config: Config, n: u64) -> () needs {
     http.App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
     http.Client, std.tasks.Tasks
 } fails { std.sys.IoError, http.RouteConflict } {
-    let listener = http.listen_on(http.ANY_ADDR, config.port)?
+    let listener = http.listen_reuseport_on(http.ANY_ADDR, config.port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    std.sys.Stdio.eprintln("SiteGore listens on port ${config.port}")
+    std.sys.Stdio.eprintln("SiteGore worker $n listens on port ${config.port}")
     let options = http.ServeOptions {
         config: http.Config { max_body: MAX_UPLOAD + 1024 },
     }
     let url = config.database_url.clone()
+    if n > 0 { return http.serve_on_signals(listener, signals, options, { _ => .Continue })? }
     scope {
         let work = fork { background(url) }
         defer std.tasks.Task.cancel(move work)
@@ -109,15 +117,26 @@ priv fn serve(config: Config) -> () needs {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let config = read_config()
+        // `sitegore --worker N` is a worker the first process started. A worker never starts
+        // workers of its own, even when its number is missing.
+        let is_worker = (std.sys.Env.arg(0) ?? "") == "--worker"
+        let worker: Option<u64> = if is_worker { (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() } else { .None }
+        if is_worker && worker is .None {
+            std.sys.Stdio.eprintln("SiteGore cannot start. --worker needs a worker number")
+            return 1
+        }
         let why = try {
             if config.database_url.len() == 0 { "Set DATABASE_URL to a PostgreSQL address" } else {
                 let assets = Assets.load(config.assets)?
                 let pool = open_pool(config.database_url)?
                 defer pool.close()
                 provide { sql.pg.Pooled(pool), Cms(assets) } {
-                    let problem = prepare(config)?
-                    if problem.len() == 0 { serve(config)? }
-                    problem
+                    if worker is .Some(n) {
+                        serve(config, n)?
+                        ""
+                    } else {
+                        prepare(config)?
+                    }
                 }
             }
         } catch {
@@ -127,8 +146,11 @@ pub fn main() -> u8 {
             std.sys.IoError { path, kind } => "Cannot use $path: $kind",
             _ => "The database refused the CMS's tables",
         }
-        if why.len() == 0 { return 0 }
-        std.sys.Stdio.eprintln("SiteGore cannot start. $why")
-        1
+        if why.len() > 0 {
+            std.sys.Stdio.eprintln("SiteGore cannot start. $why")
+            return 1
+        }
+        if worker is .Some(_) { return 0 }
+        supervise(config.workers)
     }
 }

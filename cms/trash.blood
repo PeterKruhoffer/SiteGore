@@ -1,0 +1,60 @@
+/// Deleted pages and shared content, kept for a month so that a mistake can be taken back.
+namespace sitegore
+
+const TRASH_DAYS: i64 = 30
+
+@derive(sql.Row)
+pub struct TrashRow { id: str, kind: str, title: str, slug: str, deleted_by: str, deleted_at: i64 }
+
+/// Remembers a draft that is about to be deleted, and forgets what has been here too long.
+fn put_in_trash(actor: Actor, kind: str, id: str, title: str, slug: str, doc: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let t = now()
+    let _ = sql"DELETE FROM trash WHERE deleted_at < ${t - TRASH_DAYS * 24 * 3600}".exec()?
+    let _ = sql"""
+        INSERT INTO trash(id, kind, title, slug, doc, deleted_by, deleted_at) VALUES($id, $kind, $title, $slug, $doc, ${actor.id}, $t)
+        ON CONFLICT (id) DO UPDATE SET title = excluded.title, slug = excluded.slug, doc = excluded.doc, deleted_by = excluded.deleted_by, deleted_at = excluded.deleted_at
+        """.exec()?
+}
+
+pub fn list_trash(actor: Actor) -> Vec<TrashRow> needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    sql"SELECT id, kind, title, slug, deleted_by, deleted_at FROM trash WHERE deleted_at >= ${now() - TRASH_DAYS * 24 * 3600} ORDER BY deleted_at DESC, title".query_as<TrashRow>()?
+}
+
+/// Brings a page or item back as a draft and returns where to edit it. A page needs its old path to be free.
+pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let .Some(kind) = sql"SELECT kind FROM trash WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
+    let doc = sql"SELECT doc FROM trash WHERE id = $id".scalar<str>()?
+    if sql"SELECT id FROM pages WHERE id = $id UNION ALL SELECT id FROM items WHERE id = $id".scalar_opt<str>()? is .Some(_) {
+        fail .Conflict { message: "It is already back" }
+    }
+    let to = if kind == "page" {
+        let page = from_doc<Page>(doc)?
+        page.revision += 1
+        page.published_revision = .None
+        claim_paths(actor, page, .None)?
+        store_page(actor, page)?
+        "/admin/pages/$id"
+    } else {
+        let item = from_doc<Item>(doc)?
+        item.revision += 1
+        item.published_revision = .None
+        store_item(actor, item)?
+        "/admin/items/$id"
+    }
+    let _ = sql"DELETE FROM trash WHERE id = $id".exec()?
+    to
+}
+
+fn trash_screen(ctx: Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let rows = [kit.html"""
+        <li class="line"><div><b>${r.title}</b><span class="path">${if r.kind == "page" { r.slug } else { "Shared content" }}</span></div><span class="meta">${when_html(r.deleted_at)}, ${r.deleted_by}</span>
+        <form method="post" action="/admin/trash">${token(ctx)}<button name="id" value="${r.id}">Restore</button></form></li>
+        """ for r in list_trash(ctx.actor)?]
+    let empty = kit.html.when(rows.len() == 0, kit.html"<p class=\"empty\">Nothing was deleted in the last $TRASH_DAYS days.</p>")
+    screen(ctx, "Deleted", "/admin", false, kit.html"""
+        <header class="head"><a class="back" href="/admin" aria-label="All pages">${icon("back")}</a><h1>Deleted</h1></header>
+        <p class="lead">Deleted pages and shared content stay here for $TRASH_DAYS days. Restoring one brings its draft back, offline and without its history.</p>$empty<ul class="lines">$rows</ul>
+        """)
+}

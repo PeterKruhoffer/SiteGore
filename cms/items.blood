@@ -14,14 +14,16 @@ pub fn load_item(id: str) -> Item needs { sql.Db } fails { sql.Error, Fault } {
     from_doc<Item>(doc)?
 }
 
-priv fn store_item(actor: Actor, item: Item) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn store_item(actor: Actor, item: Item) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let def = known()?.item_type(item.type_id) ?? ItemType { id: "", name: "" }
     let doc = std.json.encode<Item>(item)
     let at = now()
     let _ = sql"""
-        INSERT INTO items(id, type_id, name, doc, revision, published_revision, updated_at, updated_by)
-        VALUES(${item.id}, ${item.type_id}, ${item.name}, $doc, ${item.revision}, ${item.published_revision}, $at, ${actor.id})
+        INSERT INTO items(id, type_id, name, doc, revision, published_revision, updated_at, updated_by, search_text)
+        VALUES(${item.id}, ${item.type_id}, ${item.name}, $doc, ${item.revision}, ${item.published_revision}, $at, ${actor.id}, ${item_text(item, def)})
         ON CONFLICT (id) DO UPDATE SET name = excluded.name, doc = excluded.doc, revision = excluded.revision,
-            published_revision = excluded.published_revision, updated_at = excluded.updated_at, updated_by = excluded.updated_by
+            published_revision = excluded.published_revision, updated_at = excluded.updated_at, updated_by = excluded.updated_by,
+            search_text = excluded.search_text
         """.exec()?
 }
 
@@ -146,11 +148,12 @@ pub fn restore_item(actor: Actor, id: str, entry: i64) -> Item needs { sql.Db, s
 
 pub fn delete_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if !actor.is_admin() { fail .Forbidden { message: "Only administrators can delete shared content" } }
-    let _ = load_item(id)?
+    let item = load_item(id)?
     let k = known()?
     let users = draft_users(k, { refs => refs.items.contains(id) })?
     if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
     unpublish_item(actor, id)?
+    put_in_trash(actor, "item", id, item.name, "", std.json.encode<Item>(item))?
     let _ = sql"DELETE FROM items WHERE id = $id".exec()?
     let _ = sql"DELETE FROM history WHERE item_id = $id".exec()?
 }

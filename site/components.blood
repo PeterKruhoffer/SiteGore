@@ -70,6 +70,8 @@ fn component(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component, is_title
     if t == "stats" { return stats(v, c) }
     if t == "people" { return people(v, c) }
     if t == "listing" { return listing(v, cms, c)? }
+    if t == "accordion" { return accordion(v, cms, c)? }
+    if t == "accordion_section" { return accordion_section(v, cms, c)? }
     let name = match v.content.component_types.find({ x => x.id == t }) { .Some(def) => def.name.clone(), .None => t.clone() }
     sitegore.kit.html.when(v.marks.on, html"<section class=\"block wrap\"${v.marks.component(c.id)}><p class=\"gap\">This site has no design for $name yet</p></section>")
 }
@@ -281,6 +283,42 @@ priv fn faq(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
           ${heading(v, f, "title", "h2")}
           ${if out.len() > 0 { html"$out" } else { missing(m, "Questions") }}
         </section>
+        """
+}
+
+/// The components inside `c`'s region `slot`, marked so the CMS can tell which region they fill.
+priv fn inside(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component, slot: str) -> Vec<sitegore.kit.html.Html>
+    needs { http.Client } fails { sitegore.kit.CmsError }
+{
+    let out: Vec<sitegore.kit.html.Html> = []
+    for child in sitegore.kit.components_inside(v.content.page.components, c.id, slot) { out.push(component(v, cms, child, false)?) }
+    out
+}
+
+/// Panels that open one at a time on the reader's click; each panel holds other components.
+priv fn accordion(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let f = c.fields
+    let m = v.marks
+    let panels = inside(v, cms, c, "sections")?
+    let intro = sitegore.kit.text(f, "intro")
+    html"""
+        <section class="block acc wrap wrap--narrow"${m.component(c.id)}>
+          ${heading(v, f, "title", "h2")}
+          ${sitegore.kit.html.when(intro.len() > 0, html"<p class=\"acc__intro\"${m.field("intro")}>$intro</p>")}
+          <div class="acc__list"${m.region("sections")}>${if panels.len() > 0 { html"$panels" } else { missing(m, "Sections") }}</div>
+        </section>
+        """
+}
+
+priv fn accordion_section(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let m = v.marks
+    let title = sitegore.kit.text(c.fields, "title")
+    let content = inside(v, cms, c, "content")?
+    html"""
+        <details class="faq__item acc__item"${m.component(c.id)}>
+          <summary><span${m.field("title")}>${if title.len() > 0 { html"$title" } else { missing(m, "Title") }}</span></summary>
+          <div class="acc__body"${m.region("content")}>${if content.len() > 0 { html"$content" } else { missing(m, "Content") }}</div>
+        </details>
         """
 }
 

@@ -395,8 +395,14 @@
     if (range.collapsed && !current) return toast("Select the text to link first.");
     const input = el("input", { value: current?.getAttribute("href") ?? "", placeholder: "/about or https://…" });
     input.setAttribute("list", "site-paths");
-    const form = el("form", { method: "dialog" }, el("label", { className: "field" }, el("span", { textContent: "Link to" }), input),
-      el("div", { className: "row" }, el("button", { value: "set", className: "primary", textContent: "Link" }), el("button", { value: "remove", className: "quiet", textContent: "Remove link" })));
+    const pdf = el("button", { type: "button", className: "quiet", textContent: "Choose a PDF…" });
+    pdf.addEventListener("click", async () => {
+      const chosen = await pickFile("pdf");
+      if (chosen) input.value = `/media/${chosen.id}/${encodeURIComponent(chosen.filename)}`;
+    });
+    const form = el("form", { method: "dialog" },
+      el("label", { className: "field" }, el("span", { textContent: "Link to" }), input, el("small", { textContent: "A page, a web address, or a PDF from the library." })),
+      el("div", { className: "row" }, el("button", { value: "set", className: "primary", textContent: "Link" }), pdf, el("button", { value: "remove", className: "quiet", textContent: "Remove link" })));
     const choice = await modal(form, "ask");
     if (!choice) return;
     if (current && range.collapsed) range.selectNodeContents(current);
@@ -439,26 +445,35 @@
     touched($("input", box));
   };
 
-  const chooseMedia = async (box) => {
-    const res = await fetch(`/admin/media-picker?kind=${box.dataset.media}`);
-    if (!res.ok) return toast(errorIn(parse(await res.text())), true);
+  /** Opens the library to choose an image, a file or a PDF (`kind`); resolves to the choice or null. */
+  const pickFile = async (kind) => {
+    const res = await fetch(`/admin/media-picker?kind=${kind}`);
+    if (!res.ok) { toast(errorIn(parse(await res.text())), true); return null; }
     const content = el("div");
     content.append(...parse(await res.text()).body.childNodes);
-    const pick = (id, thumb) => { setMedia(box, id, thumb); content.closest("dialog").close(); };
+    let chosen = null;
+    const pick = (choice) => { chosen = choice; content.closest("dialog").close(); };
     content.addEventListener("click", (event) => {
       const button = event.target.closest("[data-pick]");
-      if (button) pick(button.dataset.pick, $(".thumb", button).firstElementChild.cloneNode(true));
+      if (button) pick({ id: button.dataset.pick, filename: $("b", button).textContent, thumb: $(".thumb", button).firstElementChild.cloneNode(true) });
     });
     content.addEventListener("change", async (event) => {
       if (!event.target.matches("[data-upload]")) return;
       event.stopPropagation();
       const media = await upload(event.target.files);
       if (!media) return;
-      const pdf = media.content_type === "application/pdf";
-      if (pdf && box.dataset.media !== "file") return toast("Choose an image here, not a PDF.", true);
-      pick(media.id, pdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}`, alt: "" }));
+      const isPdf = media.content_type === "application/pdf";
+      if (isPdf && kind === "image") return toast("Choose an image here, not a PDF.", true);
+      if (!isPdf && kind === "pdf") return toast("Choose a PDF here, not an image.", true);
+      pick({ id: media.id, filename: media.filename, thumb: isPdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}`, alt: "" }) });
     });
-    modal(content, "library");
+    await modal(content, "library");
+    return chosen;
+  };
+
+  const chooseMedia = async (box) => {
+    const chosen = await pickFile(box.dataset.media);
+    if (chosen) setMedia(box, chosen.id, chosen.thumb);
   };
 
   for (const type of ["dragover", "dragleave", "drop"]) {
@@ -473,39 +488,72 @@
 
   // ---- Dragging components ----
 
+  // A component moves with everything inside it: the unit is its [data-node], which lives in a
+  // region's [data-components] list. Where it lands is the region under the pointer.
+  const levelsIn = (node) => 1 + Math.max(0, ...$$("[data-node]", node).map((inner) => {
+    let n = 0;
+    for (let up = inner; up && up !== node; up = up.parentElement) if (up.matches("[data-node]")) n++;
+    return n;
+  }));
+
   document.addEventListener("pointerdown", (event) => {
     const grip = event.target.closest("[data-grip]");
     if (!grip || event.button !== 0) return;
     event.preventDefault();
     const card = grip.closest("[data-component]");
-    const from = card.closest("[data-components]");
-    const before = card.nextElementSibling;
+    const unit = card.closest("[data-node]") ?? card;
+    const from = unit.parentElement;
+    const before = unit.nextElementSibling;
+    const tall = levelsIn(unit);
     let moved = false;
+    const fits = (region, list) => {
+      if (unit.contains(region)) return false;
+      if (list === unit.parentElement) return true;
+      if (!region.dataset.allows.split(" ").includes(card.dataset.type)) return false;
+      if (list.children.length >= Number(region.dataset.max)) return false;
+      let depth = 1;
+      for (let up = region.parentElement; up; up = up.parentElement) if (up.matches("[data-node]") && up !== unit) depth++;
+      return depth + tall - 1 <= 5;
+    };
     const move = (e) => {
-      if (!moved && Math.abs(e.clientY - event.clientY) < 5) return;
+      if (!moved && Math.hypot(e.clientY - event.clientY, e.clientX - event.clientX) < 5) return;
       moved = true;
-      card.classList.add("dragging");
+      unit.classList.add("dragging");
+      document.body.classList.add("is-dragging");
       const panel = $(".panel");
       const edge = panel.getBoundingClientRect();
       if (e.clientY < edge.top + 50) panel.scrollBy(0, -14);
       if (e.clientY > edge.bottom - 50) panel.scrollBy(0, 14);
-      const region = document.elementFromPoint(edge.left + edge.width / 2, e.clientY)?.closest("[data-region]");
+      const x = Math.min(Math.max(e.clientX, edge.left + 8), edge.right - 8);
+      const region = document.elementFromPoint(x, e.clientY)?.closest("[data-region]");
+      for (const r of $$(".region.target")) if (r !== region) r.classList.remove("target");
       if (!region) return;
-      const list = $("[data-components]", region);
-      if (list !== card.parentElement && (!region.dataset.allows.split(" ").includes(card.dataset.type) || list.children.length >= Number(region.dataset.max))) return;
-      const after = [...list.children].find((c) => c !== card && e.clientY < c.getBoundingClientRect().top + c.firstElementChild.offsetHeight / 2);
-      if (after !== card.nextElementSibling || list !== card.parentElement) list.insertBefore(card, after ?? null);
+      const list = $(":scope > [data-components]", region);
+      if (!list || !fits(region, list)) return;
+      region.classList.add("target");
+      const after = [...list.children].find((n) => n !== unit && e.clientY < n.getBoundingClientRect().top + ($("summary", n)?.offsetHeight ?? n.offsetHeight) / 2);
+      if (after !== unit.nextElementSibling || list !== unit.parentElement) list.insertBefore(unit, after ?? null);
     };
     const end = (e) => {
       document.removeEventListener("pointermove", move);
       document.removeEventListener("pointerup", end);
       document.removeEventListener("pointercancel", end);
-      card.classList.remove("dragging");
-      if (e.type === "pointercancel") from.insertBefore(card, before);
-      if (!moved || (card.parentElement === from && card.nextElementSibling === before)) return;
-      $("[data-slot]", card).value = card.closest("[data-region]").dataset.region;
-      touched($("[data-slot]", card));
-      save();
+      unit.classList.remove("dragging");
+      document.body.classList.remove("is-dragging");
+      for (const r of $$(".region.target")) r.classList.remove("target");
+      if (e.type === "pointercancel") from.insertBefore(unit, before);
+      if (!moved || (unit.parentElement === from && unit.nextElementSibling === before)) return;
+      const region = unit.parentElement.closest("[data-region]");
+      const slot = $("[data-slot]", card);
+      const parent = $("[data-parent-input]", card);
+      slot.value = region.dataset.region;
+      if (parent) parent.value = region.dataset.parent ?? "";
+      touched(slot);
+      // The outline's counts, menus and paths depend on where things sit: draw it again.
+      save().then(async () => {
+        const res = await fetch(location.pathname, { headers: { Accept: "text/html" } });
+        if (res.ok) swap(parse(await res.text()), res.url);
+      }).catch(() => {});
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", end);
@@ -518,9 +566,10 @@
     const root = input.closest("dialog") ?? $("#main");
     const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
     const folder = $("[data-folders]", root)?.value ?? "";
+    const kind = $("[data-kinds]", root)?.value ?? "";
     for (const row of $$(input.dataset.filter, root)) {
       const text = (row.dataset.find ?? row.textContent).toLowerCase();
-      row.hidden = !words.every((w) => text.includes(w)) || (folder !== "" && row.dataset.folder !== folder);
+      row.hidden = !words.every((w) => text.includes(w)) || (folder !== "" && row.dataset.folder !== folder) || (kind !== "" && row.dataset.kind !== kind);
     }
   };
 
@@ -558,7 +607,7 @@
   document.addEventListener("change", async (event) => {
     const { target } = event;
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
-    if (target.matches("[data-folders]")) return filter($("[data-filter]", $("#main")));
+    if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
     if (target.matches("[data-refresh]")) return submit(target.form, el("button", { name: "do", value: "refresh" }));
     if (target.matches("[data-upload]") && !target.closest("dialog")) { if (await upload(target.files)) refreshLibrary(); return; }
     if (target.matches("[data-time]")) {

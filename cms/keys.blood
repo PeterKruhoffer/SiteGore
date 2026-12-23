@@ -13,7 +13,7 @@ pub fn list_keys(actor: Actor) -> Vec<KeyRow> needs { sql.Db } fails { sql.Error
 pub const KEY_SCOPES: [str; 2] = ["content", "components"]
 
 /// Creates a key and returns it. It is never shown again.
-pub fn create_key(actor: Actor, name: str, scope: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+pub fn create_key(actor: Actor, name: str, scope: str = "content") -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     need_admin(actor)?
     if name.trim().len() == 0 { fail .Bad { message: "Name the site or app that will use the key" } }
     if !one_of(KEY_SCOPES, scope) { fail .Bad { message: "A key reads content or registers component types" } }
@@ -37,12 +37,18 @@ pub fn delete_key(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Erro
     if sql"DELETE FROM api_keys WHERE id = $id".exec()? == 0 { fail .Missing }
 }
 
-/// Whether a key with this hash may read content.
-pub fn is_key(hash: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } { key_name(hash, "content")? is .Some(_) }
+/// Whether a key with this hash exists and may read content. Notes when it was last used, to the minute.
+pub fn is_key(hash: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(id) = sql"SELECT id FROM api_keys WHERE hash = $hash AND scope = 'content'".scalar_opt<str>()? else { return false }
+    let t = now()
+    let _ = sql"UPDATE api_keys SET last_used_at = $t WHERE id = $id AND (last_used_at IS NULL OR last_used_at < ${t - 60})".exec()?
+    true
+}
 
-/// The name of the key with this hash, when it has `scope`. Notes when it was last used, to the minute.
-pub fn key_name(hash: str, scope: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let .Some(row) = sql"SELECT id, name AS value FROM api_keys WHERE hash = $hash AND scope = $scope".query_opt<IdPair>()? else { return .None }
+/// The name of the key the request carries, when it has `scope`. Notes when a key was last used, to the minute.
+pub fn key_name(req: http.Request, scope: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(key) = req.bearer() else { return .None }
+    let .Some(row) = sql"SELECT id, name AS value FROM api_keys WHERE hash = ${sha256_hex(key)} AND scope = $scope".query_opt<IdPair>()? else { return .None }
     let id = row.id.clone()
     let t = now()
     let _ = sql"UPDATE api_keys SET last_used_at = $t WHERE id = $id AND (last_used_at IS NULL OR last_used_at < ${t - 60})".exec()?

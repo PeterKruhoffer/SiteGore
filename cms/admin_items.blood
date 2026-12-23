@@ -45,7 +45,7 @@ fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.
         else { kit.html"<button name=\"do\" value=\"submit\" class=\"primary\" data-publish>Send for review</button>" }
     let review = item_review_of(id)?
     let offline = kit.html.when(ctx.actor.can_publish() && item.published_revision is .Some(_), kit.html"<button name=\"do\" value=\"unpublish\" class=\"quiet danger\" data-confirm=\"Take ${item.name} offline? Pages that show it will leave it out.\">Take offline</button>")
-    let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${item.name}? This cannot be undone.\">${icon("trash")}Delete</button>")
+    let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${item.name}? You can restore the draft for $TRASH_DAYS days, but not its history.\">${icon("trash")}Delete</button>")
     screen(ctx, item.name, "/admin/items", false, kit.html"""
         <form class="item-form" method="post" action="/admin/items/$id" data-autosave>${token(ctx)}<button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${item.revision}">
         <header class="head"><a class="back" href="/admin/items" aria-label="All shared content">${icon("back")}</a><h1 data-title>${item.name}</h1><span class="chips">${live_chips(item.revision, item.published_revision)}</span><span class="save-state" data-save-state role="status">Saved</span>$publish</header>
@@ -129,7 +129,7 @@ fn media_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, F
     for m in all {
         let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${m.filename}?\">${icon("trash")}Delete</button>")
         cards.push(kit.html"""
-            <li class="media-card" data-find="${m.filename} ${m.alt} ${m.folder}" data-folder="${m.folder}"><a class="thumb" href="/media/${m.id}" target="_blank" rel="noopener">${media_thumb(m)}</a>
+            <li class="media-card" data-find="${m.filename} ${m.alt} ${m.folder}" data-folder="${m.folder}" data-kind="${if m.content_type == "application/pdf" { "pdf" } else { "image" }}"><a class="thumb" href="/media/${m.id}" target="_blank" rel="noopener">${media_thumb(m)}</a>
             <details><summary><b>${m.filename}</b><span class="meta">${size_text(m.size)}${kit.html.when(m.alt.len() == 0 && m.content_type != "application/pdf", kit.html", no description")}</span></summary>
             <form method="post" action="/admin/media/${m.id}">${token(ctx)}<label class="field"><span>Description for people who cannot see it</span><textarea name="alt" rows="2">${m.alt}</textarea></label>
             <label class="field"><span>Folder</span><input name="folder" value="${m.folder}" list="folders"></label><p class="hint">Added by ${m.uploaded_by} ${when_html(m.created_at)}</p>
@@ -138,8 +138,9 @@ fn media_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, F
     }
     let names = [option(name, name, false) for name in folders]
     let pick = kit.html.when(folders.len() > 0, kit.html"<select aria-label=\"Folder\" data-folders><option value=\"\">All folders</option>$names</select>")
+    let kinds = kit.html"<select aria-label=\"Type\" data-kinds><option value=\"\">All files</option><option value=\"image\">Images</option><option value=\"pdf\">PDFs</option></select>"
     screen(ctx, "Media", "/admin/media", false, kit.html"""
-        <header class="head"><h1>Media</h1>$pick<input type="search" placeholder="Find a file" aria-label="Find a file" data-filter=".media-card"><label class="button primary">Upload files<input type="file" multiple accept="$ACCEPT" data-upload></label></header>
+        <header class="head"><h1>Media</h1>$kinds$pick<input type="search" placeholder="Find a file" aria-label="Find a file" data-filter=".media-card"><label class="button primary">Upload files<input type="file" multiple accept="$ACCEPT" data-upload></label></header>
         <div class="drop-zone" data-drop><p class="empty"${flag("hidden", all.len() > 0)}>Drop images and PDFs here, or choose Upload files. Each can be up to 10 MB.</p><ul class="media-grid">$cards</ul></div>
         <datalist id="folders">$names</datalist>
         """)
@@ -147,16 +148,18 @@ fn media_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, F
 
 const ACCEPT: str = "image/png,image/jpeg,image/gif,image/webp,image/avif,application/pdf"
 
-/// The files a field can hold, as a fragment the script shows in a dialog.
+/// The files a field can hold, as a fragment the script shows in a dialog: images, files (any),
+/// or `pdf` for a link in rich text.
 fn media_picker(kind: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let cards: Vec<kit.html.Html> = []
     for m in list_media()? {
-        if kind != "file" && m.content_type == "application/pdf" { continue }
+        let pdf = m.content_type == "application/pdf"
+        if (kind == "pdf" && !pdf) || (kind != "file" && kind != "pdf" && pdf) { continue }
         cards.push(kit.html"<li class=\"media-card\" data-find=\"${m.filename} ${m.alt} ${m.folder}\"><button type=\"button\" data-pick=\"${m.id}\"><span class=\"thumb\">${media_thumb(m)}</span><b>${m.filename}</b></button></li>")
     }
     let empty = kit.html.when(cards.len() == 0, kit.html"<p class=\"empty\">Nothing here yet. Upload the first file.</p>")
     kit.html"""
-        <header class="head"><h2>Choose ${if kind == "file" { "a file" } else { "an image" }}</h2><input type="search" placeholder="Find a file" aria-label="Find a file" data-filter=".media-card"><label class="button">Upload<input type="file" accept="$ACCEPT" data-upload></label><button type="button" class="icon" data-close aria-label="Close">${icon("close")}</button></header>
+        <header class="head"><h2>Choose ${if kind == "file" { "a file" } else if kind == "pdf" { "a PDF" } else { "an image" }}</h2><input type="search" placeholder="Find a file" aria-label="Find a file" data-filter=".media-card"><label class="button">Upload<input type="file" accept="$ACCEPT" data-upload></label><button type="button" class="icon" data-close aria-label="Close">${icon("close")}</button></header>
         $empty<ul class="media-grid">$cards</ul>
         """.page(200)
 }

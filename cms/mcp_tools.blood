@@ -29,7 +29,7 @@ struct ScheduleView { revision: i64, publish_at: i64, unpublish_at: Option<i64>,
 struct PageDetail { page: Page, live: Option<LiveView>, review: Option<ReviewView>, schedule: Option<ScheduleView>, problems: Vec<str> }
 
 @derive(std.Json)
-struct Found { kind: str, id: str, title: str, path: str }
+struct Found { kind: str, id: str, title: str, path: str, excerpt: str }
 
 @derive(std.Json)
 struct HistoryView { event: str, revision: i64, title: str, path: str, by: str, at: i64, note: str }
@@ -164,18 +164,10 @@ priv fn search(actor: Actor, query: str, args: std.json.Value) -> Vec<Found> nee
     let words = query.trim()
     if words.len() == 0 { fail .Bad { message: "Say what to look for" } }
     let limit = std.num.min(std.num.max(arg_time(args, "limit") ?? 20, 1), 50).to_u64()
-    let out: Vec<Found> = []
-    for r in sql"SELECT id, slug AS value FROM pages WHERE strpos(lower(doc), lower($words)) > 0 ORDER BY slug".query_as<IdPair>()? {
-        if out.len() >= limit { break }
-        if !actor.can_edit(r.value) { continue }
-        let title = sql"SELECT title FROM pages WHERE id = ${r.id}".scalar<str>()?
-        out.push(Found { kind: "page", id: r.id.clone(), title, path: r.value.clone() })
-    }
-    for r in sql"SELECT id, name AS value FROM items WHERE strpos(lower(doc), lower($words)) > 0 ORDER BY lower(name)".query_as<IdPair>()? {
-        if out.len() >= limit { break }
-        out.push(Found { kind: "item", id: r.id.clone(), title: r.value.clone(), path: "" })
-    }
-    out
+    [Found {
+        kind: if f.slug.len() == 0 { "item" } else { "page" }, id: f.id.clone(), title: f.title.clone(), path: f.slug.clone(),
+        excerpt: plain_excerpt(f.excerpt),
+    } for f in find_content(actor, words, limit)?]
 }
 
 /// `base` with the members of `changes` set, and those set to null removed.

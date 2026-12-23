@@ -20,6 +20,12 @@ pub fn Marks.field(m: Marks, name: str) -> html.Html {
     html.when(m.on, html" data-sg-field=\"$name\"")
 }
 
+/// ` data-sg-region="<name>"`, for the element that holds the components of a region inside a
+/// component.
+pub fn Marks.region(m: Marks, name: str) -> html.Html {
+    html.when(m.on, html" data-sg-region=\"$name\"")
+}
+
 /// The mark for a field inside entry `index` of a group, as `group/0/field`.
 pub fn Marks.entry_field(m: Marks, group: str, index: u64, name: str) -> html.Html {
     html.when(m.on, html" data-sg-field=\"$group/$index/$name\"")

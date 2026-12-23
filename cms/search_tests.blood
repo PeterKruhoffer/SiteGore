@@ -1,0 +1,48 @@
+/// Search, against PostgreSQL: people find what they wrote, and nobody finds what is not theirs to see.
+namespace sitegore
+
+fn write(slug: str, title: str, body: str) -> Page needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let p = page_at(title, slug)?
+    p.seo.description = body.clone()
+    save_page(boss(), move p)?
+}
+
+fn found(a: Actor, q: str) -> Vec<str> needs { sql.Db } fails { sql.Error } { [f.title.clone() for f in find_content(a, q, 10)?] }
+fn sites_find(q: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } { [r.title.clone() for r in search_live(q)?.results] }
+
+test "search finds every word by its beginning, keeps drafts from sites, and keeps editors to their paths" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let news = write("/news", "Harbour opens", "The new blåbær market opens in winter")?
+            let _ = write("/jobs", "Winter jobs", "Work at the harbour")?
+            assert found(boss(), "wint")? == ["Winter jobs", "Harbour opens"] // A title counts for more.
+            assert found(boss(), "harbour wint")?.len() == 2 && found(boss(), "harbour market")? == ["Harbour opens"]
+            assert found(boss(), "BLÅB")? == ["Harbour opens"]
+            assert found(boss(), "arbour")? == []
+            assert found(editor(["/jobs"]), "harbour")? == ["Winter jobs"]
+            // What someone types is words, never search syntax.
+            for q in ["", "&|!():*", "o'clock \\ <->", "'"] { assert found(boss(), q)? == [] }
+
+            assert sites_find("q=harbour")? == []
+            publish_now(news)?
+            assert sites_find("q=harbour")? == ["Harbour opens"]
+            assert sites_find("q=harbour&under=/jobs")? == [] && sites_find("q=harbour&under=/new")? == []
+            let draft = load_page(boss(), news.id)?
+            draft.title = "Pier opens"
+            draft.seo.description = "A pier"
+            let _ = save_page(boss(), move draft)?
+            assert found(boss(), "pier")? == ["Pier opens"] && sites_find("q=pier")? == []
+
+            // Text from before there was an index is found once the server has started again.
+            let _ = sql"UPDATE snapshots SET search_text = NULL".exec()?
+            assert sites_find("q=market")? == []
+            index_missing()?
+            assert sites_find("q=market")? == ["Harbour opens"]
+        }
+    }
+}

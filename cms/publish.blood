@@ -25,7 +25,7 @@ pub fn live_page(id: str) -> Option<LiveRow> needs { sql.Db } fails { sql.Error 
 /// The draft exactly as publishing would put it live. Fails while something required is missing.
 pub fn snapshot_page(page: Page, k: Known) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
     let live = page.clone()
-    live.components.retain({ c => !c.hidden })
+    live.components = visible_components(live.components)
     let problems = check_page(live, k)
     if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
     snapshot_unchecked(move live, k)?
@@ -33,7 +33,7 @@ pub fn snapshot_page(page: Page, k: Known) -> Snapshot needs { sql.Db } fails { 
 
 /// A snapshot of a draft that may still have gaps, for previews.
 fn snapshot_unchecked(move page: Page, k: Known) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
-    page.components.retain({ c => !c.hidden })
+    page.components = visible_components(page.components)
     let .Some(template) = k.template(page.template_id) else { fail .Bad { message: "The page's template no longer exists" } }
     let refs = page_refs(page, template, k.component_types)
     let used: Vec<ComponentType> = [t.clone() for t in k.component_types if page.components.any({ c => c.type_id == t.id })]
@@ -75,11 +75,12 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
         page: Page { components: [], ..snap.page.clone() }, template: snap.template.clone(), media: snap.media.clone(),
     })
     let _ = sql"""
-        INSERT INTO snapshots(page_id, slug, title, doc, summary, revision, published_at, published_by, unpublish_at, unpublish_by)
-        VALUES($id, $slug, ${snap.page.title}, $doc, $summary, $revision, $at, $actor_id, $expiry, $actor_id)
+        INSERT INTO snapshots(page_id, slug, title, doc, summary, revision, published_at, published_by, unpublish_at, unpublish_by, search_text, template_id)
+        VALUES($id, $slug, ${snap.page.title}, $doc, $summary, $revision, $at, $actor_id, $expiry, $actor_id, ${page_text(snap.page, snap.template, snap.component_types)}, ${snap.page.template_id})
         ON CONFLICT (page_id) DO UPDATE SET slug = excluded.slug, title = excluded.title, doc = excluded.doc,
             summary = excluded.summary, revision = excluded.revision, published_at = excluded.published_at,
-            published_by = excluded.published_by, unpublish_at = excluded.unpublish_at, unpublish_by = excluded.unpublish_by
+            published_by = excluded.published_by, unpublish_at = excluded.unpublish_at, unpublish_by = excluded.unpublish_by,
+            search_text = excluded.search_text, template_id = excluded.template_id
         """.exec()?
     let _ = sql"DELETE FROM live_aliases WHERE page_id = $id".exec()?
     for alias in snap.page.aliases {

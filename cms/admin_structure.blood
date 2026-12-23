@@ -149,7 +149,10 @@ fn component_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fa
 }
 
 priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known) -> http.Response {
-    let extra = kit.html"<label class=\"field short\"><span>Renderer</span><input name=\"renderer\" value=\"${def.renderer}\"><small>What your site calls the code that draws it.</small></label>"
+    let renderer = kit.html"<label class=\"field short\"><span>Renderer</span><input name=\"renderer\" value=\"${def.renderer}\"><small>What your site calls the code that draws it.</small></label>"
+    let extra = kit.html"""
+        $renderer<h2>Regions inside it</h2><p class="hint">Give it a region to let it hold other components, such as the panels of an accordion or the columns of a row. Most components have none. Components nest at most $MAX_NESTING levels deep.</p>${region_rows(def.regions, k)}
+        """
     definition_screen(ctx, "component", id, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
 }
 
@@ -161,8 +164,9 @@ fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sq
     }
     let k = known()?
     let renderer = f.get("renderer").trim()
-    let def = ComponentType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), renderer: if renderer.len() > 0 { renderer } else { "external" }, fields: read_fields(f, "d") }
+    let def = ComponentType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), renderer: if renderer.len() > 0 { renderer } else { "external" }, regions: read_regions(f), fields: read_fields(f, "d") }
     if act != "save" {
+        change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)
         return show_component_type(ctx, id, def, k)
     }
@@ -209,18 +213,35 @@ fn template_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { 
     show_template(ctx, id, def, k)
 }
 
-priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known) -> http.Response {
-    let regions: Vec<kit.html.Html> = []
-    for i in 0..def.regions.len() {
-        let r = def.regions[i].clone()
+/// The rows that edit `regions`, shared by templates and component types.
+priv fn region_rows(regions: Vec<Region>, k: Known) -> kit.html.Html {
+    let rows: Vec<kit.html.Html> = []
+    for i in 0..regions.len() {
+        let r = regions[i].clone()
         let types = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"r.$i.types\" value=\"${t.id}\"${flag("checked", r.allowed_component_types.contains(t.id))}><span>${t.name}</span></label>" for t in k.component_types]
-        regions.push(kit.html"""
+        rows.push(kit.html"""
             <li class="def-row"><input type="hidden" name="r.entry" value="$i"><div class="def-main"><label class="field"><span>Region</span><input name="r.$i.name" value="${r.name}"></label>
             <label class="field short"><span>Holds at most</span><input type="number" min="1" name="r.$i.max" value="${r.max_components}"></label><span class="def-tools"><button name="do" value="drop-region:$i" class="icon" aria-label="Remove ${r.name}">${icon("trash")}</button></span></div>
             <fieldset class="checks"><legend>Allowed components</legend>$types</fieldset></li>
             """)
     }
-    let extra = kit.html"<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p><ol class=\"def-rows\">$regions</ol><button name=\"do\" value=\"add-region\" class=\"add\">${icon("plus")}Add region</button>"
+    kit.html"<ol class=\"def-rows\">$rows</ol><button name=\"do\" value=\"add-region\" class=\"add\">${icon("plus")}Add region</button>"
+}
+
+priv fn read_regions(f: Form) -> Vec<Region> {
+    [Region { name: f.get("r.$n.name").trim(), allowed_component_types: f.all("r.$n.types"), max_components: std.num.parse_u64(f.get("r.$n.max")) ?? 0 } for n in f.all("r.entry")]
+}
+
+priv fn change_regions(mut regions: Vec<Region>, act: str) {
+    if act == "add-region" { regions.push(Region { name: "" }) }
+    if act.starts_with("drop-region:") {
+        let at = std.num.parse_u64(act[12..]) ?? 0
+        if at < regions.len() { let _ = try regions.remove(at) }
+    }
+}
+
+priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known) -> http.Response {
+    let extra = kit.html"<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p>${region_rows(def.regions, k)}"
     definition_screen(ctx, "template", id, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
 }
 
@@ -231,17 +252,9 @@ fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db }
         return redirect("/admin/structure?done=deleted")
     }
     let k = known()?
-    let regions: Vec<Region> = []
-    for n in f.all("r.entry") {
-        regions.push(Region { name: f.get("r.$n.name").trim(), allowed_component_types: f.all("r.$n.types"), max_components: std.num.parse_u64(f.get("r.$n.max")) ?? 0 })
-    }
-    let def = Template { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), regions, fields: read_fields(f, "d") }
+    let def = Template { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), regions: read_regions(f), fields: read_fields(f, "d") }
     if act != "save" {
-        if act == "add-region" { def.regions.push(Region { name: "" }) }
-        if act.starts_with("drop-region:") {
-            let at = std.num.parse_u64(act[12..]) ?? 0
-            if at < def.regions.len() { let _ = try def.regions.remove(at) }
-        }
+        change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)
         return show_template(ctx, id, def, k)
     }
