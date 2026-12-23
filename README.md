@@ -84,7 +84,7 @@ const v = view(content, { publicUrl: process.env.SITEGORE_PUBLIC_URL });
 <Bridge view={v} />
 ```
 
-`js/examples/next-app` (App Router) and `js/examples/astro` show every page and a preview page at `/preview`, with the headers that let only the CMS frame it. Run one with `SITEGORE_URL`, `SITEGORE_PUBLIC_URL` and `SITEGORE_API_KEY`, and set `SITEGORE_PREVIEW_URL` on the CMS to its `/preview`. In an orb, `SITE_PORT=<its port>` on `scripts/orb-gateway.mjs` puts it at the editor's address in place of the Blood site. `node --test js/kit` tests the kit.
+`js/examples/next-app` (App Router) and `js/examples/astro` show every page and a preview page at `/preview`, with the headers that let only the CMS frame it. Run one with `SITEGORE_URL`, `SITEGORE_PUBLIC_URL` and `SITEGORE_API_KEY`, and set `SITEGORE_PREVIEW_URL` on the CMS to its `/preview`. In an orb, `SITE_PORT=<its port>` on `scripts/orb-gateway.mjs` puts it at the editor's address in place of the Blood site. `node --test js/kit/sitegore.test.js` tests the kit.
 
 A site can also register its component types from its own code: `PUT /api/headless/component-types/{id}` with a key that has that right.
 
