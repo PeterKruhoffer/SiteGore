@@ -2,12 +2,12 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 23] = [
+const ADMIN_PATHS: [str; 24] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
-    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview",
+    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/find",
 ]
 
 /// Who is asking, and what every admin page needs to know.
@@ -56,6 +56,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/pages/{id}/preview" { return open_preview(ctx, id)? }
     if pattern == "/admin/pages/{id}/history" { return history_screen(ctx, id)? }
     if pattern == "/admin/pages/{id}/history/{entry}" { return history_entry_screen(ctx, id, entry_id(req)?)? }
+    if pattern == "/admin/find" { return find_screen(ctx, std.url.query_param(query, "q") ?? "", (std.url.query_param(query, "bare") ?? "") == "1")? }
     if pattern == "/admin/reviews" { return reviews_screen(ctx)? }
     if pattern == "/admin/items" { return items_screen(ctx)? }
     if pattern == "/admin/items/{id}" { return item_editor(ctx, id)? }
@@ -132,6 +133,7 @@ priv fn notice_text(done: str) -> str {
 fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -> http.Response {
     let a = ctx.actor
     let nav = [
+        nav_link("/admin/find", "Find", "find", section, 0),
         nav_link("/admin", "Pages", "page", section, 0), nav_link("/admin/items", "Shared content", "shared", section, 0),
         nav_link("/admin/media", "Media", "media", section, 0), nav_link("/admin/reviews", "Reviews", "review", section, ctx.waiting),
     ]
@@ -149,7 +151,7 @@ fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -
         <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title · SiteGore</title>
         <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="csrf" content="${ctx.csrf}">
         <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23b3122b' d='M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z'/%3E%3C/svg%3E">
-        <link rel="stylesheet" href="/assets/admin.css"><script src="/assets/admin.js" defer></script></head>
+        <link rel="stylesheet" href="/assets/admin.css"><script src="/assets/admin.js" defer></script><script src="/assets/find.js" defer></script></head>
         <body class="$layout"><a class="skip" href="#main">Skip to content</a>
         <nav class="side" aria-label="Main"><a class="brand" href="/admin"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z"/></svg><span>SiteGore</span></a>
         <div class="nav">$main</div><div class="nav system">$system</div>

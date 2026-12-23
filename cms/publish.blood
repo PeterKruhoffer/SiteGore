@@ -75,11 +75,12 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
         page: Page { components: [], ..snap.page.clone() }, template: snap.template.clone(), media: snap.media.clone(),
     })
     let _ = sql"""
-        INSERT INTO snapshots(page_id, slug, title, doc, summary, revision, published_at, published_by, unpublish_at, unpublish_by)
-        VALUES($id, $slug, ${snap.page.title}, $doc, $summary, $revision, $at, $actor_id, $expiry, $actor_id)
+        INSERT INTO snapshots(page_id, slug, title, doc, summary, revision, published_at, published_by, unpublish_at, unpublish_by, search_text, template_id)
+        VALUES($id, $slug, ${snap.page.title}, $doc, $summary, $revision, $at, $actor_id, $expiry, $actor_id, ${page_text(snap.page, snap.template, snap.component_types)}, ${snap.page.template_id})
         ON CONFLICT (page_id) DO UPDATE SET slug = excluded.slug, title = excluded.title, doc = excluded.doc,
             summary = excluded.summary, revision = excluded.revision, published_at = excluded.published_at,
-            published_by = excluded.published_by, unpublish_at = excluded.unpublish_at, unpublish_by = excluded.unpublish_by
+            published_by = excluded.published_by, unpublish_at = excluded.unpublish_at, unpublish_by = excluded.unpublish_by,
+            search_text = excluded.search_text, template_id = excluded.template_id
         """.exec()?
     let _ = sql"DELETE FROM live_aliases WHERE page_id = $id".exec()?
     for alias in snap.page.aliases {

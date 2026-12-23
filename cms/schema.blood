@@ -61,7 +61,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let _ = sql.migrate([sql.Migration { version: 1, name: "tables", up: TABLES }, sql.Migration { version: 2, name: "undo", up: UNDO },
         sql.Migration { version: 3, name: "live version", up: LIVE_VERSION },
         sql.Migration { version: 4, name: "item reviews", up: ITEM_REVIEWS },
-        sql.Migration { version: 5, name: "agents", up: AGENTS }])?
+        sql.Migration { version: 5, name: "agents", up: AGENTS },
+        sql.Migration { version: 6, name: "search", up: SEARCH }])?
 }
 
 const UNDO: str = """
@@ -98,4 +99,22 @@ const AGENTS: str = """
         hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL,
         member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, can_write BOOLEAN NOT NULL, expires_at BIGINT NOT NULL);
     ALTER TABLE api_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'content';
+    """
+
+/// What [[find_content]] and [[search_live]] look in. `search_query` wants every word, each as the beginning of one.
+const SEARCH: str = """
+    ALTER TABLE pages ADD COLUMN search_text TEXT;
+    ALTER TABLE items ADD COLUMN search_text TEXT;
+    ALTER TABLE snapshots ADD COLUMN search_text TEXT, ADD COLUMN template_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE pages ADD COLUMN words tsvector GENERATED ALWAYS AS
+        (setweight(to_tsvector('simple', title), 'A') || to_tsvector('simple', coalesce(search_text, ''))) STORED;
+    ALTER TABLE items ADD COLUMN words tsvector GENERATED ALWAYS AS
+        (setweight(to_tsvector('simple', name), 'A') || to_tsvector('simple', coalesce(search_text, ''))) STORED;
+    ALTER TABLE snapshots ADD COLUMN words tsvector GENERATED ALWAYS AS
+        (setweight(to_tsvector('simple', title), 'A') || to_tsvector('simple', coalesce(search_text, ''))) STORED;
+    CREATE INDEX pages_words ON pages USING gin(words);
+    CREATE INDEX items_words ON items USING gin(words);
+    CREATE INDEX snapshots_words ON snapshots USING gin(words);
+    CREATE FUNCTION search_query(q TEXT) RETURNS tsquery LANGUAGE sql STABLE AS
+        'SELECT string_agg(quote_literal(lexeme) || '':*'', '' & '')::tsquery FROM unnest(to_tsvector(''simple'', translate(q, chr(92), '' '')))';
     """

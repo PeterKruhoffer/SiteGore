@@ -39,6 +39,7 @@ priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
 /// Returns why the CMS cannot start, or "".
 fn prepare(config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     migrate()?
+    index_missing()?
     seed()?
     if config.demo { install_demo()? }
     if !ensure_admin(config.admin_password)? { return "Set SITEGORE_ADMIN_PASSWORD to create the first administrator, called admin" }
