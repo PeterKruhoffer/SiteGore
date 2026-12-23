@@ -6,7 +6,9 @@ const PATHS: [str; 11] = [
     "/api/headless/items", "/api/headless/items/{id}", "/api/headless/preview", "/", "/assets/{file}",
 ]
 
-pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cache.Error } {
+    let kept: std.sync.Mutex<Answers> = no_answers()?
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..PATHS.len() { b.add(.Get, PATHS[i], i.to_u32())? }
         let id: u32 = 100
@@ -20,7 +22,7 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.R
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(res) { return res }
         let pattern: str = (req.route_pattern() ?? "").to_owned()
-        try { respond(assets, req, pattern)? } catch {
+        try { respond(assets, kept, req, pattern)? } catch {
             Fault.Missing => failure_page(pattern, 404, "Not found", "It may have been deleted."),
             Fault.Bad { message } => failure_page(pattern, 400, "That did not work", message),
             Fault.Forbidden { message } => failure_page(pattern, 403, "You cannot do this", message),
@@ -37,10 +39,10 @@ priv fn failure_page(pattern: str, status: u16, title: str, message: str) -> htt
     if pattern.starts_with("/admin") { error_page(status, title, message) } else { api_error(status, message) }
 }
 
-fn respond(assets: Assets, req: http.Request, pattern: str) -> http.Response
+fn respond(assets: Assets, kept: std.sync.Mutex<Answers>, req: http.Request, pattern: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
-    if pattern.starts_with("/api/headless/") { return headless(req, pattern[14..])?.with_header("Cache-Control", "no-store") }
+    if pattern.starts_with("/api/headless/") { return headless(req, pattern[14..], kept)? }
     if pattern.starts_with("/media/") { return serve_media(req.param(0) ?? "")? }
     if pattern == "/assets/{file}" { return assets.serve(req.param(0) ?? "") }
     if pattern == "/health" {
@@ -66,6 +68,7 @@ fn change(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.
     }
     sql.Db.commit(id)?
     done = true
+    settle()
     out
 }
 

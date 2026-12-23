@@ -1,0 +1,89 @@
+/// What a site relies on while the API answers from memory: it never gets content or access that a
+/// change has taken away.
+namespace sitegore
+
+fn ask(key: str, path: str, etag: str = "") -> http.TestRes needs { http.App } {
+    let req = http.TestReq.get("/api/headless/$path").header("Authorization", "Bearer $key")
+    http.call_req(if etag.len() > 0 { req.header("If-None-Match", etag) } else { req })
+}
+
+fn says(res: http.TestRes, text: str) -> bool { (std.bytes.to_str(res.body) ?? "").contains(text) }
+
+test "an answer kept in memory gives way to every change that has settled" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let key = create_key(boss(), "site")?
+            let page = page_at("First", "/news")?
+            assert ask(key, "content?slug=/news").status == 404
+
+            publish_now(page)?
+            settle()
+            let first = ask(key, "content?slug=/news")
+            assert first.status == 200 && says(first, "First")
+            assert says(ask(key, "query?under=/"), "First")
+            let etag = first.header("ETag") ?? ""
+            assert ask(key, "content?slug=/news", etag).status == 304
+
+            // A draft changes nothing; publishing it does, in the page, its listing and its ETag.
+            let draft = load_page(boss(), page.id)?
+            draft.title = "Second"
+            let _ = save_page(boss(), move draft)?
+            settle()
+            assert ask(key, "content?slug=/news", etag).status == 304
+            publish_now(page)?
+            settle()
+            let second = ask(key, "content?slug=/news", etag)
+            assert second.status == 200 && says(second, "Second")
+            assert says(ask(key, "query?under=/"), "Second")
+            assert says(ask(key, "pages"), "Second")
+
+            unpublish_page(boss(), page.id, "")?
+            settle()
+            assert ask(key, "content?slug=/news").status == 404
+            assert !says(ask(key, "query?under=/"), "Second")
+
+            let id = list_keys()?[0].id.clone()
+            assert ask(key, "pages").status == 200
+            delete_key(boss(), id)?
+            settle()
+            assert ask(key, "pages").status == 401
+        }
+    }
+}
+
+test "a shared item shows its new text on pages that were already in memory, and drafts are never kept" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let key = create_key(boss(), "site")?
+            save_item_type(ItemType { id: "author", name: "Author" })?
+            let item = create_item(boss(), "author", "Ada")?
+            publish_item(boss(), item.id, item.revision)?
+            settle()
+            assert says(ask(key, "items/${item.id}"), "Ada")
+            item.name = "Grace"
+            item = save_item(boss(), move item)?
+            publish_item(boss(), item.id, item.revision)?
+            settle()
+            assert says(ask(key, "items/${item.id}"), "Grace")
+
+            let page = page_at("Draft one", "/draft")?
+            let token = preview_token(page.id, true)?
+            let shown = ask(key, "preview?token=$token")
+            assert says(shown, "Draft one") && shown.header("Cache-Control") == .Some("no-store")
+            let draft = load_page(boss(), page.id)?
+            draft.title = "Draft two"
+            let _ = save_page(boss(), move draft)?
+            assert says(ask(key, "preview?token=$token"), "Draft two")
+        }
+    }
+}

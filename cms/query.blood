@@ -57,8 +57,15 @@ pub struct Query {
     offset: u64 = 0,
 }
 
-/// What filtering and sorting look at. `key` breaks ties.
-struct Entry { title: str, key: str, fields: std.json.Value, at: u64 }
+/// A match, as sorting looks at it. `values` holds the sorted fields in the order of the query's sort
+/// keys, and `key` breaks ties.
+struct Entry { title: str, key: str, values: Vec<std.json.Value>, at: u64 }
+
+fn Query.entry(q: Query, title: str, key: str, fields: std.json.Value, at: u64) -> Entry {
+    let values: Vec<std.json.Value> = []
+    for s in q.sort { values.push(if s.is_field { (fields.get_view(s.name) ?? std.json.Value.Null).to_owned() } else { std.json.Value.Null }) }
+    Entry { title: title.clone(), key: key.clone(), values, at }
+}
 
 pub fn Query.parse(raw: str, of_pages: bool) -> Query fails { Fault } {
     let q = Query {}
@@ -174,12 +181,13 @@ fn Query.matches(q: Query, fields: std.json.Value) -> bool {
 
 /// Unset values come last in both directions.
 priv fn compare_entries(q: Query, a: Entry, b: Entry) -> Ordering {
-    for s in q.sort {
+    for i in 0..q.sort.len() {
+        let s = q.sort[i]
         let order: Ordering = if !s.is_field {
             if s.name == "title" { a.title.cmp(b.title) } else { a.key.cmp(b.key) }
         } else {
-            let x = a.fields.get_view(s.name)
-            let y = b.fields.get_view(s.name)
+            let x = a.values.get_view(i)
+            let y = b.values.get_view(i)
             let no_x = is_unset(x)
             let no_y = is_unset(y)
             if no_x && no_y { continue }
@@ -194,9 +202,8 @@ priv fn compare_entries(q: Query, a: Entry, b: Entry) -> Ordering {
     a.key.cmp(b.key)
 }
 
-/// The indexes of the entries on the asked-for page, and how many matched in all.
+/// Which of the matches `entries` are on the asked-for page, and how many there are in all.
 fn Query.run(q: Query, move entries: Vec<Entry>) -> (Vec<u64>, u64) {
-    entries.retain({ e => q.matches(e.fields) })
     entries.sort_by { a, b => compare_entries(q, a, b) }
     let total = entries.len()
     let out: Vec<u64> = []
@@ -212,19 +219,22 @@ fn Query.pick(q: Query, fields: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
-pub fn query_pages(q: Query) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
-    let snaps: Vec<Snapshot> = []
-    for row in sql"SELECT summary AS doc FROM snapshots".query_as<DocRow>()? {
-        let snap = from_doc<Snapshot>(row.doc)?
-        let slug = snap.page.slug.clone()
-        if q.parent is .Some(p) { if slug == p || slug == "/" || parent_path(slug) != p { continue } }
-        if q.under is .Some(u) { if slug == u || !is_within(slug, u) { continue } }
-        if q.types.len() > 0 && !q.types.contains(snap.page.template_id) { continue }
-        snaps.push(snap)
-    }
+/// Every live page without its components, for [[query_pages]].
+pub fn live_summaries() -> Vec<Snapshot> needs { sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<Snapshot> = []
+    for row in sql"SELECT summary AS doc FROM snapshots".query_as<DocRow>()? { out.push(from_doc<Snapshot>(row.doc)?) }
+    out
+}
+
+pub fn query_pages(q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
     let entries: Vec<Entry> = []
     for i in 0..snaps.len() {
-        entries.push(Entry { title: snaps[i].page.title.clone(), key: snaps[i].page.slug.clone(), fields: snaps[i].page.fields.clone(), at: i })
+        let page = snaps[i].page
+        let slug = page.slug
+        if q.parent is .Some(p) { if slug == p || slug == "/" || parent_path(slug) != p { continue } }
+        if q.under is .Some(u) { if slug == u || !is_within(slug, u) { continue } }
+        if q.types.len() > 0 && !q.types.contains(page.template_id) { continue }
+        if q.matches(page.fields) { entries.push(q.entry(page.title, page.slug, page.fields, i)) }
     }
     let (picked, total) = q.run(move entries)
     let pages: Vec<PageSummary> = []
@@ -255,7 +265,7 @@ pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails
     }
     if q.types.len() > 0 { all.retain({ i => q.types.contains(i.type_id) }) }
     let entries: Vec<Entry> = []
-    for i in 0..all.len() { entries.push(Entry { title: all[i].name.clone(), key: all[i].id.clone(), fields: all[i].fields.clone(), at: i }) }
+    for i in 0..all.len() { if q.matches(all[i].fields) { entries.push(q.entry(all[i].name, all[i].id, all[i].fields, i)) } }
     let (picked, total) = q.run(move entries)
     let items: Vec<PublishedItem> = []
     let refs = Refs {}

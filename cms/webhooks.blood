@@ -75,6 +75,7 @@ pub fn deliver_due() -> u64 needs { sql.Db, http.Client, std.sys.Clock } fails {
         WHERE w.id = d.webhook_id AND d.id IN (SELECT id FROM deliveries WHERE next_at <= $t ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED)
         RETURNING d.id, w.url, w.secret, d.event_id, d.payload, d.attempts
         """.returning_all<DueRow>()?
+    if due.len() > 0 { settle() }
     for d in due {
         let at = now()
         let error = send_delivery(d, at)

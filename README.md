@@ -61,6 +61,8 @@ Every request carries `Authorization: Bearer` and an API key from **Connected si
 | `GET /api/headless/items`, `/api/headless/items/{id}` | Live shared content. |
 | `GET /api/headless/preview?token=…` | The draft a preview token names. Tokens last an hour. |
 
+Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
+
 A site that wants click-to-edit puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on its fields, and loads `/assets/bridge.js` from the CMS on its preview page only.
 
 ## What is not Blood

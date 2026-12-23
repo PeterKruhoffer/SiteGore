@@ -16,9 +16,36 @@ priv fn param(req: http.Request, name: str) -> str {
     std.url.query_param(query, name) ?? ""
 }
 
-/// Answers `/api/headless/...`; `route` is the part after that, as a pattern.
-pub fn headless(req: http.Request, route: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
-    if !has_key(req)? { return api_error(401, "send a valid API key as Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer") }
+/// Answers `/api/headless/...`; `route` is the part after that, as a pattern. Live content comes from
+/// memory when it can.
+pub fn headless(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let key = sha256_hex(req.bearer() ?? "")
+    let version = kept.with_try({ mut a => a.refresh()? })
+    if !kept.with({ mut a => a.knows_key(key) }) {
+        if !is_key(key)? { return api_error(401, "send a valid API key as Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer") }
+        kept.with({ mut a => a.note_key(version, key) })
+    }
+    let target = "${std.bytes.to_str(req.path()) ?? ""}?${std.bytes.to_str(req.query()) ?? ""}"
+    if kept.with({ mut a => a.find(target) }) is .Some(answer) { return send(req, answer) }
+    let res = live(req, route, kept)?
+    if res.status != 200 || is_draft(req, route) { return res.with_header("Cache-Control", "no-store") }
+    let body = res.body.as_bytes().to_vec()
+    let answer = Answer { etag: "\"${std.enc.hex_str(std.crypto.sha256(body)[..16])}\"", body }
+    kept.with({ mut a => a.keep(version, target, answer) })
+    send(req, answer)
+}
+
+/// Whether the answer can hold drafts, which no one publishes and so nothing would replace.
+priv fn is_draft(req: http.Request, route: str) -> bool { route == "preview" || param(req, "token").len() > 0 }
+
+/// An answer a site may keep, as long as it asks each time whether it still holds.
+priv fn send(req: http.Request, answer: Answer) -> http.Response {
+    let same = (req.header("If-None-Match") ?? "").contains(answer.etag)
+    let res = if same { http.Response.empty(304) } else { http.Response.bytes(200, answer.body.clone()).with_content_type("application/json") }
+    res.with_header("ETag", answer.etag).with_header("Cache-Control", "private, no-cache")
+}
+
+priv fn live(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let query = std.bytes.to_str(req.query()) ?? ""
     if route == "content" {
         let slug = param(req, "slug")
@@ -27,9 +54,12 @@ pub fn headless(req: http.Request, route: str) -> http.Response needs { sql.Db, 
     }
     if route == "pages" {
         let q = Query { limit: std.u64.MAX, sort: [] }
-        return http.Response.json<Vec<PageSummary>>(200, query_pages(q)?.pages)
+        return http.Response.json<Vec<PageSummary>>(200, kept.with_try({ mut a => a.list(q)? }).pages)
     }
-    if route == "query" { return http.Response.json<Listing>(200, query_pages(Query.parse(query, true)?)?) }
+    if route == "query" {
+        let q = Query.parse(query, true)?
+        return http.Response.json<Listing>(200, kept.with_try({ mut a => a.list(q)? }))
+    }
     if route == "items" {
         let q = Query.parse(query, false)?
         let drafts = item_drafts(q.token ?? "")?

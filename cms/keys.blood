@@ -31,10 +31,9 @@ pub fn delete_key(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Erro
     if sql"DELETE FROM api_keys WHERE id = $id".exec()? == 0 { fail .Missing }
 }
 
-/// Whether the request carries a valid key. Notes when a key was last used, to the minute.
-pub fn has_key(req: http.Request) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let .Some(key) = req.bearer() else { return false }
-    let .Some(id) = sql"SELECT id FROM api_keys WHERE hash = ${sha256_hex(key)}".scalar_opt<str>()? else { return false }
+/// Whether a key with this hash exists. Notes when it was last used, to the minute.
+pub fn is_key(hash: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(id) = sql"SELECT id FROM api_keys WHERE hash = $hash".scalar_opt<str>()? else { return false }
     let t = now()
     let _ = sql"UPDATE api_keys SET last_used_at = $t WHERE id = $id AND (last_used_at IS NULL OR last_used_at < ${t - 60})".exec()?
     true

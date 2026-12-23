@@ -1,0 +1,76 @@
+/// The headless API's answers, kept in memory until something live changes.
+///
+/// PostgreSQL counts changes to live content and API keys in `live_version`, with triggers, so no
+/// code path can forget to. An answer counts for one version. A server that looked at the version
+/// less than [[SETTLE]] ago does not look again, and whoever changes something waits that long before
+/// telling anyone. So once a publish is answered, or a webhook sent, every server serves the new content.
+namespace sitegore
+
+pub const SETTLE: std.time.Duration = std.time.millis(2)
+
+/// At most this many bytes of answers, in each server process.
+priv const ANSWER_BYTES: u64 = 32 * 1024 * 1024
+
+/// How long a key counts before its row is read again, which also notes when it was last used.
+priv const KEY_SECONDS: u64 = 60
+
+
+pub struct Answer { body: Vec<u8>, etag: str }
+
+pub struct Answers {
+    priv kept: cache.Cache<str, Answer>,
+    /// Hashes of keys found valid, and when, on the monotonic clock.
+    priv keys: Map<str, u64>,
+    /// [[live_summaries]], from the first listing after a change on.
+    priv pages: Option<Vec<Snapshot>>,
+    priv version: i64,
+    /// When the last look at the version began.
+    priv looked_at: Option<u64>,
+}
+
+pub fn no_answers() -> std.sync.Mutex<Answers> fails { cache.Error } {
+    let kept = cache.Cache.new<str, Answer>(cache.Config { max_weight: ANSWER_BYTES })?
+    std.sync.Mutex.new<Answers>(Answers { kept, keys: Map.new(), pages: .None, version: -1, looked_at: .None })
+}
+
+/// Forgets everything if something live changed. Returns the version that answers now count for.
+pub fn Answers.refresh(mut a: Answers) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let t = std.sys.Clock.now()
+    if a.looked_at is .Some(at) { if t - at < SETTLE.ns.to_u64() { return a.version } }
+    let version = sql"SELECT version FROM live_version".scalar<i64>()?
+    a.looked_at = .Some(t)
+    if version != a.version {
+        a.kept.clear()
+        a.keys.clear()
+        a.pages = .None
+        a.version = version
+    }
+    version
+}
+
+pub fn Answers.knows_key(a: Answers, hash: str) -> bool needs { std.sys.Clock } {
+    match a.keys.get_view(hash) { .Some(at) => std.sys.Clock.now() - at < KEY_SECONDS * 1_000_000_000, .None => false }
+}
+
+pub fn Answers.note_key(mut a: Answers, version: i64, hash: str) needs { std.sys.Clock } {
+    if version == a.version { let _ = a.keys.put(hash.clone(), std.sys.Clock.now()) }
+}
+
+/// A listing of live pages. Reading and decoding all of them costs far more than one listing does, so
+/// they stay in memory too.
+pub fn Answers.list(mut a: Answers, q: Query) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
+    if a.pages is .None { a.pages = .Some(live_summaries()?) }
+    let .Some(pages) = a.pages else { fail .Missing }
+    query_pages(q, pages)?
+}
+
+pub fn Answers.find(mut a: Answers, target: str) -> Option<Answer> { a.kept.get(target) }
+
+/// Keeps an answer that was made after a look at `version`, unless a change came in between.
+pub fn Answers.keep(mut a: Answers, version: i64, target: str, answer: Answer) {
+    if version != a.version { return }
+    let _ = a.kept.put_weighted(target.clone(), answer.clone(), target.len() + answer.body.len())
+}
+
+/// Waits until every server has noticed a change that was just committed.
+pub fn settle() needs { std.sys.Clock } { std.sys.Clock.sleep(SETTLE) }

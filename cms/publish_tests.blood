@@ -13,13 +13,13 @@ test "a saved draft stays off the API until it is published" {
                 seed()?
                 let p = page_at("About", "/about")?
                 assert live_content("/about")? is .None
-                assert query_pages(Query {})?.total == 0
+                assert query_pages(Query {}, live_summaries()?)?.total == 0
                 publish_now(p)?
                 let draft = load_page(boss(), p.id)?
                 draft.title = "About us, draft"
                 let saved = save_page(boss(), move draft)?
                 assert live_title("/about")? == "About"
-                let listed = query_pages(Query {})?
+                let listed = query_pages(Query {}, live_summaries()?)?
                 assert listed.total == 1
                 assert listed.pages[0].title == "About"
                 assert listed.pages[0].revision == 1
