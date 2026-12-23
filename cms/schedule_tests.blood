@@ -214,3 +214,109 @@ test "events name every path that changed, sorted" {
         }
     }
 }
+
+test "a new alt text does not block approval, a changed image does" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let ed = editor(["/blog"])
+                let one = add_media(ed, "one.png", b"\x89PNG\r\n\x1a\none")?
+                let two = add_media(ed, "two.png", b"\x89PNG\r\n\x1a\ntwo")?
+                let p = create_page(ed, "Post", "/blog/post", "standard")?
+                p.seo.image = .Some(one.id.clone())
+                let p = save_page(ed, move p)?
+                submit_page(ed, p.id, p.revision, .None, .None)?
+                describe_media(one.id, "A new description", "Folder")?
+                let .Some(r) = review_of(p.id)? else { assert false; return }
+                decide_review(reviewer(), p.id, r.submission_id, true, "")?
+                let .Some(live) = live_content("/blog/post")? else { assert false; return }
+                // Approval publishes the current alt text, and folders stay out of content.
+                assert live.media[0].alt == "A new description"
+                assert !std.json.encode<Content>(live).contains("folder")
+                let q = load_page(ed, p.id)?
+                q.seo.image = .Some(two.id.clone())
+                let q = save_page(ed, move q)?
+                submit_page(ed, q.id, q.revision, .None, .None)?
+                let .Some(r2) = review_of(p.id)? else { assert false; return }
+                let swapped = load_page(boss(), p.id)?
+                swapped.seo.image = .Some(one.id.clone())
+                swapped.title = "Post"
+                let swapped = save_page(boss(), move swapped)?
+                let again = load_page(boss(), p.id)?
+                again.seo.image = .Some(two.id.clone())
+                let _ = save_page(boss(), move again)?
+                // Same content, but the revision moved on.
+                let stale = try { decide_review(reviewer(), p.id, r2.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert stale
+                assert swapped.revision > 0
+            }
+        }
+    }
+}
+
+test "schedules refuse paths live elsewhere and times too far ahead, and unpublishing cancels them" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("Sale", "/sale")?
+                let far = try { publish_page(boss(), p.id, 1, .Some(T0 + 11 * 366 * 24 * 3600), .None)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert far
+                publish_now(p)?
+                publish_page(boss(), p.id, 1, .Some(T0 + 100), .None)?
+                unpublish_page(boss(), p.id, "")?
+                assert schedule_of(p.id)? is .None
+                advance(200)
+                let _ = run_due()?
+                assert live_content("/sale")? is .None
+                // A page live at a path blocks another page's schedule for it.
+                publish_now(p)?
+                let other = page_at("Other", "/other")?
+                let moved = load_page(boss(), p.id)?
+                moved.slug = "/sale-2024"
+                let _ = save_page(boss(), move moved)?
+                let o = load_page(boss(), other.id)?
+                o.aliases = ["/sale"]
+                let blocked = try { let _ = save_page(boss(), move o)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert blocked
+            }
+        }
+    }
+}
+
+test "a schedule fails when another draft took its path after it was made" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let a = page_at("A", "/a")?
+                publish_page(boss(), a.id, 1, .Some(T0 + 100), .None)?
+                let moved = load_page(boss(), a.id)?
+                moved.slug = "/b"
+                let _ = save_page(boss(), move moved)?
+                let _ = page_at("Newcomer", "/a")?
+                advance(200)
+                let _ = run_due()?
+                assert live_content("/a")? is .None
+                let .Some(s) = schedule_of(a.id)? else { assert false; return }
+                assert s.error.contains("Newcomer")
+            }
+        }
+    }
+}

@@ -98,16 +98,16 @@ priv fn claim_paths(actor: Actor, page: Page, before: Option<Page>) -> () needs 
         if !had && !actor.can_edit(alias) { fail .Forbidden { message: "You have no access to $alias" } }
         paths.push(alias.clone())
     }
-    for row in sql"SELECT doc FROM pages WHERE id <> ${page.id}".query_as<DocRow>()? {
-        let other = from_doc<Page>(row.doc)?
-        for path in paths {
-            if other.slug == path || other.aliases.contains(path) { fail .Conflict { message: "$path is already used by ${other.title}" } }
-        }
-    }
     for path in paths {
+        if draft_holding(page.id, path)? is .Some(title) { fail .Conflict { message: "$path is already used by $title" } }
         let taken = sql"SELECT title FROM snapshots WHERE page_id <> ${page.id} AND (slug = $path OR page_id IN (SELECT page_id FROM live_aliases WHERE path = $path))".scalar_opt<str>()?
         if taken is .Some(title) { fail .Conflict { message: "$path is still live as $title. Publish or unpublish that page first" } }
     }
+}
+
+/// The title of another page whose draft uses `path` as its path or an alias.
+fn draft_holding(id: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT title FROM pages WHERE id <> $id AND (slug = $path OR jsonb_exists(doc::jsonb -> 'aliases', $path)) LIMIT 1".scalar_opt<str>()?
 }
 
 /// Saves an edited draft. `page.revision` is the revision the edit started from. A changed path
