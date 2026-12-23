@@ -287,7 +287,7 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
                 if value.at_view(i) is .Some(v) { check_item_ref(def, v.as_str() ?? "", known, at, path, mut out) }
             },
             .Richtext => {
-                if rich_problem(raw) is .Some(why) { wrong(mut out, at, path, "${def.label} $why") }
+                if rich_problem(raw, rich_features(def)) is .Some(why) { wrong(mut out, at, path, "${def.label} $why") }
                 let refs = Refs {}
                 collect_refs([def.clone()], values, mut refs)
                 for id in refs.media {
@@ -331,12 +331,12 @@ pub fn is_date(raw: str) -> bool {
     (try std.time.parse_date(raw)).is_ok()
 }
 
-/// Why `raw` is not rich text the CMS accepts, or `.None`.
-pub fn rich_problem(raw: str) -> Option<str> {
+/// Why `raw` is not rich text the CMS accepts in a field that allows `features`, or `.None`.
+pub fn rich_problem(raw: str, features: Vec<str>) -> Option<str> {
     if !raw.starts_with("{") { return .None }
     let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .Some("is not valid rich text") }
     if sitegore.kit.type_of(doc) != "doc" { return .Some("is not a rich-text document") }
-    rich_node_problem(doc, 0)
+    rich_node_problem(doc, features, 0)
 }
 
 const RICH_NODES: [str; 9] = ["doc", "paragraph", "text", "hardBreak", "heading", "bulletList", "orderedList", "listItem", "blockquote"]
@@ -347,10 +347,20 @@ priv fn is_one_of(names: [str], name: str) -> bool {
     false
 }
 
-priv fn rich_node_problem(node: std.json.Value, depth: u64) -> Option<str> {
+/// The format a node or mark needs, in [[RICH_FEATURES]] names; "" when every field allows it.
+priv fn feature_of(kind: view str) -> str {
+    if kind == "bulletList" { return "bullet_list" }
+    if kind == "orderedList" { return "ordered_list" }
+    if kind == "heading" || kind == "blockquote" || kind == "link" || kind == "bold" || kind == "italic" || kind == "underline" || kind == "strike" { return kind.to_owned() }
+    ""
+}
+
+priv fn rich_node_problem(node: std.json.Value, features: Vec<str>, depth: u64) -> Option<str> {
     if depth > sitegore.kit.MAX_RICH_DEPTH { return .Some("is nested too deeply") }
     let kind = sitegore.kit.type_of(node)
     if !is_one_of(RICH_NODES, kind) { return .Some("has unsupported content: $kind") }
+    let needs = feature_of(kind)
+    if needs.len() > 0 && !features.contains(needs) { return .Some("does not allow ${needs.replace("_", " ")}s") }
     if kind == "heading" {
         let level = sitegore.kit.heading_level(node)
         if level != 2 && level != 3 { return .Some("has an unsupported heading level") }
@@ -360,13 +370,14 @@ priv fn rich_node_problem(node: std.json.Value, depth: u64) -> Option<str> {
             let .Some(mark) = marks.at_view(i) else { break }
             let name = sitegore.kit.type_of(mark)
             if !is_one_of(RICH_MARKS, name) { return .Some("has unsupported formatting: $name") }
+            if !features.contains(name) { return .Some("does not allow ${name} text") }
             if name == "link" && !sitegore.kit.is_safe_url(sitegore.kit.mark_href(mark)) { return .Some("has a link that is not a path or a web address") }
         }
     }
     if node.get_view("content") is .Some(children) {
         for i in 0..children.len() {
             if children.at_view(i) is .Some(child) {
-                if rich_node_problem(child, depth + 1) is .Some(why) { return .Some(why) }
+                if rich_node_problem(child, features, depth + 1) is .Some(why) { return .Some(why) }
             }
         }
     }
@@ -418,6 +429,13 @@ pub fn check_definition_fields(fields: Vec<Field>, known: Known, in_group: bool)
         if f.label.trim().len() == 0 { fail .Bad { message: "Field ${f.name} needs a label" } }
         if f.kind == .Boolean && f.required { fail .Bad { message: "${f.label} is a yes/no field, which cannot be required" } }
         if f.kind == .Select && f.options.len() == 0 { fail .Bad { message: "${f.label} needs at least one option" } }
+        if f.richtext is .Some(rt) {
+            if f.kind != .Richtext { fail .Bad { message: "${f.label}: only rich-text fields have rich-text options" } }
+            for i in 0..rt.features.len() {
+                if !is_one_of(RICH_FEATURES, rt.features[i]) { fail .Bad { message: "${f.label}: ${rt.features[i]} is not a rich-text format. Use ${std.text.join([x.clone() for x in RICH_FEATURES], ", ")}" } }
+                for j in 0..i { if rt.features[j] == rt.features[i] { fail .Bad { message: "${f.label} names ${rt.features[i]} twice" } } }
+            }
+        }
         if f.kind == .Group {
             if in_group { fail .Bad { message: "${f.label}: a group cannot hold another group" } }
             if f.fields.len() == 0 { fail .Bad { message: "${f.label} needs at least one field of its own" } }

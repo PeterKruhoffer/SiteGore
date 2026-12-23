@@ -57,6 +57,11 @@ priv fn read_fields(f: Form, prefix: str) -> Vec<Field> {
             }
         }
         if kind == .Group { field.fields = read_fields(f, "$at.sub") }
+        // The boxes are on the form only once the field was rich text; all of them means no setting.
+        if kind == .Richtext && f.has("$at.formats-shown") {
+            let on = [x.clone() for x in RICH_FEATURES if f.all("$at.formats").contains(x)]
+            if on.len() < RICH_FEATURES.len() { field.richtext = .Some(RichTextOptions { features: on }) }
+        }
         if kind == .Item || kind == .Items { field.item_types = f.all("$at.types") }
         out.push(field)
     }
@@ -81,6 +86,13 @@ priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, in_group: bool) ->
             more = if types.len() == 0 { kit.html"<p class=\"hint\">Add a kind of shared content first.</p>" } else { kit.html"<fieldset class=\"checks\"><legend>Accepts</legend>$types</fieldset>" }
         }
         if d.kind == .Group { more = kit.html"<div class=\"sub-fields\">${field_rows(d.fields, "$at.sub", k, true)}</div>" }
+        if d.kind == .Richtext {
+            let allowed = rich_features(d)
+            let names: [(str, str); 9] = [("bold", "Bold"), ("italic", "Italic"), ("underline", "Underline"), ("strike", "Strikethrough"), ("heading", "Headings"),
+                ("bullet_list", "Bulleted lists"), ("ordered_list", "Numbered lists"), ("blockquote", "Quotes"), ("link", "Links")]
+            let boxes = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$at.formats\" value=\"${n.0}\"${flag("checked", allowed.contains(n.0))}><span>${n.1}</span></label>" for n in names]
+            more = kit.html"<fieldset class=\"checks\"><legend>Formats editors may use</legend><input type=\"hidden\" name=\"$at.formats-shown\" value=\"1\">$boxes</fieldset>"
+        }
         let required = kit.html.when(d.kind != .Boolean, kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$at.required\" value=\"true\"${flag("checked", d.required)}><span>Required</span></label>")
         rows.push(kit.html"""
             <li class="def-row"><input type="hidden" name="$prefix.entry" value="$i"><div class="def-main"><label class="field"><span>Label</span><input name="$at.label" value="${d.label}"></label>

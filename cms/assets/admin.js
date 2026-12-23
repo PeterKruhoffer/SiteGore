@@ -269,7 +269,7 @@
     if (type === "scrolled") previewY = event.data.y;
     if (type === "select") goTo(event.data.component, event.data.field, true, event.data.inPage);
     if (type === "edit") editFromPage(event.data);
-    if (type === "paste") tell(now, { type: "insert", html: cleanHtml(event.data.html, event.data.text) });
+    if (type === "paste") tell(now, { type: "insert", html: cleanHtml(event.data.html, event.data.text, allowedIn($(".rich-body", fieldBox(event.data.component, event.data.field)))) });
     if (type === "act") actFromPage(event.data.action, event.data.component);
   });
 
@@ -284,12 +284,14 @@
   /** What the page may edit in place, and what its component tools may do. */
   const pageModel = () => {
     const fields = {};
+    const formats = {};
     for (const box of $$("#editor [data-field]")) {
       const kind = $(".rich-body", box) ? "rich" : $(":scope > textarea", box) ? "textarea" : $(":scope > input:not([type]):not([list])", box) ? "text" : "";
       if (!kind) continue;
       const own = /^c\.([^.]+)\.(.+)$/.exec(box.dataset.field);
       const [id, path] = own ? [own[1], own[2]] : ["", box.dataset.field.replace(/^f\./, "")];
       fields[`${id} ${path.replaceAll(".", "/")}`] = kind;
+      if (kind === "rich") formats[`${id} ${path.replaceAll(".", "/")}`] = $("[data-rich]", box).dataset.features;
     }
     const parts = {};
     for (const card of $$("#editor [data-component]")) {
@@ -300,7 +302,7 @@
         add: !!$(":scope > .add-menu", node.parentElement.closest("[data-region]")),
       };
     }
-    return { fields, parts };
+    return { fields, parts, formats };
   };
 
   /** HTML from the page or the clipboard as the form's rich text keeps it, with library links made relative. */
@@ -312,9 +314,9 @@
     }
     return blocksOf(doc.body, false);
   };
-  const cleanHtml = (html, text) => {
+  const cleanHtml = (html, text, allowed) => {
     if (!html) return el("div", { textContent: text ?? "" }).innerHTML.replace(/\n/g, "<br>");
-    const box = el("div", {}, ...cleanBlocks(html).map(nodeOf));
+    const box = el("div", {}, ...allowOnly(cleanBlocks(html), allowed).map(nodeOf));
     return box.children.length === 1 && box.firstChild.tagName === "P" ? box.firstChild.innerHTML : box.innerHTML;
   };
 
@@ -448,8 +450,21 @@
     return el(json.type === "heading" ? `h${json.attrs.level}` : TAGS[json.type], {}, ...(json.content ?? []).map(nodeOf));
   };
 
+  /** Rich text with only the formats its field allows: a heading becomes a paragraph, a list its items. */
+  const NEEDS = { heading: "heading", bulletList: "bullet_list", orderedList: "ordered_list", blockquote: "blockquote" };
+  const allowedIn = (body) => body?.closest("[data-rich]")?.dataset.features?.split(" ");
+  const allowOnly = (nodes, allowed) => !allowed ? nodes : nodes.flatMap((n) => {
+    if (n.type === "text") { const marks = n.marks?.filter((m) => allowed.includes(m.type)); return [{ type: "text", ...(marks?.length && { marks }), text: n.text }]; }
+    const content = n.content && allowOnly(n.content, allowed);
+    if (NEEDS[n.type] && !allowed.includes(NEEDS[n.type])) return n.type === "heading" ? [{ type: "paragraph", content }] : content.flatMap((c) => (c.type === "listItem" ? c.content : [c]));
+    return [{ ...n, ...(content && { content }) }];
+  });
+
   const writeRich = (body) => {
-    const content = blocksOf(body, false);
+    const shown = blocksOf(body, false);
+    const content = allowOnly(shown, allowedIn(body));
+    // A shortcut such as Ctrl+B can add a format the field does not allow: show what is kept.
+    if (JSON.stringify(content) !== JSON.stringify(shown)) body.replaceChildren(...content.map(nodeOf));
     $("textarea", body.parentElement).value = content.length ? JSON.stringify({ type: "doc", content }) : "";
   };
   const richEdit = (body, command, value) => {
@@ -466,7 +481,7 @@
     event.preventDefault();
     const html = event.clipboardData.getData("text/html");
     if (!html) return richEdit(body, "insertText", event.clipboardData.getData("text/plain"));
-    const box = el("div", {}, ...blocksOf(parse(html).body, false).map(nodeOf));
+    const box = el("div", {}, ...allowOnly(blocksOf(parse(html).body, false), allowedIn(body)).map(nodeOf));
     const single = box.children.length === 1 && box.firstChild.tagName === "P";
     richEdit(body, "insertHTML", single ? box.firstChild.innerHTML : box.innerHTML);
   });

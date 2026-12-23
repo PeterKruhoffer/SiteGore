@@ -645,7 +645,9 @@ priv fn safe_href(url: str) -> bool { url.len() <= 2048 && kit.is_safe_url(url) 
 // Where values come in
 
 /// The rich-text formats a field allows.
-pub fn rich_features(def: Field) -> Vec<str> { [f.clone() for f in RICH_FEATURES] }
+pub fn rich_features(def: Field) -> Vec<str> {
+    match def.richtext { .Some(rt) => rt.features.clone(), .None => [f.clone() for f in RICH_FEATURES] }
+}
 
 /// `values` with every rich-text value sent as `{"markdown": ...}` or `{"html": ...}` turned into
 /// a document, in groups too. Other values stay as they are, for the checks to judge.

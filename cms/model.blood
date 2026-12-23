@@ -31,6 +31,14 @@ pub struct Field {
     @std.Json(omit_empty: true) options: Vec<Choice> = [],
     @std.Json(omit_empty: true) fields: Vec<Field> = [],
     @std.Json(omit_empty: true) item_types: Vec<str> = [],
+    /// Which formats a rich-text field allows; without it, every one.
+    @std.Json(omit_empty: true) richtext: Option<RichTextOptions> = .None,
+}
+
+/// A rich-text field's settings, as BaddieCore writes them: `{"features": ["bold", "link"]}`.
+@derive(Eq, std.Json)
+pub struct RichTextOptions {
+    features: Vec<str>,
 }
 
 @derive(Eq, std.Json)
