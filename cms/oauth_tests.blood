@@ -88,8 +88,10 @@ test "an app signs in with OAuth as the member who approved it, read-only unless
                     let server = std.json.Value.parse_bytes(http.Call.execute(http.ClientRequest.get("$CMS/.well-known/oauth-authorization-server"))?.body)?
                     assert text_of(server, "token_endpoint").ends_with("/api/oauth/token")
 
-                    let unsafe_app = http.ClientRequest.post("$CMS/api/oauth/register").with_json_body("{\"client_name\":\"X\",\"redirect_uris\":[\"http://evil.example/cb\"]}")
-                    assert http.Call.execute(unsafe_app)?.status == 400
+                    for uri in ["http://evil.example/cb", "https://ok.example/cb\\r\\nX-Evil: 1", "https://a.example\\\\@b.example/", "https:///nohost"] {
+                        let unsafe_app = http.ClientRequest.post("$CMS/api/oauth/register").with_json_body("{\"client_name\":\"X\",\"redirect_uris\":[\"$uri\"]}")
+                        assert http.Call.execute(unsafe_app)?.status == 400
+                    }
                     let app = register_app("Claude")?
 
                     // Signed out, the page asks for a sign-in and carries the request through it.

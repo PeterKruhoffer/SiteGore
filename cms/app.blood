@@ -32,12 +32,21 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.R
             Fault.Bad { message } => failure_page(pattern, 400, "That did not work", message),
             Fault.Forbidden { message } => failure_page(pattern, 403, "You cannot do this", message),
             Fault.Conflict { message } => failure_page(pattern, 409, "That did not work", message),
+            sql.Error.Decode if has_nul(req) => failure_page(pattern, 400, "That did not work", "Text cannot contain a NUL character"),
             err => {
                 std.sys.Stdio.eprintln("error: ${req.method()} $pattern: ${std.text.show(err)}")
                 failure_page(pattern, 503, "Something went wrong", "The database did not answer. Try again in a moment.")
             }
         }
     }
+}
+
+/// Whether the request holds a NUL character, which PostgreSQL cannot store or compare.
+priv fn has_nul(req: http.Request) -> bool {
+    let body = std.bytes.to_str(req.body_bytes()) ?? ""
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let query = std.bytes.to_str(req.query()) ?? ""
+    path.contains("%00") || query.contains("%00") || body.contains("%00") || body.contains("\\u0000") || body.contains("\0")
 }
 
 priv fn failure_page(pattern: str, status: u16, title: str, message: str) -> http.Response {
