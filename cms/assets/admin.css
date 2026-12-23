@@ -89,7 +89,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--blood); width:
 .head input[type="search"] { width: 220px; } .head select { width: auto; }
 .back { display: inline-flex; padding: 8px; border-radius: var(--radius); color: var(--soft); } .back:hover { background: var(--sunk); color: var(--ink); }
 .lead { max-width: 62ch; color: var(--soft); margin: -8px 0 20px; }
-.narrow { max-width: 620px; } .narrow h1 { margin-bottom: 20px; }
+.narrow { max-width: 620px; } .narrow + .narrow.box { margin-top: 24px; } .narrow h1 { margin-bottom: 20px; }
 .box { border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); padding: 18px 20px; margin: 0 0 20px; }
 .box > h2 { margin-bottom: 8px; } .box > p.meta, .box form > h2 { margin-bottom: 14px; } .box hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; } .box .hint { margin-bottom: 14px; max-width: 72ch; } .box > summary { cursor: pointer; font-weight: 550; } .box[open] > summary { margin-bottom: 16px; }
 main > section { margin-bottom: 32px; } main > section > .head { margin-bottom: 10px; }
