@@ -352,7 +352,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         .None => kit.html"<div class=\"canvas-none\"><h2>No site is connected</h2><p>Give SiteGore the address of your site's preview page, and the draft shows here as your site renders it.</p><p><a class=\"button\" href=\"/admin/connect\">Connect your site</a></p></div>",
     }
     let live_link = match live { .Some(l) => site_url(l.slug)?, .None => "" }
-    let view_live = kit.html.when(live_link.len() > 0, kit.html"<a class=\"button quiet\" href=\"$live_link\" target=\"_blank\" rel=\"noopener\">${icon("open")}View live</a>")
+    let view_live = kit.html.when(live_link.len() > 0, kit.html"<a class=\"button quiet view-live\" href=\"$live_link\" target=\"_blank\" rel=\"noopener\">${icon("open")}View live</a>")
     let publisher = ctx.actor.can_publish()
     let main_action = if publisher { "Publish" } else { "Submit for review" }
     screen(ctx, page.title, "/admin", true, kit.html"""
