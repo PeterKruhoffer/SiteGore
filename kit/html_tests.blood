@@ -1,0 +1,7 @@
+namespace sitegore.kit
+
+test "html escapes values and keeps nested markup" {
+    let name = "<b>\"Æ\" & 'x'"
+    let rows: Vec<html.Html> = [html"<li>${1u64}</li>", html"<li>$name</li>"]
+    assert html"<ul title=\"$name\">$rows</ul>".as_str() == "<ul title=\"&lt;b&gt;&quot;Æ&quot; &amp; &#39;x&#39;\"><li>1</li><li>&lt;b&gt;&quot;Æ&quot; &amp; &#39;x&#39;</li></ul>"
+}

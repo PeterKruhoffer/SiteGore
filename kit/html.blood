@@ -1,0 +1,57 @@
+/// `kit.html"<p>$text</p>"`: markup with values in it. Text and numbers are escaped as they go in, and
+/// only another piece of `html"..."` (or [[Html.trusted]]) goes in as markup, so a page cannot
+/// forget to escape something.
+namespace sitegore.kit.html
+
+/// Markup that is safe to send.
+pub struct Html { priv text: str }
+
+pub struct Builder { priv out: str }
+
+/// What a hole in `html"..."` accepts.
+pub trait Part {
+    fn write(v: Self, mut out: str)
+}
+
+impl Part for Html { fn write(v: Html, mut out: str) { out.push(v.text) } }
+impl Part for str { fn write(v: str, mut out: str) { escape_into(mut out, v) } }
+impl Part for i64 { fn write(v: i64, mut out: str) { out.push_i64(v) } }
+impl Part for u64 { fn write(v: u64, mut out: str) { out.push_u64(v) } }
+impl Part for Vec<Html> { fn write(v: Vec<Html>, mut out: str) { for h in v { out.push(h.text) } } }
+
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> Builder { Builder { out: "" } }
+
+pub fn Builder.lit(mut b: Builder, s: str) { b.out.push(s) }
+pub fn Builder.val<T: Part>(mut b: Builder, v: T) { Part.write(v, mut b.out) }
+pub fn Builder.finish(move b: Builder) -> Html {
+    let Builder { out } = move b
+    Html { text: out }
+}
+
+fn escape_into(mut out: str, s: str) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let entity = if b == '&' { "&amp;" } else if b == '<' { "&lt;" } else if b == '>' { "&gt;" } else if b == '"' { "&quot;" } else if b == '\'' { "&#39;" } else { continue }
+        out.push(s[from..i])
+        out.push(entity)
+        from = i + 1
+    }
+    out.push(s[from..])
+}
+
+pub fn none() -> Html { Html { text: "" } }
+
+/// Markup this program made another way, such as rendered rich text.
+pub fn Html.trusted(move text: str) -> Html { Html { text } }
+
+pub fn Html.as_str(h: Html) -> view str { h.text }
+
+/// `h` when `yes`, else nothing.
+pub fn when(yes: bool, move h: Html) -> Html { if yes { h } else { none() } }
+
+pub fn Html.page(move h: Html, status: u16) -> http.Response {
+    let Html { text } = move h
+    http.Response.html(status, http.SafeHtml.raw_trusted(move text))
+}
