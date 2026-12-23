@@ -108,6 +108,19 @@ test "an agent acts as its member, within their paths, and never publishes" {
                     assert publish
                     let (_, structure) = tool(token, "save_template", "{\"definition\":{\"id\":\"x\",\"name\":\"X\"}}")?
                     assert structure
+                    // Shared items go the same way: submitted at the revision read, never published.
+                    save_item_type(boss(), ItemType { id: "author", name: "Author" })?
+                    let (made_item, item_failed) = tool(token, "create_item", "{\"type_id\":\"author\",\"name\":\"Ada\"}")?
+                    assert !item_failed
+                    let item_id = text_of(std.json.Value.parse(made_item)?, "id")
+                    let (_, item_stale) = tool(token, "submit_item", "{\"id\":\"$item_id\",\"revision\":9}")?
+                    assert item_stale && item_review_of(item_id)? is .None
+                    let (_, item_refused) = tool(reader, "submit_item", "{\"id\":\"$item_id\",\"revision\":1}")?
+                    assert item_refused && item_review_of(item_id)? is .None
+                    let (_, item_submit) = tool(token, "submit_item", "{\"id\":\"$item_id\",\"revision\":1}")?
+                    assert !item_submit
+                    let .Some(item_review) = item_review_of(item_id)? else { assert false; return }
+                    assert item_review.status == "submitted" && item_review.submitted_by == "eddie"
                     let (_, read_only) = tool(reader, "set_fields", "{\"page_id\":\"$id\",\"revision\":3,\"fields\":{}}")?
                     assert read_only
                     assert load_page(boss(), id)?.revision == 3

@@ -1,0 +1,185 @@
+/// Search over everything people wrote: drafts and shared content for the admin and for agents, live
+/// pages for sites. PostgreSQL finds words by their beginning, whatever the language.
+namespace sitegore
+
+/// How much of one document's text can be found. PostgreSQL limits what it indexes.
+priv const SEARCH_BYTES: u64 = 200_000
+
+/// Around a found word in an excerpt. Neither can come from a keyboard.
+priv const MARK_START: str = "\u{1}"
+priv const MARK_END: str = "\u{2}"
+
+/// What a visitor reads on a page: its text fields, those of its components, and how search engines describe it.
+pub fn page_text(page: Page, template: Template, types: Vec<ComponentType>) -> str {
+    let out = ""
+    add_text(mut out, template.fields, page.fields)
+    for c in page.components {
+        if c.hidden { continue }
+        if types.find({ t => t.id == c.type_id }) is .Some(def) { add_text(mut out, def.fields, c.fields) }
+    }
+    out.push(page.seo.title)
+    out.push("\n")
+    out.push(page.seo.description)
+    clip(out)
+}
+
+pub fn item_text(item: Item, def: ItemType) -> str {
+    let out = ""
+    add_text(mut out, def.fields, item.fields)
+    clip(out)
+}
+
+priv fn clip(text: str) -> str { text[0..text.floor_char_boundary(std.num.min(text.len(), SEARCH_BYTES))].clone() }
+
+priv fn add_text(mut out: str, defs: Vec<Field>, values: std.json.Value) {
+    for def in defs {
+        let .Some(value) = values.get_view(def.name) else { continue }
+        match def.kind {
+            .Text | .Textarea | .Richtext => {
+                out.push(sitegore.kit.rich_text_plain(value.as_str() ?? ""))
+                out.push("\n")
+            },
+            .Group => for i in 0..value.len() {
+                if value.at_view(i) is .Some(entry) { add_text(mut out, def.fields, entry) }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The text of a draft, whose definitions may be gone.
+fn draft_text(page: Page, k: Known) -> str {
+    let template = k.template(page.template_id) ?? Template { id: "", name: "" }
+    page_text(page, template, k.component_types)
+}
+
+@derive(sql.Row)
+struct FoundRow { id: str, slug: str, title: str, excerpt: str }
+
+/// A draft or a piece of shared content; the latter has no path. `excerpt` marks the found words.
+pub struct Find { id: str, slug: str, title: str, excerpt: str }
+
+/// The drafts the actor may edit and the shared content that hold every word of `query`, best first.
+pub fn find_content(actor: Actor, query: str, limit: u64) -> Vec<Find> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Find> = []
+    let options = "MaxFragments=1, MaxWords=22, MinWords=8, StartSel=$MARK_START, StopSel=$MARK_END"
+    // An editor's paths are checked here, so every match comes back; excerpts are only made for what is shown.
+    for r in sql"""
+        SELECT id, slug, title, '' AS excerpt FROM (
+            SELECT id, slug, title, ts_rank(words, search_query($query)) AS rank FROM pages WHERE words @@ search_query($query)
+            UNION ALL SELECT id, '', name, ts_rank(words, search_query($query)) FROM items WHERE words @@ search_query($query)) found
+        ORDER BY rank DESC, title, id
+        """.query_as<FoundRow>()?
+    {
+        if r.slug.len() > 0 && !actor.can_edit(r.slug) { continue }
+        if out.len() >= limit { break }
+        let excerpt = if r.slug.len() == 0 {
+            sql"SELECT ts_headline('simple', coalesce(search_text, ''), search_query($query), $options) FROM items WHERE id = ${r.id}".scalar<str>()?
+        } else { sql"SELECT ts_headline('simple', coalesce(search_text, ''), search_query($query), $options) FROM pages WHERE id = ${r.id}".scalar<str>()? }
+        out.push(Find { id: r.id.clone(), slug: r.slug.clone(), title: r.title.clone(), excerpt })
+    }
+    out
+}
+
+/// A live page that search found, with the page fields a result list shows.
+@derive(std.Json)
+pub struct SearchResult { id: str, title: str, slug: str, template_id: str, fields: std.json.Value, excerpt: str }
+
+@derive(std.Json)
+pub struct SearchAnswer { results: Vec<SearchResult>, total: i64, offset: i64, limit: i64 }
+
+@derive(sql.Row)
+struct LiveFound { summary: str, excerpt: str }
+
+/// `GET /api/headless/search`: live pages with every word of `q`, best first.
+pub fn search_live(raw: str) -> SearchAnswer needs { sql.Db } fails { sql.Error, Fault } {
+    let value = fn_param(raw, "q")
+    if value.trim().len() == 0 { fail .Bad { message: "send the words to look for as q" } }
+    let under = fn_param(raw, "under")
+    if under.len() > 0 { check_path(under)? }
+    let below = if under.len() == 0 || under == "/" { "/" } else { "$under/" }
+    let template = fn_param(raw, "template")
+    let limit = whole(raw, "limit", 20)?
+    if limit < 1 || limit > 100 { fail .Bad { message: "limit must be a number from 1 to 100" } }
+    let offset = whole(raw, "offset", 0)?
+    let total = sql"""
+        SELECT count(*) FROM snapshots WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template)
+        """.scalar<i64>()?
+    let results: Vec<SearchResult> = []
+    for r in sql"""
+        SELECT s.summary, ts_headline('simple', coalesce(s.search_text, ''), search_query($value), 'MaxFragments=1, MaxWords=30, MinWords=12, StartSel="", StopSel=""') AS excerpt
+        FROM (SELECT page_id, summary, search_text, slug, ts_rank(words, search_query($value)) AS rank FROM snapshots
+            WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template)
+            ORDER BY rank DESC, slug LIMIT $limit OFFSET $offset) s
+        ORDER BY s.rank DESC, s.slug
+        """.query_as<LiveFound>()?
+    {
+        let page = from_doc<Snapshot>(r.summary)?.page
+        results.push(SearchResult { id: page.id.clone(), title: page.title.clone(), slug: page.slug.clone(), template_id: page.template_id.clone(), fields: page.fields.clone(), excerpt: r.excerpt.clone() })
+    }
+    SearchAnswer { results, total, offset, limit }
+}
+
+priv fn fn_param(raw: str, name: str) -> str { std.url.query_param(raw, name) ?? "" }
+
+priv fn whole(raw: str, name: str, fallback: i64) -> i64 fails { Fault } {
+    let value = fn_param(raw, name)
+    if value.len() == 0 { return fallback }
+    let n = std.num.parse_i64(value) ?? -1
+    if n < 0 || n > 1_000_000 { fail .Bad { message: "$name must be a whole number" } }
+    n
+}
+
+@derive(sql.Row)
+struct IdDoc { id: str, doc: str }
+
+/// Fills in the text of what was written before search existed.
+pub fn index_missing() -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    for r in sql"SELECT id, doc FROM pages WHERE search_text IS NULL".query_as<IdDoc>()? {
+        let _ = sql"UPDATE pages SET search_text = ${draft_text(from_doc<Page>(r.doc)?, k)} WHERE id = ${r.id}".exec()?
+    }
+    for r in sql"SELECT id, doc FROM items WHERE search_text IS NULL".query_as<IdDoc>()? {
+        let item = from_doc<Item>(r.doc)?
+        let def = k.item_type(item.type_id) ?? ItemType { id: "", name: "" }
+        let _ = sql"UPDATE items SET search_text = ${item_text(item, def)} WHERE id = ${r.id}".exec()?
+    }
+    for r in sql"SELECT page_id AS id, doc FROM snapshots WHERE search_text IS NULL".query_as<IdDoc>()? {
+        let snap = from_doc<Snapshot>(r.doc)?
+        let _ = sql"UPDATE snapshots SET search_text = ${page_text(snap.page, snap.template, snap.component_types)}, template_id = ${snap.page.template_id} WHERE page_id = ${r.id}".exec()?
+    }
+}
+
+/// The admin's search: a page of its own, or with `bare` only the results, for the script to show.
+fn find_screen(ctx: Ctx, query: str, bare: bool) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let rows: Vec<kit.html.Html> = []
+    if query.trim().len() > 0 {
+        for r in find_content(ctx.actor, query, 30)? {
+            let to = if r.slug.len() == 0 { "/admin/items/${r.id}" } else { "/admin/pages/${r.id}" }
+            rows.push(kit.html"<li><a href=\"$to\"><b>${r.title}</b><span class=\"path\">${if r.slug.len() == 0 { "Shared content" } else { r.slug }}</span><span class=\"excerpt\">${marked(r.excerpt)}</span></a></li>")
+        }
+        for m in sql"SELECT id, filename, content_type, size, alt, folder, uploaded_by, created_at FROM media WHERE strpos(lower(filename || ' ' || alt), lower(${query.trim()})) > 0 ORDER BY created_at DESC LIMIT 5".query_as<Media>()? {
+            rows.push(kit.html"<li><a href=\"/media/${m.id}\" target=\"_blank\" rel=\"noopener\"><b>${m.filename}</b><span class=\"path\">Media</span><span class=\"excerpt\">${m.alt}</span></a></li>")
+        }
+    }
+    let list = if query.trim().len() == 0 { kit.html"<p class=\"empty\">Type a word from a page, shared content or a file name.</p>" }
+        else if rows.len() == 0 { kit.html"<p class=\"empty\">Nothing contains “$query”.</p>" }
+        else { kit.html"<ul class=\"found\">$rows</ul>" }
+    if bare { return list.page(200) }
+    screen(ctx, "Find", "/admin/find", false, kit.html"""
+        <header class="head"><h1>Find</h1></header><form class="inline-form" action="/admin/find"><label class="field"><span>Words</span><input type="search" name="q" value="$query" autofocus></label><button class="primary">Find</button></form>$list
+        """)
+}
+
+fn plain_excerpt(excerpt: str) -> str { std.text.replace(std.text.replace(excerpt, MARK_START, ""), MARK_END, "") }
+
+/// An excerpt with the found words highlighted. Everything else is escaped as text.
+priv fn marked(excerpt: str) -> kit.html.Html {
+    let out: Vec<kit.html.Html> = []
+    let parts = std.text.split(excerpt, MARK_START)
+    for i in 0..parts.len() {
+        let ends = std.text.split(parts[i], MARK_END)
+        if i == 0 || ends.len() < 2 { out.push(kit.html"${parts[i]}") } else { out.push(kit.html"<mark>${ends[0]}</mark>${ends[1]}") }
+    }
+    kit.html"$out"
+}

@@ -44,6 +44,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 - **Preview** of the draft in your own site, inside the editor. Clicking something in the page opens its field.
 - **Review**: editors work under the paths they are given and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
 - **History** of every published version, compared with the draft, and restored into it.
+- **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
 - **Shared content**, such as an author or product, written once and shown on many pages.
 - **Media** in the database: images and PDFs up to 10 MB, recognised by content, not by name.
 - **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field.
@@ -58,6 +59,7 @@ Every request carries `Authorization: Bearer` and an API key from **Connected si
 | `GET /api/headless/content?slug=/about` | One live page with its template, component types, media, links and shared items. An old address answers 404 with `redirect`. |
 | `GET /api/headless/pages` | Every live page. |
 | `GET /api/headless/query?under=/journal&sort=-field.date&limit=10` | A sorted listing, 1 to 100 at a time. `template=` and `field.<name>=` filter it, and `field.<name>.gt`, `.gte`, `.lt` and `.lte` give ranges. |
+| `GET /api/headless/search?q=red+wine&under=/journal` | Live pages with every word, best first, with an excerpt and the page fields. |
 | `GET /api/headless/items`, `/api/headless/items/{id}` | Live shared content. |
 | `GET /api/headless/preview?token=…` | The draft a preview token names. Tokens last an hour. |
 

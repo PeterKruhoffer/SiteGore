@@ -1,0 +1,313 @@
+/// Moving an installation's structure and content as one readable JSON file. The same file keeps
+/// structure in Git (export `structure`, commit it, import it elsewhere) and moves pages, shared
+/// items and media between installations. An import first says what it would change, and when
+/// applied it runs every change through the admin's checks in one transaction: all or nothing.
+/// It never publishes, never deletes content, and deletes a definition only when asked to prune
+/// and nothing uses it.
+namespace sitegore
+
+pub const TRANSFER_PARTS: [str; 3] = ["structure", "content", "media"]
+
+/// A file with its bytes, as an export carries it.
+@derive(std.Json)
+pub struct MediaFile {
+    id: str,
+    filename: str,
+    @std.Json(omit_empty: true) alt: str = "",
+    @std.Json(omit_empty: true) folder: str = "",
+    /// The bytes, base64.
+    data: str,
+}
+
+/// What an export holds. `parts` says which lists are complete, so an import knows that a
+/// definition missing from `structure` was deleted rather than left out.
+@derive(std.Json)
+pub struct Bundle {
+    sitegore: i64 = 1,
+    parts: Vec<str> = [],
+    @std.Json(omit_empty: true) under: str = "",
+    @std.Json(omit_empty: true) item_types: Vec<ItemType> = [],
+    @std.Json(omit_empty: true) component_types: Vec<ComponentType> = [],
+    @std.Json(omit_empty: true) templates: Vec<Template> = [],
+    @std.Json(omit_empty: true) items: Vec<Item> = [],
+    @std.Json(omit_empty: true) pages: Vec<Page> = [],
+    @std.Json(omit_empty: true) media: Vec<MediaFile> = [],
+}
+
+/// One thing an import adds, changes or deletes.
+@derive(std.Json)
+pub struct Change { kind: str, id: str, name: str, change: str }
+
+@derive(std.Json)
+pub struct Plan { applied: bool, changes: Vec<Change>, unchanged: u64 }
+
+/// The parts named in `raw`, such as `structure,content`, or every part when it is empty.
+pub fn parse_parts(raw: str) -> Vec<str> fails { Fault } {
+    if raw.trim().len() == 0 { return [p.clone() for p in TRANSFER_PARTS] }
+    let out: Vec<str> = []
+    for part in std.text.split(raw, ",") {
+        let name = part.trim()
+        if !one_of(TRANSFER_PARTS, name) { fail .Bad { message: "parts are structure, content and media, comma-separated" } }
+        if !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// Everything in `parts`. With `under`, content is the pages at and below that path and the
+/// items and media they reach; without it, every page, item and file. Revisions stay behind,
+/// because they belong to an installation.
+pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str) -> Bundle needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if under.len() > 0 { check_path(under)? }
+    let out = Bundle { parts: parts.clone(), under: under.clone() }
+    let k = known()?
+    if parts.contains("structure") {
+        out.item_types = k.item_types.clone()
+        out.component_types = k.component_types.clone()
+        out.templates = k.templates.clone()
+        out.item_types.sort_by { a, b => a.id.cmp(b.id) }
+        out.component_types.sort_by { a, b => a.id.cmp(b.id) }
+        out.templates.sort_by { a, b => a.id.cmp(b.id) }
+    }
+    let refs = Refs {}
+    let pages: Vec<Page> = []
+    for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
+        let page = from_doc<Page>(row.doc)?
+        if under.len() > 0 && !is_within(page.slug, under) { continue }
+        if k.template(page.template_id) is .Some(t) {
+            let r = page_refs(page, t, k.component_types)
+            for id in r.items { if !refs.items.contains(id) { refs.items.push(id.clone()) } }
+            for id in r.media { if !refs.media.contains(id) { refs.media.push(id.clone()) } }
+        }
+        page.revision = 0
+        page.published_revision = .None
+        pages.push(page)
+    }
+    let items: Vec<Item> = []
+    for row in sql"SELECT doc FROM items ORDER BY id".query_as<DocRow>()? { items.push(from_doc<Item>(row.doc)?) }
+    if under.len() > 0 {
+        // The items the pages reach, also through other items.
+        let reached: Vec<Item> = []
+        loop (from: u64 = 0) {
+            if from >= refs.items.len() { break }
+            let id = refs.items[from].clone()
+            if items.find({ i => i.id == id }) is .Some(item) {
+                if k.item_type(item.type_id) is .Some(def) {
+                    let r = Refs {}
+                    collect_refs(def.fields, item.fields, mut r)
+                    for x in r.items { if !refs.items.contains(x) { refs.items.push(x.clone()) } }
+                    for x in r.media { if !refs.media.contains(x) { refs.media.push(x.clone()) } }
+                }
+                reached.push(item)
+            }
+            continue(from + 1)
+        }
+        reached.sort_by { a, b => a.id.cmp(b.id) }
+        items = reached
+    } else {
+        for item in items {
+            if k.item_type(item.type_id) is .Some(def) {
+                let r = Refs {}
+                collect_refs(def.fields, item.fields, mut r)
+                for x in r.media { if !refs.media.contains(x) { refs.media.push(x.clone()) } }
+            }
+        }
+    }
+    for item in mut items {
+        item.revision = 0
+        item.published_revision = .None
+    }
+    if parts.contains("content") {
+        out.pages = pages
+        out.items = items
+    }
+    if parts.contains("media") {
+        let ids = if under.len() > 0 { refs.media } else { sql.column<str>(sql"SELECT id FROM media ORDER BY id")? }
+        for m in media_by_ids_full(ids)? {
+            let bytes = read_media_bytes(m.id)?
+            out.media.push(MediaFile { id: m.id.clone(), filename: m.filename.clone(), alt: m.alt.clone(), folder: m.folder.clone(), data: std.enc.base64_str(bytes, .Standard) })
+        }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct MediaMeta { id: str, filename: str, alt: str, folder: str }
+
+priv fn media_by_ids_full(ids: Vec<str>) -> Vec<MediaMeta> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 { return [] }
+    sql"SELECT id, filename, alt, folder FROM media WHERE id IN ${sql.list(ids)} ORDER BY id".query_as<MediaMeta>()?
+}
+
+/// A file's bytes, read in slices for the reason [[READ_SLICE]] gives.
+priv fn read_media_bytes(id: str) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    let size = sql"SELECT length(bytes)::bigint FROM media_bytes WHERE media_id = $id".scalar<i64>()?
+    let out = std.bytes.Bytes.with_capacity(size.to_u64())
+    loop (from: i64 = 1) {
+        if from > size { break }
+        let part = sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar<Vec<u8>>()?
+        out.push_bytes(part)
+        continue(from + READ_SLICE)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Brings `b` in. The caller holds a transaction under the lock and rolls it back when `apply`
+/// is false or this fails, so a check and an import see and do exactly the same.
+pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if b.sitegore != 1 { fail .Bad { message: "This file comes from a newer SiteGore, version ${b.sitegore}" } }
+    let changes: Vec<Change> = []
+    let unchanged: u64 = 0
+
+    // Files first, since content names them.
+    for f in b.media {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(f.data), .Standard) catch { _ => fail Fault.Bad { message: "The data of ${f.filename} is not base64" } }
+        let added = import_media(actor, Media { id: f.id.clone(), filename: f.filename.clone(), content_type: "", size: 0, alt: f.alt.clone(), folder: f.folder.clone(), uploaded_by: "", created_at: 0 }, bytes)?
+        if added { changes.push(Change { kind: "media", id: f.id.clone(), name: f.filename.clone(), change: "add" }) } else { unchanged += 1 }
+    }
+
+    // Definitions go in as they are, so that they may accept each other; the admin's save
+    // functions check each once everything is in place.
+    let k = known()?
+    for d in b.item_types { unchanged += note_definition(mut changes, "item_type", d.id, d.name, k.item_type(d.id).map({ move old => std.json.encode<ItemType>(old) }), std.json.encode<ItemType>(d))? }
+    for d in b.component_types { unchanged += note_definition(mut changes, "component_type", d.id, d.name, k.component_type(d.id).map({ move old => std.json.encode<ComponentType>(old) }), std.json.encode<ComponentType>(d))? }
+    for d in b.templates { unchanged += note_definition(mut changes, "template", d.id, d.name, k.template(d.id).map({ move old => std.json.encode<Template>(old) }), std.json.encode<Template>(d))? }
+    for d in b.item_types { put_definition<ItemType>(ITEM_TYPE, d.id, d)? }
+    for d in b.component_types { put_definition<ComponentType>(COMPONENT_TYPE, d.id, d)? }
+    for d in b.templates { put_definition<Template>(TEMPLATE, d.id, d)? }
+
+    // Items and pages merge by ID and keep their history: a changed draft gets this
+    // installation's next revision and keeps what is live.
+    for item in b.items {
+        check_import_id(item.id)?
+        let found = match sql"SELECT doc FROM items WHERE id = ${item.id}".scalar_opt<str>()? { .Some(doc) => Option.Some(from_doc<Item>(doc)?), .None => Option<Item>.None }
+        match found {
+            .Some(old) => {
+                if old.type_id != item.type_id { fail .Conflict { message: "${item.name} is a ${old.type_id} here and a ${item.type_id} in the file" } }
+                if old.name == item.name && old.fields == item.fields {
+                    unchanged += 1
+                    continue
+                }
+                changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "update" })
+                store_item(actor, Item { revision: old.revision + 1, published_revision: old.published_revision, ..item.clone() })?
+            },
+            .None => {
+                changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "add" })
+                store_item(actor, Item { revision: 1, published_revision: .None, ..item.clone() })?
+            },
+        }
+    }
+    let befores: Vec<Option<Page>> = []
+    for page in b.pages {
+        check_import_id(page.id)?
+        let old = match sql"SELECT doc FROM pages WHERE id = ${page.id}".scalar_opt<str>()? { .Some(doc) => Option.Some(from_doc<Page>(doc)?), .None => Option<Page>.None }
+        let next = page.clone()
+        match old {
+            .Some(o) => {
+                next.revision = o.revision
+                next.published_revision = o.published_revision
+                if std.json.encode<Page>(next) == std.json.encode<Page>(o) {
+                    unchanged += 1
+                    befores.push(.Some(o))
+                    continue
+                }
+                next.revision = o.revision + 1
+                changes.push(Change { kind: "page", id: page.id.clone(), name: page.slug.clone(), change: if o.slug != page.slug { "move" } else { "update" } })
+                // Somebody's draft outside the actor's paths is not theirs to replace.
+                if !actor.can_edit(o.slug) { fail .Forbidden { message: "You have no access to ${o.slug}" } }
+                befores.push(.Some(o))
+            },
+            .None => {
+                next.revision = 1
+                next.published_revision = .None
+                changes.push(Change { kind: "page", id: page.id.clone(), name: page.slug.clone(), change: "add" })
+                befores.push(.None)
+            },
+        }
+        store_page(actor, next)?
+    }
+
+    // Now that everything is in place: the definitions through the admin's own saves, which
+    // also check every draft against them, then each imported page's paths and values.
+    for d in b.item_types { save_item_type(actor, d)? }
+    for d in b.component_types { save_component_type(actor, d)? }
+    for d in b.templates { save_template(actor, d)? }
+    let k2 = known()?
+    for i in 0..b.pages.len() {
+        let page = b.pages[i].clone()
+        let stored = from_doc<Page>(sql"SELECT doc FROM pages WHERE id = ${page.id}".scalar<str>()?)?
+        claim_paths(actor, stored, befores[i].clone())?
+        for p in check_page(stored, k2) { if !p.missing { fail .Bad { message: "${page.slug}: ${p.message}" } } }
+    }
+    for item in b.items {
+        let .Some(def) = k2.item_type(item.type_id) else { fail .Bad { message: "${item.name}: its content type ${item.type_id} is neither here nor in the file" } }
+        for p in check_item(item, def, k2) { if !p.missing { fail .Bad { message: "${item.name}: ${p.message}" } } }
+    }
+
+    // A complete structure list makes the file the truth: what is not in it goes, unless used.
+    if prune && b.parts.contains("structure") {
+        for t in k2.templates {
+            if b.templates.any({ x => x.id == t.id }) { continue }
+            delete_template(actor, t.id)?
+            changes.push(Change { kind: "template", id: t.id.clone(), name: t.name.clone(), change: "delete" })
+        }
+        for t in k2.component_types {
+            if b.component_types.any({ x => x.id == t.id }) { continue }
+            delete_component_type(actor, t.id)?
+            changes.push(Change { kind: "component_type", id: t.id.clone(), name: t.name.clone(), change: "delete" })
+        }
+        for t in k2.item_types {
+            if b.item_types.any({ x => x.id == t.id }) { continue }
+            delete_item_type(actor, t.id)?
+            changes.push(Change { kind: "item_type", id: t.id.clone(), name: t.name.clone(), change: "delete" })
+        }
+    }
+    Plan { applied: false, changes, unchanged }
+}
+
+/// Records whether a definition is new, changed or the same, and returns 1 when it is the same.
+priv fn note_definition(mut changes: Vec<Change>, kind: str, id: str, name: str, old: Option<str>, new: str) -> u64 fails { Fault } {
+    check_import_id(id)?
+    match old {
+        .Some(o) => if o == new { 1 } else {
+            changes.push(Change { kind: kind.clone(), id: id.clone(), name: name.clone(), change: "update" })
+            0
+        },
+        .None => {
+            changes.push(Change { kind: kind.clone(), id: id.clone(), name: name.clone(), change: "add" })
+            0
+        },
+    }
+}
+
+/// Runs an import in one transaction under the lock, keeping it only when `apply`.
+pub fn run_import(actor: Actor, move b: Bundle, apply: bool, prune: bool) -> Plan needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let tx = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
+    let plan = provide { sql.InTx(tx) } {
+        lock()?
+        import_bundle(actor, move b, prune)?
+    }
+    if apply {
+        sql.Db.commit(tx)?
+        done = true
+        settle()
+        plan.applied = true
+    }
+    plan
+}
+
+/// The file as an import reads it, with what is wrong in words.
+pub fn read_bundle(text: str) -> Bundle fails { Fault } {
+    std.json.decode<Bundle>(text) catch { bad => fail .Bad { message: "This is not a SiteGore export: ${bad.format()}" } }
+}
+
+/// The export as a download, indented so that Git shows readable changes.
+pub fn bundle_response(b: Bundle) -> http.Response {
+    let text = std.json.encode<Bundle>(b)
+    let pretty = std.json.format_pretty(text) ?? text
+    http.Response.text(200, pretty).with_content_type("application/json")
+        .with_header("Content-Disposition", "attachment; filename=\"sitegore-export.json\"").with_header("Cache-Control", "no-store")
+}

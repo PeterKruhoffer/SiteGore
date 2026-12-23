@@ -1,0 +1,64 @@
+/// The admin's export and import screen. Scripts do the same with `/api/export` and `/api/import`.
+namespace sitegore
+
+fn transfer_page(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    if (std.url.query_param(query, "export") ?? "") == "1" {
+        let parts: Vec<str> = [p.clone() for p in TRANSFER_PARTS if (std.url.query_param(query, p) ?? "") == "on"]
+        if parts.len() == 0 { fail .Bad { message: "Choose what to export" } }
+        return bundle_response(export_bundle(ctx.actor, parts, (std.url.query_param(query, "under") ?? "").trim())?)
+    }
+    transfer_screen(ctx, .None)
+}
+
+priv fn transfer_screen(ctx: Ctx, plan: Option<Plan>) -> http.Response {
+    let result = match plan {
+        .Some(p) => {
+            let rows = [kit.html"<li class=\"line\"><span class=\"chip\">${c.change}</span><b>${c.name}</b><span class=\"meta\">${c.kind.replace("_", " ")}</span></li>" for c in p.changes]
+            let head = if p.applied { "Imported." } else { "Nothing is changed yet. Import the same file to make these changes:" }
+            let none = kit.html.when(p.changes.len() == 0, kit.html"<p>The file matches this site.</p>")
+            kit.html"<section class=\"box\" role=\"status\"><h2>$head</h2>$none<ul class=\"lines\">$rows</ul><p class=\"hint\">${p.unchanged} other things are already the same.</p></section>"
+        },
+        .None => kit.html.none(),
+    }
+    screen(ctx, "Export and import", "/admin/connect", false, kit.html"""
+        <header class="head"><a class="back" href="/admin/connect" aria-label="Connected site">${icon("back")}</a><h1>Export and import</h1></header>$result
+        <section class="box"><h2>Export</h2><p class="hint">One JSON file. Structure is component types, templates and shared content types, to keep in Git. Content is page drafts and shared items. Files are the images and PDFs they use, with their bytes.</p>
+        <form method="get" action="/admin/transfer"><input type="hidden" name="export" value="1">
+        <label class="pick"><input type="checkbox" name="structure" checked><b>Structure</b></label><label class="pick"><input type="checkbox" name="content" checked><b>Content</b></label><label class="pick"><input type="checkbox" name="media"><b>Files</b></label>
+        <label class="field"><span>Only pages at and below</span><input name="under" placeholder="/news"><small>Leave empty for the whole site.</small></label><button class="primary">Download</button></form></section>
+        <section class="box"><h2>Import</h2><p class="hint">Pages, items and definitions merge by ID, and nothing is published or deleted. The whole file goes in, or none of it.</p>
+        <form method="post" action="/admin/transfer" enctype="multipart/form-data">${token(ctx)}<label class="field"><span>Export file</span><input type="file" name="file" accept="application/json,.json" required></label>
+        <label class="pick"><input type="checkbox" name="prune"><b>Delete definitions the file leaves out</b><span>Only when the file holds structure, and only those nothing uses</span></label>
+        <div class="row"><button name="do" value="check">Show what would change</button><button name="do" value="apply" class="primary">Import</button></div></form>
+        <p class="hint">From a script, with an administrator's agent token from your account page: <code>curl -H "Authorization: Bearer $$TOKEN" "$$CMS/api/export?parts=structure" &gt; structure.json</code>, then <code>curl -H "Authorization: Bearer $$TOKEN" --data-binary @structure.json "$$CMS/api/import?prune=true"</code> shows the changes and <code>&amp;apply=true</code> makes them.</p></section>
+        """)
+}
+
+fn transfer_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let b = read_bundle(f.get("file"))?
+    let plan = run_import(ctx.actor, move b, f.get("do") == "apply", f.get("prune") == "on")?
+    transfer_screen(ctx, .Some(plan))
+}
+
+/// The text fields and files of a `multipart/form-data` post, files as their text.
+fn multipart_form(req: http.Request) -> Form {
+    let kind = req.header("content-type") ?? ""
+    let at = kind.find("boundary=") ?? kind.len()
+    if at >= kind.len() { return Form { pairs: [] } }
+    let boundary = kind[at + 9..].trim().replace("\"", "")
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let mark = "--$boundary"
+    let pairs: Vec<(str, str)> = []
+    for part in std.text.split(body, mark) {
+        let gap = part.find("\r\n\r\n") ?? part.len()
+        if gap >= part.len() { continue }
+        let head: view str = part[0..gap]
+        let n = head.find("name=\"") ?? head.len()
+        if n >= head.len() { continue }
+        let name_end = head.find_from("\"", n + 6) ?? head.len()
+        let content: view str = part[gap + 4..]
+        let value: str = if content.ends_with("\r\n") { content[0..content.len() - 2].clone() } else { content.to_owned() }
+        pairs.push((head[n + 6..name_end].clone(), value))
+    }
+    Form { pairs }
+}

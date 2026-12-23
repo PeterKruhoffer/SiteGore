@@ -51,15 +51,15 @@ pub fn load_page(actor: Actor, id: str) -> Page needs { sql.Db } fails { sql.Err
 }
 
 /// Writes a draft as it is. Callers have checked it.
-fn store_page(actor: Actor, page: Page) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn store_page(actor: Actor, page: Page) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let doc = std.json.encode<Page>(page)
     let at = now()
     let _ = sql"""
-        INSERT INTO pages(id, slug, title, template_id, doc, revision, published_revision, updated_at, updated_by)
-        VALUES(${page.id}, ${page.slug}, ${page.title}, ${page.template_id}, $doc, ${page.revision}, ${page.published_revision}, $at, ${actor.id})
+        INSERT INTO pages(id, slug, title, template_id, doc, revision, published_revision, updated_at, updated_by, search_text)
+        VALUES(${page.id}, ${page.slug}, ${page.title}, ${page.template_id}, $doc, ${page.revision}, ${page.published_revision}, $at, ${actor.id}, ${draft_text(page, known()?)})
         ON CONFLICT (id) DO UPDATE SET slug = excluded.slug, title = excluded.title, template_id = excluded.template_id,
             doc = excluded.doc, revision = excluded.revision, published_revision = excluded.published_revision,
-            updated_at = excluded.updated_at, updated_by = excluded.updated_by
+            updated_at = excluded.updated_at, updated_by = excluded.updated_by, search_text = excluded.search_text
         """.exec()?
 }
 
