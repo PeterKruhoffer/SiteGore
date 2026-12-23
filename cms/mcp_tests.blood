@@ -1,0 +1,161 @@
+/// MCP revision 2026-07-28 next to the older ones, and `dry_run` on the structure tools, through
+/// the real route.
+namespace sitegore
+
+const MODERN_META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+/// Posts `body` to `/mcp` with the given headers as (name, value) pairs.
+fn mcp_post(token: str, headers: Vec<(str, str)>, body: str) -> (u16, std.json.Value) needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let req = http.ClientRequest.post("$CMS/mcp").with_json_body(body).with_header("Authorization", "Bearer $token")?
+    for h in headers { req = req.with_header(h.0, h.1)? }
+    let res = http.Call.execute(req)?
+    let answer = if res.body.len() == 0 { std.json.Value.Null } else { std.json.Value.parse_bytes(res.body)? }
+    (res.status, answer)
+}
+
+fn modern_headers(method: str, name: str) -> Vec<(str, str)> {
+    let h: Vec<(str, str)> = [("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", method.clone())]
+    if name.len() > 0 { h.push(("Mcp-Name", name.clone())) }
+    h
+}
+
+fn error_code(answer: std.json.Value) -> i64 { ((answer.get_view("error") ?? std.json.Value.Null).get_view("code") ?? std.json.Value.Null).as_i64() ?? 0 }
+
+fn result_of(answer: std.json.Value) -> std.json.Value { (answer.get_view("result") ?? std.json.Value.Null).to_owned() }
+
+test "MCP 2026-07-28 is stateless and checks its headers, and older clients work as before" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                create_member(boss(), "eddie", "Eddie", "editor", ["/blog"], "a long password")?
+                let eddie = Actor { id: "eddie", name: "Eddie", role: .Editor, paths: ["/blog"] }
+                let token = create_agent_token(eddie, "Claude", false, 30)?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    // Discovery, with no initialize first.
+                    let (s, d) = mcp_post(token, modern_headers("server/discover", ""), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{$MODERN_META}}")?
+                    assert s == 200
+                    let r = result_of(d)
+                    assert text_of(r, "resultType") == "complete"
+                    let versions = r.get_view("supportedVersions") ?? std.json.Value.Null
+                    assert (versions.at_view(0) ?? std.json.Value.Null).as_str() == .Some("2026-07-28")
+                    assert versions.encode().contains("2025-11-25") && versions.encode().contains("2024-11-05")
+                    assert (r.get_view("ttlMs") ?? std.json.Value.Null).as_i64() == .Some(3_600_000) && text_of(r, "cacheScope") == "public"
+                    assert ((r.get_view("_meta") ?? std.json.Value.Null).get_view("io.modelcontextprotocol/serverInfo") ?? std.json.Value.Null).is_object()
+
+                    let (s2, l) = mcp_post(token, modern_headers("tools/list", ""), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{$MODERN_META}}")?
+                    assert s2 == 200
+                    let lr = result_of(l)
+                    assert text_of(lr, "resultType") == "complete" && text_of(lr, "cacheScope") == "private"
+                    assert (lr.get_view("tools") ?? std.json.Value.Null).len() > 3
+                    assert !lr.encode().contains("\"create_page\"")
+
+                    let call = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_site\",\"arguments\":{},$MODERN_META}}"
+                    let (s3, c) = mcp_post(token, modern_headers("tools/call", "get_site"), call)?
+                    assert s3 == 200 && text_of(result_of(c), "resultType") == "complete"
+                    assert (result_of(c).get_view("isError") ?? std.json.Value.Null).as_bool() == .Some(false)
+                    // Mcp-Name may come as base64 and must then match after decoding.
+                    let (s4, _) = mcp_post(token, [("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", "tools/call"), ("Mcp-Name", "=?base64?${std.enc.base64_str("get_site", .Standard)}?=")], call)?
+                    assert s4 == 200
+
+                    // Headers that disagree with the body, or are missing, are refused with -32020.
+                    let (m1, e1) = mcp_post(token, modern_headers("tools/call", "search"), call)?
+                    assert m1 == 400 && error_code(e1) == -32020
+                    let (m2, e2) = mcp_post(token, modern_headers("tools/list", "get_site"), call)?
+                    assert m2 == 400 && error_code(e2) == -32020
+                    let (m3, e3) = mcp_post(token, [("Mcp-Method", "tools/call"), ("Mcp-Name", "get_site")], call)?
+                    assert m3 == 400 && error_code(e3) == -32020
+                    let (m4, e4) = mcp_post(token, modern_headers("tools/list", ""), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}")?
+                    assert m4 == 400 && error_code(e4) == -32020
+
+                    // A version this server does not speak, named in the body or only in the header.
+                    let future = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\"}}}"
+                    let (u1, f1) = mcp_post(token, [("MCP-Protocol-Version", "2099-01-01"), ("Mcp-Method", "tools/list")], future)?
+                    assert u1 == 400 && error_code(f1) == -32022
+                    assert ((f1.get_view("error") ?? std.json.Value.Null).get_view("data") ?? std.json.Value.Null).encode().contains("\"requested\":\"2099-01-01\"")
+                    let (u2, f2) = mcp_post(token, [("MCP-Protocol-Version", "2099-01-01")], "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}")?
+                    assert u2 == 400 && error_code(f2) == -32022
+
+                    // The older revisions' methods are not part of 2026-07-28.
+                    let (n1, g1) = mcp_post(token, modern_headers("ping", ""), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"params\":{$MODERN_META}}")?
+                    assert n1 == 404 && error_code(g1) == -32601
+
+                    // An older client: initialize, then the same calls without _meta, unchanged.
+                    let (o1, init) = mcp_post(token, [], "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")?
+                    assert o1 == 200 && text_of(result_of(init), "protocolVersion") == "2025-06-18"
+                    assert result_of(init).get_view("resultType") is .None
+                    let (o2, p) = mcp_post(token, [("MCP-Protocol-Version", "2025-06-18")], "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}")?
+                    assert o2 == 200 && result_of(p).encode() == "{}"
+                    let (o3, ol) = mcp_post(token, [("MCP-Protocol-Version", "2025-11-25")], "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}")?
+                    assert o3 == 200 && result_of(ol).get_view("resultType") is .None
+                    let (_, old_failed) = tool(token, "get_site", "{}")?
+                    assert !old_failed
+                    let (o4, _) = mcp_post(token, [], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+                    assert o4 == 202
+                }
+            }
+        }
+    }
+}
+
+test "dry_run runs every check on a structure change and saves nothing" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                let token = create_agent_token(boss(), "Claude", true, 30)?
+                let before = sql"SELECT count(*) FROM definitions".scalar<i64>()?
+                let live_before = sql"SELECT version FROM live_version".scalar<i64>()?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    // A good new definition of each kind: reported, not stored.
+                    let (ct, ct_failed) = tool(token, "save_component_type", "{\"dry_run\":true,\"definition\":{\"id\":\"quote\",\"name\":\"Quote\",\"fields\":[{\"name\":\"text\",\"label\":\"Text\",\"kind\":\"textarea\"}]}}")?
+                    assert !ct_failed
+                    let report = std.json.Value.parse(ct)?
+                    assert (report.get_view("dry_run") ?? std.json.Value.Null).as_bool() == .Some(true)
+                    assert (report.get_view("saved") ?? std.json.Value.Null).as_bool() == .Some(false)
+                    assert text_of(report.get_view("would_save") ?? std.json.Value.Null, "id") == "quote"
+                    let (_, tp_failed) = tool(token, "save_template", "{\"dry_run\":true,\"definition\":{\"id\":\"landing\",\"name\":\"Landing\",\"regions\":[],\"fields\":[]}}")?
+                    assert !tp_failed
+                    let (_, it_failed) = tool(token, "save_item_type", "{\"dry_run\":true,\"definition\":{\"id\":\"author\",\"name\":\"Author\",\"fields\":[{\"name\":\"bio\",\"label\":\"Bio\",\"kind\":\"text\"}]}}")?
+                    assert !it_failed
+                    assert known()?.component_type("quote") is .None
+                    assert known()?.template("landing") is .None
+                    assert known()?.item_type("author") is .None
+                    assert sql"SELECT count(*) FROM definitions".scalar<i64>()? == before
+
+                    // A change that would break a draft fails the same way with or without it.
+                    let hero_seen = schema_revision(token, "component_types", "hero")?
+                    let breaking = "\"definition\":{\"id\":\"hero\",\"name\":\"Hero\",\"revision\":\"$hero_seen\",\"fields\":[{\"name\":\"title\",\"label\":\"Title\",\"kind\":\"number\"}]}"
+                    let (why, failed) = tool(token, "save_component_type", "{\"dry_run\":true,$breaking}")?
+                    assert failed && why.contains("This would break")
+                    // So does a stale revision, and a bad one.
+                    let (_, stale) = tool(token, "save_component_type", "{\"dry_run\":true,\"definition\":{\"id\":\"hero\",\"name\":\"Hero\",\"revision\":\"0000000000000000\",\"fields\":[]}}")?
+                    assert stale
+                    let .Some(hero) = known()?.component_type("hero") else { assert false; return }
+                    assert hero.fields.len() > 1
+                    // The revision a dry run reports is the one a real save then needs.
+                    let (_, real_failed) = tool(token, "save_component_type", "{\"definition\":{\"id\":\"quote\",\"name\":\"Quote\",\"fields\":[{\"name\":\"text\",\"label\":\"Text\",\"kind\":\"textarea\"}]}}")?
+                    assert !real_failed && known()?.component_type("quote") is .Some(_)
+                    // dry_run false saves as before.
+                    let seen = schema_revision(token, "component_types", "quote")?
+                    let (_, real2) = tool(token, "save_component_type", "{\"dry_run\":false,${quote_type("Pull quote", seen)[1..]}")?
+                    assert !real2
+                    assert (known()?.component_type("quote") ?? hero).name == "Pull quote"
+                }
+                assert sql"SELECT version FROM live_version".scalar<i64>()? == live_before
+            }
+        }
+    }
+}
