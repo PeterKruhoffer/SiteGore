@@ -114,6 +114,10 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
         return std.json.encode<Done>(Done { done: "Submitted. A reviewer decides whether it goes live" })
     }
     if name == "create_item" { return std.json.encode<Item>(create_item(actor, text_of(args, "type_id"), text_of(args, "name"))?) }
+    if name == "submit_item" {
+        submit_item(actor, text_of(args, "id"), arg_revision(args)?)?
+        return std.json.encode<Done>(Done { done: "Submitted. A reviewer decides whether it goes live" })
+    }
     if name == "save_item" { return std.json.encode<Item>(save_item(actor, arg_as<Item>(args, "item")?)?) }
     if name == "save_component_type" {
         save_component_type(actor, arg_as<ComponentType>(args, "definition")?)?
