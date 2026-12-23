@@ -1,0 +1,161 @@
+/// The admin as a browser meets it: requests through the router, against PostgreSQL.
+namespace sitegore
+
+/// A signed-in browser: its cookie, and the token its forms carry.
+struct Visitor { cookie: str, csrf: str }
+
+fn visit(id: str) -> Visitor needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let session = start_session(id)?
+    let csrf = sql"SELECT csrf FROM sessions WHERE token = ${sha256_hex(session)}".scalar<str>()?
+    Visitor { cookie: "$SESSION_COOKIE=$session", csrf }
+}
+
+fn get(v: Visitor, path: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.get(path).header("Cookie", v.cookie))
+}
+
+fn post(v: Visitor, path: str, fields: [(str, str)], accept: str = "text/html") -> http.TestRes needs { http.App } {
+    let body = "csrf=${v.csrf}"
+    for f in fields {
+        body.push("&")
+        std.url.encode_component(mut body, f.0)
+        body.push("=")
+        std.url.encode_component(mut body, f.1)
+    }
+    http.call_req(http.TestReq.post(path).header("Cookie", v.cookie).header("Accept", accept)
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text(body))
+}
+
+fn seed_members() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    seed()?
+    let _ = ensure_admin("a-long-password")?
+    create_member(boss(), "eddie", "Eddie", "editor", ["/news"], "another-password")?
+}
+
+test "a post needs a session and the token of its own form" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let nobody = Visitor { cookie: "", csrf: "" }
+            assert get(nobody, "/admin").header("Location") == .Some("/admin/login")
+            assert post(nobody, "/admin/pages/new", [("title", "X"), ("parent", "/"), ("template_id", "standard")]).status == 401
+            let admin = visit("admin")?
+            let eddie = visit("eddie")?
+            let forged = Visitor { cookie: admin.cookie.clone(), csrf: eddie.csrf.clone() }
+            assert post(forged, "/admin/pages/new", [("title", "X"), ("parent", "/"), ("template_id", "standard")]).status == 403
+            assert sql"SELECT count(*) FROM pages".scalar<i64>()? == 1
+            assert post(admin, "/admin/pages/new", [("title", "X"), ("parent", "/"), ("template_id", "standard")]).status == 303
+            assert sql"SELECT slug FROM pages WHERE id <> 'home'".scalar<str>()? == "/x"
+        }
+    }
+}
+
+test "an editor is kept to their paths and away from the system screens" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let eddie = visit("eddie")?
+            for path in ["/admin/members", "/admin/structure", "/admin/connect", "/admin/pages/home", "/admin/pages/home/history", "/admin/pages/home/preview"] {
+                assert get(eddie, path).status == 403
+            }
+            assert post(eddie, "/admin/members/eddie", [("role", "admin")]).status == 403
+            assert post(eddie, "/admin/connect", [("do", "create-key"), ("name", "mine")]).status == 403
+            assert post(eddie, "/admin/pages/new", [("title", "Out"), ("parent", "/"), ("template_id", "standard")]).status == 403
+            assert post(eddie, "/admin/pages/new", [("title", "In"), ("parent", "/news"), ("template_id", "standard")]).status == 303
+            let id = sql"SELECT id FROM pages WHERE slug = '/news/in'".scalar<str>()?
+            assert post(eddie, "/admin/pages/$id", [("do", "publish"), ("revision", "1")]).status == 403
+            assert live_page(id)? is .None
+        }
+    }
+}
+
+test "saving stores the form, refuses a stale revision and can be undone" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let v = visit("admin")?
+            let form = [("do", "save"), ("revision", "1"), ("title", "Start <b>"), ("slug", "/"), ("component", "welcome-hero"), ("c.welcome-hero.title", "A & B")]
+            let saved = post(v, "/admin/pages/home", form, "application/json").json<Saved>()?
+            assert saved.revision == 2
+            let page = load_page(boss(), "home")?
+            assert page.title == "Start <b>"
+            assert text_of(page.components[0].fields, "title") == "A & B"
+            // The title shows as text, never as markup.
+            let html = get(v, "/admin/pages/home").body_text()?
+            assert html.contains("Start &lt;b&gt;")
+            assert !html.contains("Start <b>")
+            // The same form again comes from an editor who has not seen revision 2.
+            assert post(v, "/admin/pages/home", form, "application/json").status == 409
+            assert post(v, "/admin/pages/home", [("do", "undo")]).status == 303
+            assert load_page(boss(), "home")?.title == "Home"
+        }
+    }
+}
+
+test "a component's button acts on what was typed, in the order of the form" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let v = visit("admin")?
+            let add = [("do", "add:main:cards"), ("revision", "1"), ("title", "Home"), ("slug", "/"), ("component", "welcome-hero"), ("c.welcome-hero.title", "Typed")]
+            assert post(v, "/admin/pages/home", add).status == 303
+            let page = load_page(boss(), "home")?
+            assert page.components.len() == 2
+            assert text_of(page.components[0].fields, "title") == "Typed"
+            let id = page.components[1].id.clone()
+            // Entries arrive in the order the form lists them, whatever their numbers.
+            let entries = [
+                ("do", "entry-remove:c.$id.cards.1"), ("revision", "2"), ("title", "Home"), ("slug", "/"), ("component", id.clone()), ("component", "welcome-hero"), ("c.welcome-hero.title", "Typed"),
+                ("c.$id.cards.entry", "2"), ("c.$id.cards.entry", "0"), ("c.$id.cards.entry", "1"),
+                ("c.$id.cards.0.title", "zero"), ("c.$id.cards.1.title", "one"), ("c.$id.cards.2.title", "two"),
+            ]
+            assert post(v, "/admin/pages/home", entries).status == 303
+            let next = load_page(boss(), "home")?
+            assert next.components[0].id == id
+            assert next.components[0].fields.encode() == r#"{"cards":[{"title":"two"},{"title":"one"}]}"#
+        }
+    }
+}
+
+test "structure forms add rows without storing them, and store what Save sends" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let v = visit("admin")?
+            let fields = [("name", "Author"), ("d.entry", "0"), ("d.0.label", "Full name"), ("d.0.kind", "text"), ("d.0.required", "true"),
+                ("d.entry", "1"), ("d.1.label", "Side"), ("d.1.kind", "select"), ("d.1.options", "left = On the left\nRight side")]
+            let more: Vec<(str, str)> = [("do", "add:d")]
+            for f in fields { more.push(f.clone()) }
+            let shown = post(v, "/admin/structure/item/new", more)
+            assert shown.status == 200
+            assert shown.body_text()?.contains("name=\"d.2.label\"")
+            assert known()?.item_types.len() == 0
+            more[0] = ("do", "save")
+            assert post(v, "/admin/structure/item/new", more).header("Location") == .Some("/admin/structure/item/author?done=saved")
+            let .Some(def) = known()?.item_type("author") else { assert false; return }
+            assert def.fields[0].name == "full_name"
+            assert def.fields[0].required
+            assert def.fields[1].options == [Choice { value: "left", label: "On the left" }, Choice { value: "right-side", label: "Right side" }]
+        }
+    }
+}
