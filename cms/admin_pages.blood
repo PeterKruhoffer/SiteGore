@@ -207,7 +207,8 @@ priv fn region_for(page: Page, k: Known, name: str, parent: str) -> Region fails
 priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) -> str needs { std.sys.Random } fails { Fault } {
     let target: str = if parts.len() > 1 { parts[1].clone() } else { "" }
     if verb == "add" {
-        // add:<region>:<component type>, with :<parent> after it for a region inside a component.
+        // add:<region>:<component type>, with :<parent> after it for a region inside a component,
+        // and :<sibling> after that to put it right below the sibling instead of at the end.
         if parts.len() < 3 { fail .Bad { message: "Choose a component to add" } }
         let parent: str = if parts.len() > 3 { parts[3].clone() } else { "" }
         let place = region_for(page, k, target, parent)?
@@ -217,7 +218,19 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
         if count >= place.max_components { fail .Bad { message: "$target is full: it holds at most ${place.max_components} components" } }
         if !place.allowed_component_types.contains(parts[2]) { fail .Bad { message: "That component is not allowed in $target" } }
         let id = random_hex(6)
-        page.components.push(Component { id: id.clone(), type_id: parts[2].clone(), slot: target, parent: within, fields: empty_fields() })
+        let after: str = if parts.len() > 4 { parts[4].clone() } else { "" }
+        let fresh = Component { id: id.clone(), type_id: parts[2].clone(), slot: target.clone(), parent: within.clone(), fields: empty_fields() }
+        let .Some(at) = page.components.find_index({ c => c.id == after && c.slot == target && c.parent == within }) else {
+            page.components.push(fresh)
+            return "c-$id"
+        }
+        let inside = inside_of(page.components, after)
+        let last = at
+        for i in at..page.components.len() { if inside.contains(page.components[i].id) { last = i } }
+        let tail = page.components.slice(last + 1, page.components.len())
+        page.components.truncate(last + 1)
+        page.components.push(fresh)
+        for c in move tail { page.components.push(c) }
         return "c-$id"
     }
     if verb.starts_with("entry-") {

@@ -126,6 +126,26 @@ pub struct Content {
     items: Vec<Item> = [],
 }
 
+/// One page that matched a search, with a stretch of text around the words found.
+@derive(std.Json)
+pub struct SearchHit {
+    id: str,
+    title: str = "",
+    slug: str,
+    template_id: str = "",
+    fields: std.json.Value = std.json.Value.Null,
+    excerpt: str = "",
+}
+
+/// A page of search results from GET /api/headless/search.
+@derive(std.Json)
+pub struct SearchAnswer {
+    results: Vec<SearchHit> = [],
+    total: u64 = 0,
+    offset: u64 = 0,
+    limit: u64 = 20,
+}
+
 /// A page in a listing, without its components.
 @derive(std.Json)
 pub struct PageSummary {
