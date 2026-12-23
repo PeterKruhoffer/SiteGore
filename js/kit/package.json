@@ -1,0 +1,15 @@
+{
+  "name": "@sitegore/kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Show SiteGore content in a JavaScript site, and let editors change it on the page",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./sitegore.d.ts", "default": "./sitegore.js" },
+    "./react": { "types": "./react.d.ts", "default": "./react.js" },
+    "./astro/*": "./astro/*"
+  },
+  "scripts": { "test": "node --test" },
+  "peerDependencies": { "react": ">=19" },
+  "peerDependenciesMeta": { "react": { "optional": true } }
+}

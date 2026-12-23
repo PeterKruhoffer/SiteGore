@@ -1,0 +1,7 @@
+---
+// The element that shows one shared item from view.items(), div unless `as` says otherwise.
+import type { SharedItem } from "../sitegore.js";
+interface Props { item: SharedItem & { attributes: Record<string, string> }; as?: string; [attribute: string]: unknown }
+const { item, as: Tag = "div", ...props } = Astro.props;
+---
+<Tag {...props} {...item.attributes}><slot /></Tag>

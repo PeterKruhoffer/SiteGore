@@ -1,0 +1,9 @@
+---
+// The components in a region of the page, or of `parent`. Its child is a function that renders one.
+import type { View, Component } from "../sitegore.js";
+interface Props { view: View; name: string; parent?: Component; as?: string; [attribute: string]: unknown }
+const { view, name, parent, as: Tag = "div", ...props } = Astro.props;
+const { components, attributes } = view.region(name, parent);
+const shown = await Promise.all(components.map((c) => Astro.slots.render("default", [c])));
+---
+<Tag {...props} {...attributes}>{shown.map((html) => <Fragment set:html={html} />)}</Tag>

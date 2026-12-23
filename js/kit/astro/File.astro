@@ -1,0 +1,8 @@
+---
+// A file field, as a link that shows the filename unless it has children. Other props go to the a.
+import type { View, Source } from "../sitegore.js";
+interface Props { view: View; source: Source; field: string; [attribute: string]: unknown }
+const { view, source, field, ...props } = Astro.props;
+const { href, filename, gap, attributes } = view.file(source, field);
+---
+{href ? <a {...props} href={href} {...attributes}><slot>{filename}</slot></a> : gap && <span {...attributes}>{gap}</span>}

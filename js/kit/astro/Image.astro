@@ -1,0 +1,8 @@
+---
+// A picture field. Other props go to the img.
+import type { View, Source } from "../sitegore.js";
+interface Props { view: View; source: Source; field: string; [attribute: string]: unknown }
+const { view, source, field, ...props } = Astro.props;
+const { src, alt, gap, attributes } = view.image(source, field);
+---
+{src ? <img alt={alt} {...props} src={src} {...attributes} /> : gap && <span {...attributes}>{gap}</span>}

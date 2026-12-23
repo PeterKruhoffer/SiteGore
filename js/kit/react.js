@@ -1,0 +1,53 @@
+// React components on top of sitegore.js. None uses state or effects, so all of them work as
+// server components; the bridge is a plain script tag. Each takes `view`, from view() in
+// sitegore.js, and puts the bridge's marks on what it renders only in previews.
+import { createElement as h, Fragment } from "react";
+import { bridgeUrl } from "./sitegore.js";
+
+/** One component's root element, `div` unless `as` says otherwise. */
+export function Component({ view, component, as = "div", ...props }) {
+  return h(as, { ...props, ...view.component(component) });
+}
+
+/** The components in a region of the page, or of `parent`; `children` renders one of them. */
+export function Region({ view, name, parent, as = "div", children, ...props }) {
+  const { components, attributes } = view.region(name, parent);
+  return h(as, { ...props, ...attributes }, components.map((c) => h(Fragment, { key: c.id }, children(c))));
+}
+
+/** A text or long-text field, `span` unless `as` says otherwise. Nothing while it is empty on a live page. */
+export function Text({ view, source, field, as = "span", ...props }) {
+  const { value, gap, attributes } = view.text(source, field);
+  return value || gap ? h(as, { ...props, ...attributes }, value || gap) : null;
+}
+
+/** A rich-text field as safe HTML, `div` unless `as` says otherwise. */
+export function RichText({ view, source, field, as = "div", ...props }) {
+  const { html, gap, attributes } = view.richText(source, field);
+  if (!html && !gap) return null;
+  return html ? h(as, { ...props, ...attributes, dangerouslySetInnerHTML: { __html: html } }) : h(as, { ...props, ...attributes }, h("p", null, gap));
+}
+
+/** A picture field. Other props go to the `img`. */
+export function Image({ view, source, field, ...props }) {
+  const { src, alt, gap, attributes } = view.image(source, field);
+  if (src) return h("img", { alt, ...props, src, ...attributes });
+  return gap ? h("span", attributes, gap) : null;
+}
+
+/** A file field, as a link that shows the filename unless it has children. Other props go to the `a`. */
+export function File({ view, source, field, children, ...props }) {
+  const { href, filename, gap, attributes } = view.file(source, field);
+  if (href) return h("a", { ...props, href, ...attributes }, children ?? filename);
+  return gap ? h("span", attributes, gap) : null;
+}
+
+/** The element that shows one shared item from view.items(), `div` unless `as` says otherwise. */
+export function Item({ item, as = "div", ...props }) {
+  return h(as, { ...props, ...item.attributes });
+}
+
+/** The CMS's bridge, for previews only. Put it last in `body`. */
+export function Bridge({ view }) {
+  return view.preview ? h("script", { src: bridgeUrl(view.publicUrl), defer: true }) : null;
+}

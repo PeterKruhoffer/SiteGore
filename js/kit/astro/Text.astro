@@ -1,0 +1,8 @@
+---
+// A text or long-text field, span unless `as` says otherwise. Nothing while it is empty on a live page.
+import type { View, Source } from "../sitegore.js";
+interface Props { view: View; source: Source; field: string; as?: string; [attribute: string]: unknown }
+const { view, source, field, as: Tag = "span", ...props } = Astro.props;
+const { value, gap, attributes } = view.text(source, field);
+---
+{(value || gap) && <Tag {...props} {...attributes}>{value || gap}</Tag>}
