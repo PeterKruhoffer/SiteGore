@@ -140,7 +140,9 @@ test "dry_run runs every check on a structure change and saves nothing" {
                     let breaking = "\"definition\":{\"id\":\"hero\",\"name\":\"Hero\",\"revision\":\"$hero_seen\",\"fields\":[{\"name\":\"title\",\"label\":\"Title\",\"kind\":\"number\"}]}"
                     let (why, failed) = tool(token, "save_component_type", "{\"dry_run\":true,$breaking}")?
                     assert failed && why.contains("This would break")
-                    // So does a stale revision, and a bad one.
+                    // So does a stale revision. A dry_run that is not true or false saves nothing either.
+                    let (_, as_text) = tool(token, "save_item_type", "{\"dry_run\":\"true\",\"definition\":{\"id\":\"author\",\"name\":\"Author\",\"fields\":[]}}")?
+                    assert as_text
                     let (_, stale) = tool(token, "save_component_type", "{\"dry_run\":true,\"definition\":{\"id\":\"hero\",\"name\":\"Hero\",\"revision\":\"0000000000000000\",\"fields\":[]}}")?
                     assert stale
                     let .Some(hero) = known()?.component_type("hero") else { assert false; return }

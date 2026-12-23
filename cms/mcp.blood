@@ -216,6 +216,11 @@ priv fn tool_list(agent: Agent) -> str {
 /// Runs a tool that writes in one transaction under the lock. With `dry_run`, a structure tool
 /// runs every check, then rolls back.
 priv fn locked_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let dry_run = match args.get_view("dry_run") {
+        // "true" as text must not save what the agent only wanted checked.
+        .Some(v) => { let .Some(b) = v.as_bool() else { fail .Bad { message: "dry_run is true or false" } }; b },
+        .None => false,
+    }
     let id = sql.Db.begin(.Immediate)?
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
@@ -223,7 +228,7 @@ priv fn locked_tool(agent: Agent, name: str, args: std.json.Value) -> str needs 
         lock()?
         write_tool(agent.actor, name, args)?
     }
-    if one_of(ADMIN_TOOLS, name) && (args.get_view("dry_run") ?? std.json.Value.Null).as_bool() == .Some(true) {
+    if one_of(ADMIN_TOOLS, name) && dry_run {
         return "{\"dry_run\":true,\"saved\":false,\"would_save\":$out}"
     }
     sql.Db.commit(id)?

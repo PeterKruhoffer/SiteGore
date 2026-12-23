@@ -60,7 +60,7 @@ input:focus, select:focus, textarea:focus, .rich:focus-within { outline: 2px sol
 input[type="checkbox"], input[type="radio"] { accent-color: var(--blood); width: 16px; height: 16px; margin: 0; flex: none; }
 .short { max-width: 220px; }
 .check { display: flex; align-items: center; gap: 8px; margin: 0 0 14px; flex-wrap: wrap; }
-.checks { border: 0; padding: 0; margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 4px 18px; } .checks .check { margin: 0; } .checks legend { margin-bottom: 5px; }
+.checks { border: 0; padding: 0; margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 4px 18px; } .checks .check { margin: 0; } .checks legend { margin-bottom: 5px; } .checks + .meta { display: block; margin: 0 0 18px; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0 16px; align-items: start; } .two > .hint { align-self: center; margin-bottom: 10px; }
 .picks { border: 0; padding: 0; margin: 0 0 18px; display: grid; gap: 6px; } .picks legend { margin-bottom: 6px; }
@@ -91,7 +91,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--blood); width:
 .lead { max-width: 62ch; color: var(--soft); margin: -8px 0 20px; }
 .narrow { max-width: 620px; } .narrow h1 { margin-bottom: 20px; }
 .box { border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); padding: 18px 20px; margin: 0 0 20px; }
-.box > h2 { margin-bottom: 8px; } .box .hint { margin-bottom: 14px; max-width: 72ch; } .box > summary { cursor: pointer; font-weight: 550; } .box[open] > summary { margin-bottom: 16px; }
+.box > h2 { margin-bottom: 8px; } .box > p.meta, .box form > h2 { margin-bottom: 14px; } .box hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; } .box .hint { margin-bottom: 14px; max-width: 72ch; } .box > summary { cursor: pointer; font-weight: 550; } .box[open] > summary { margin-bottom: 16px; }
 main > section { margin-bottom: 32px; } main > section > .head { margin-bottom: 10px; }
 .empty { color: var(--soft); padding: 18px 0; }
 .lines, .pages, .events { border-top: 1px solid var(--line); margin-bottom: 20px; } .lines:empty { display: none; }
