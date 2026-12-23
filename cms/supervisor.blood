@@ -1,0 +1,134 @@
+/// Keeps the CMS answering when a request hits a bug. A runtime error ends the process it happens
+/// in, so the CMS serves from several worker processes that share one port, and this first process
+/// starts each worker again when it stops. Other workers, and the requests they are answering, carry
+/// on meanwhile.
+namespace sitegore
+
+/// A worker process that is running.
+priv linear struct Worker {
+    n: u64,
+    started_ms: u64,
+    delay_ms: u64,
+    child: std.sys.IoChild,
+}
+
+/// A worker waiting to start, at `at_ms`.
+priv struct Pending {
+    n: u64,
+    at_ms: u64,
+    delay_ms: u64,
+}
+
+/// A worker that stops within this long of starting waits before it starts again, longer each
+/// time, so that a database that is down does not make the CMS start workers in a tight loop.
+priv const QUICK_STOP_MS: u64 = 10_000
+priv const MAX_DELAY_MS: u64 = 30_000
+/// How long workers get to finish the requests they hold when the CMS is told to stop.
+priv const STOP_GRACE_MS: u64 = 10_000
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn next_delay(delay_ms: u64) -> u64 {
+    if delay_ms == 0 { 1_000 } else { std.num.min<u64>(delay_ms * 2, MAX_DELAY_MS) }
+}
+
+/// How a worker ended, for the log.
+pub fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => if code == 101 { "with a runtime error (exit code 101); its message is above" } else if code == 0 { "normally" } else { "with exit code $code" },
+        .Signal { number } => if number == 9 { "because it was killed (signal 9), perhaps for using too much memory" } else { "on signal $number" },
+        .Unknown => "for an unknown reason",
+    }
+}
+
+priv fn start(program: str, n: u64, delay_ms: u64) -> Worker needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--worker")
+    std.sys.arg(mut cmd, "$n")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+    std.sys.Stdio.eprintln("SiteGore started worker $n as process ${child.pid()}")
+    Worker { n, started_ms: now_ms(), delay_ms, child }
+}
+
+/// Runs `count` workers, starts any that stops again, and stops them all on SIGINT or SIGTERM.
+pub fn supervise(count: u64) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    let program = std.sys.Process.self_path() catch {
+        e => {
+            std.sys.Stdio.eprintln("SiteGore cannot start. It cannot find its own program: ${std.text.show(e)}")
+            return 1
+        }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        e => {
+            std.sys.Stdio.eprintln("SiteGore cannot start. It cannot watch for signals: ${std.text.show(e)}")
+            return 1
+        }
+    }
+    let running = Vec.new_linear<Worker>()
+    let checked = Vec.new_linear<Worker>()
+    let pending: Vec<Pending> = []
+    for n in 0..count { pending.push(Pending { n, at_ms: 0, delay_ms: 0 }) }
+    while true {
+        let now = now_ms()
+        let waiting: Vec<Pending> = []
+        for p in pending {
+            if p.at_ms > now {
+                waiting.push(p.clone())
+            } else {
+                match (try start(program, p.n, p.delay_ms)) {
+                    .Ok(w) => running.push_linear(w),
+                    .Err(e) => {
+                        let delay = next_delay(p.delay_ms)
+                        std.sys.Stdio.eprintln("error: SiteGore cannot start worker ${p.n}: ${std.text.show(e)}. Trying again in ${delay / 1000} s")
+                        waiting.push(Pending { n: p.n, at_ms: now + delay, delay_ms: delay })
+                    }
+                }
+            }
+        }
+        pending = waiting
+        while true {
+            let w = running.pop_linear() catch { _ => break }
+            let Worker { n, started_ms, delay_ms, child } = w
+            let ended: Option<std.sys.Exit> = child.try_wait() catch { _ => .None }
+            if ended is .Some(exit) {
+                let _ = try child.close_exit()
+                let delay = if now - started_ms < QUICK_STOP_MS { next_delay(delay_ms) } else { 0 }
+                let when = if delay == 0 { "now" } else { "in ${delay / 1000} s" }
+                std.sys.Stdio.eprintln("error: SiteGore worker $n stopped ${exit_text(exit)}. The other workers carry on; starting it again $when")
+                pending.push(Pending { n, at_ms: now + delay, delay_ms: delay })
+            } else {
+                checked.push_linear(Worker { n, started_ms, delay_ms, child })
+            }
+        }
+        while true {
+            let w = checked.pop_linear() catch { _ => break }
+            running.push_linear(w)
+        }
+        let signal: Option<std.sys.Signal> = std.sys.Signals.wait(signals, .Some(250_000_000)) catch { _ => .None }
+        if signal is .Some(_) { break }
+    }
+    std.sys.Stdio.eprintln("SiteGore is stopping")
+    // Each worker finishes the requests it holds when told to stop. Ask them all, then wait.
+    while true {
+        let w = running.pop_linear() catch { _ => break }
+        let _ = try std.sys.Process.kill(w.child.pid().to_u64(), 15)
+        checked.push_linear(w)
+    }
+    let until = now_ms() + STOP_GRACE_MS
+    while true {
+        let w = checked.pop_linear() catch { _ => break }
+        let Worker { n, started_ms: _, delay_ms: _, child } = w
+        let left = until - std.num.min<u64>(now_ms(), until)
+        let ended: Option<std.sys.Exit> = child.wait_within(left * 1_000_000) catch { _ => .None }
+        if ended is .Some(_) {
+            let _ = try child.close_exit()
+        } else {
+            std.sys.Stdio.eprintln("error: SiteGore worker $n did not stop in time; ending it")
+            child.abort()
+        }
+    }
+    Vec.drain_with(move running) { move w => { let Worker { n: _, started_ms: _, delay_ms: _, child } = w; child.abort() } }
+    Vec.drain_with(move checked) { move w => { let Worker { n: _, started_ms: _, delay_ms: _, child } = w; child.abort() } }
+    let _ = try signals.close()
+    0
+}
