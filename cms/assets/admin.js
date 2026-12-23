@@ -230,6 +230,7 @@
   // ---- The preview ----
 
   let previewY = 0;
+  let revealOpen = false; // a component added or duplicated on the page is brought into view there
   const frame = () => $("[data-preview]");
   const tell = (target, message) => target?.contentWindow?.postMessage({ sitegore: true, ...message }, new URL(target.src).origin);
 
@@ -241,7 +242,8 @@
     const next = el("iframe", { title: old.title, src: src ?? old.src, className: "next" });
     next.style.width = old.style.width;
     next.addEventListener("load", () => {
-      tell(next, { type: "scroll", y: previewY });
+      // A frame that shows a component just added has already scrolled to it.
+      if (!("reveal" in next.dataset)) tell(next, { type: "scroll", y: previewY });
       setTimeout(() => {
         if (!next.isConnected) return;
         next.dataset.preview = "";
@@ -268,7 +270,9 @@
       if (from === now) tell(from, { type: "scroll", y: previewY });
       tell(from, { type: "model", ...pageModel() });
       const open = $$("[data-component][open]").at(-1);
-      tell(from, { type: "highlight", component: open?.dataset.component ?? "", scroll: false });
+      tell(from, { type: "highlight", component: open?.dataset.component ?? "", scroll: revealOpen });
+      if (revealOpen) from.dataset.reveal = "";
+      revealOpen = false;
     }
     if (from !== now) return;
     if (type === "scrolled") previewY = event.data.y;
@@ -347,6 +351,7 @@
     if (action === "media") { const box = $("[data-media]", fieldBox(component, field) ?? document.createElement("div")); return box && chooseMedia(box); }
     if (action !== "add") {
       const button = $(`button[name="do"][value="${CSS.escape(`${action}:${component}`)}"]`, form);
+      revealOpen = action === "copy";
       return button && submit(form, button);
     }
     const node = document.getElementById(`c-${component}`)?.closest("[data-node]");
@@ -360,7 +365,9 @@
     const form2 = el("form", { method: "dialog" }, el("h2", { textContent: "Add below" }), list,
       el("div", { className: "row" }, el("button", { value: "", className: "quiet", textContent: "Cancel" })));
     const value = await modal(form2, "ask");
-    if (value) submit(form, el("button", { name: "do", value }));
+    if (!value) return;
+    revealOpen = true;
+    submit(form, el("button", { name: "do", value }));
   };
 
   // ---- Finding the place to edit ----
