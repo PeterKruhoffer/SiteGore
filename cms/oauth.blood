@@ -123,9 +123,11 @@ priv fn register_client(req: http.Request) -> http.Response needs { sql.Db, std.
 /// https anywhere, http only back to this device, or an app's own scheme (RFC 8252). Never a
 /// fragment, and never a scheme a browser would run or read.
 fn redirect_allowed(uri: str) -> bool {
-    if uri.len() > 1000 || uri.contains("#") { return false }
+    if uri.len() > 1000 || uri.contains("#") || uri.contains("\\") { return false }
+    // A URI is printable ASCII. Browsers drop or rewrite anything else, so the address shown would not be the one opened.
+    for i in 0..uri.len() { if uri.byte(i) <= 32 || uri.byte(i) >= 127 { return false } }
     let u = std.url.parse(uri) catch { _ => return false }
-    if u.scheme == "https" { return u.host.len() > 0 && u.userinfo.len() == 0 }
+    if u.scheme == "https" { return !uri[6..].starts_with("///") && u.host.len() > 0 && u.userinfo.len() == 0 }
     if u.scheme == "http" { return u.host == "localhost" || u.host == "127.0.0.1" || u.host == "[::1]" }
     let refused: [str; 9] = ["javascript", "data", "file", "vbscript", "about", "blob", "ftp", "ws", "wss"]
     !one_of(refused, u.scheme)
