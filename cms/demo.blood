@@ -136,6 +136,13 @@ priv fn demo_component(type_id: str, fields: Vec<(str, std.json.Value)>) -> Comp
     Component { id: random_hex(6), type_id: type_id.clone(), slot: "main", fields: demo_jobj(fields) }
 }
 
+/// `c` placed inside component `outer`, in its region `slot`.
+priv fn demo_inside_of(outer: Component, slot: str, move c: Component) -> Component {
+    c.slot = slot.clone()
+    c.parent = .Some(outer.id.clone())
+    c
+}
+
 priv fn demo_item_types() -> Vec<ItemType> {
     [
         ItemType { id: "category", name: "Category", description: "A subject that journal articles are filed under", fields: [
@@ -187,6 +194,13 @@ priv fn demo_component_types() -> Vec<ComponentType> {
         ComponentType { id: "people", name: "People", description: "Authors with portraits and short biographies", renderer: "people", fields: [
             demo_field("title", "Title", .Text), demo_field("intro", "Introduction", .Textarea), demo_item_field("people", "People", .Items, "author", true),
         ] },
+        // Components that hold components. The panel comes first: the accordion's region allows it.
+        ComponentType { id: "accordion_section", name: "Accordion panel", description: "One panel of an accordion: a title, and components that show when it opens", renderer: "accordion_section",
+            fields: [demo_field("title", "Title", .Text, true)],
+            regions: [Region { name: "content", allowed_component_types: ["text", "figure", "quote", "cards", "stats"], max_components: 6 }] },
+        ComponentType { id: "accordion", name: "Accordion", description: "Panels that open one at a time, each holding its own components", renderer: "accordion",
+            fields: [demo_field("title", "Title", .Text), demo_field("intro", "Introduction", .Textarea)],
+            regions: [Region { name: "sections", allowed_component_types: ["accordion_section"], max_components: 12 }] },
     ]
 }
 
@@ -285,7 +299,7 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
     for t in demo_item_types() { save_item_type(demo_actor(), t)? }
     for t in demo_component_types() { save_component_type(demo_actor(), t)? }
     let k = known()?
-    let all_types: Vec<str> = [t.id.clone() for t in k.component_types]
+    let all_types: Vec<str> = [t.id.clone() for t in k.component_types if t.id != "accordion_section"]
     if k.template("standard") is .Some(standard) {
         standard.regions = [Region { name: "main", allowed_component_types: all_types.clone(), max_components: 30 }]
         save_template(demo_actor(), standard)?
@@ -305,7 +319,7 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
     for f in move demo_menu_fields() { article_fields_def.push(f) }
     save_template(demo_actor(), Template {
         id: "article", name: "Journal article", description: "A dated article with a teaser, a category and an author",
-        regions: [Region { name: "main", allowed_component_types: ["text", "figure", "quote", "callout", "faq"], max_components: 20 }],
+        regions: [Region { name: "main", allowed_component_types: ["text", "figure", "quote", "callout", "faq", "accordion"], max_components: 20 }],
         fields: article_fields_def,
     })?
 
@@ -419,13 +433,20 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
             ("body", demo_rich_value("Our shop on Cowcross Street, two minutes from Farringdon. Try any shade on the sample arm, buy a bottle or a drum, and mind the floor.")),
             ("button_label", demo_js("See the shades first")), ("button_url", demo_js("/shades")),
         ]),
-        demo_text_block("Opening hours", "- Monday to Friday, 9 am to 6 pm\n- Saturday, 10 am to 4 pm\n- Sunday, by appointment, for productions in trouble\n- 31 October: open until midnight, God help us"),
-        demo_component("faq", [("title", demo_js("Getting here")), ("entries", demo_jlist([
-            demo_qa("Where are you?", "13 Cowcross Street, London EC1. Look for the red door; it was not always red."),
-            demo_qa("Can I park?", "Not really. Farringdon station is two minutes away, and we deliver anything heavier than a bottle."),
-            demo_qa("Can I bring a costume to test on?", "Please do. We will tell you which shade comes out of it, and how."),
-        ]))]),
     ]
+    // An accordion whose panels hold other components.
+    let plan = demo_component("accordion", [("title", demo_js("Planning a visit")), ("intro", demo_js("Everything people ask before they come, and a few things they ask afterwards."))])
+    let hours = demo_inside_of(plan, "sections", demo_component("accordion_section", [("title", demo_js("Opening hours"))]))
+    let route = demo_inside_of(plan, "sections", demo_component("accordion_section", [("title", demo_js("Finding the red door"))]))
+    let costume = demo_inside_of(plan, "sections", demo_component("accordion_section", [("title", demo_js("Testing on a costume"))]))
+    visit.components.push(plan.clone())
+    visit.components.push(hours.clone())
+    visit.components.push(demo_inside_of(hours, "content", demo_text_block("", "- Monday to Friday, 9 am to 6 pm\n- Saturday, 10 am to 4 pm\n- Sunday, by appointment, for productions in trouble\n- 31 October: open until midnight, God help us")))
+    visit.components.push(route.clone())
+    visit.components.push(demo_inside_of(route, "content", demo_text_block("", "We are at **13 Cowcross Street, London EC1**, two minutes from Farringdon station. Look for the red door; it was not always red.\n\nThere is nowhere to park, so come by train, and let us deliver anything heavier than a bottle.")))
+    visit.components.push(costume.clone())
+    visit.components.push(demo_inside_of(costume, "content", demo_text_block("", "Bring the costume and a description of the scene. Ines will test the shade on a hidden seam, wash it out in front of you and tell you which shade comes out of that fabric, and how.")))
+    visit.components.push(demo_inside_of(costume, "content", demo_quote_block("Silk forgives Arterial. Nothing forgives Old Wound. Test first, and bring biscuits.", "Ines Ferreira", "Aftercare & Wardrobe")))
     let saved_visit = save_page(actor, move visit)?
     publish_page(actor, saved_visit.id, saved_visit.revision, .None, .None)?
 
