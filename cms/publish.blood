@@ -205,6 +205,60 @@ priv fn take_offline(actor_id: str, page: Page, via: str) -> () needs { sql.Db, 
     announce(Event { event: "page.unpublished", page_id: .Some(page.id.clone()), paths })?
 }
 
+/// `snap` without component `id` and everything inside it, or `.None` when it is not there.
+priv fn without_component(move snap: Snapshot, id: str) -> Option<Snapshot> {
+    let .Some(at) = snap.page.components.find_index({ c => c.id == id }) else { return .None }
+    snap.page.components[at].hidden = true
+    snap.page.components = visible_components(snap.page.components)
+    let used = [t.clone() for t in snap.component_types if snap.page.components.any({ c => c.type_id == t.id })]
+    let refs = page_refs(snap.page, snap.template, used)
+    snap.component_types = used
+    snap.media.retain({ m => refs.media.contains(m.id) })
+    .Some(snap)
+}
+
+/// Takes one component, and everything inside it, off the live page at once and hides it in the
+/// draft. Other edits in the draft stay unpublished. A scheduled version leaves it out too.
+pub fn unpublish_component(actor: Actor, id: str, revision: i64, component_id: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    need_publisher(actor)?
+    let page = load_page(actor, id)?
+    same_revision(page, revision)?
+    let .Some(at) = page.components.find_index({ c => c.id == component_id }) else { fail .Missing }
+    let .Some(live_doc) = sql"SELECT doc FROM snapshots WHERE page_id = $id".scalar_opt<str>()? else { fail .Conflict { message: "The page is not live" } }
+    let .Some(snap) = without_component(from_doc<Snapshot>(live_doc)?, component_id) else { fail .Conflict { message: "This component is not on the live page" } }
+    // A draft with nothing else to publish still matches the live page afterwards.
+    let in_step = snap.page.revision == page.revision
+    page.components[at].hidden = true
+    let next = save_page(actor, move page)?
+    if in_step {
+        snap.page.revision = next.revision
+        snap.page.published_revision = .Some(next.revision)
+        set_published(id, .Some(next.revision))?
+    }
+    let doc = std.json.encode<Snapshot>(snap)
+    let summary = std.json.encode<Snapshot>(Snapshot {
+        page: Page { components: [], ..snap.page.clone() }, template: snap.template.clone(), media: snap.media.clone(),
+    })
+    let _ = sql"""
+        UPDATE snapshots SET doc = $doc, summary = $summary, revision = ${snap.page.revision},
+            search_text = ${page_text(snap.page, snap.template, snap.component_types)} WHERE page_id = $id
+        """.exec()?
+    if sql"SELECT doc FROM schedules WHERE page_id = $id".scalar_opt<str>()? is .Some(waiting) {
+        if without_component(from_doc<Snapshot>(waiting)?, component_id) is .Some(rest) {
+            let _ = sql"UPDATE schedules SET doc = ${std.json.encode<Snapshot>(rest)} WHERE page_id = $id".exec()?
+        }
+    }
+    add_history(snap.page, "component_unpublished", actor.id, "", .Some(doc))?
+    let paths = live_paths(id)?
+    paths.sort()
+    announce(Event {
+        event: "component.unpublished", page_id: .Some(id.clone()), component_id: .Some(component_id.clone()),
+        revision: .Some(snap.page.revision), slug: .Some(snap.page.slug.clone()), paths,
+    })?
+}
+
 pub fn submit_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64>, unpublish_at: Option<i64>) -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {

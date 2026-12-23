@@ -215,3 +215,57 @@ test "stale revisions are refused" {
         }
     }
 }
+
+test "one component goes off the live and scheduled page while other draft edits wait" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("About", "/about")?
+                let draft = load_page(boss(), p.id)?
+                draft.components = [
+                    Component { id: "a", type_id: "text", slot: "main", fields: values([("title", "Stays"), ("body", rich("One"))]) },
+                    Component { id: "b", type_id: "callout", slot: "main", fields: values([("title", "Recalled")]) },
+                ]
+                let _ = save_page(boss(), move draft)?
+                publish_now(p)?
+
+                // Nothing else changed, so the draft still counts as published afterwards.
+                let same = load_page(boss(), p.id)?
+                let refused = try { unpublish_component(editor(["/about"]), p.id, same.revision, "b")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert refused
+                unpublish_component(boss(), p.id, same.revision, "b")?
+                let after = load_page(boss(), p.id)?
+                assert after.published_revision == .Some(after.revision)
+                assert after.components.len() == 2 && after.components[1].hidden
+
+                // Back on the page, with another edit in the draft and a version waiting to go live.
+                after.components[1].hidden = false
+                let _ = save_page(boss(), move after)?
+                publish_now(p)?
+                let edited = load_page(boss(), p.id)?
+                edited.title = "About, edited"
+                let saved = save_page(boss(), move edited)?
+                publish_page(boss(), p.id, saved.revision, .Some(T0 + 3600), .None)?
+                unpublish_component(boss(), p.id, saved.revision, "b")?
+                let .Some(live) = live_content("/about")? else { fail Fault.Missing }
+                assert live.page.title == "About"
+                assert [c.id.clone() for c in live.page.components] == ["a"]
+                assert !live.component_types.any({ t => t.id == "callout" })
+                let kept = load_page(boss(), p.id)?
+                assert kept.title == "About, edited"
+                assert kept.published_revision != .Some(kept.revision)
+                advance(3601)
+                let _ = run_due()?
+                let .Some(due) = live_content("/about")? else { fail Fault.Missing }
+                assert due.page.title == "About, edited"
+                assert [c.id.clone() for c in due.page.components] == ["a"]
+            }
+        }
+    }
+}
