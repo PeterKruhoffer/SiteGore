@@ -2,12 +2,12 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 24] = [
+const ADMIN_PATHS: [str; 25] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
-    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/find",
+    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/transfer", "/admin/find",
 ]
 
 /// Who is asking, and what every admin page needs to know.
@@ -37,7 +37,7 @@ fn admin(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.s
     if post {
         // An upload's body is the file, so its token comes in a header.
         let sent = req.header("x-csrf") ?? ""
-        let f = if pattern == "/admin/media" { Form { pairs: [] } } else { Form.read(req) }
+        let f = if pattern == "/admin/media" { Form { pairs: [] } } else if pattern == "/admin/transfer" { multipart_form(req) } else { Form.read(req) }
         if sent.len() == 0 { sent = f.get("csrf") }
         if !std.crypto.ct_eq(sent, ctx.csrf) { fail .Forbidden { message: "The form is out of date. Reload the page and try again" } }
         let quick = (req.header("accept") ?? "") == "application/json"
@@ -72,6 +72,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/members" { return members_screen(ctx)? }
     if pattern == "/admin/members/{id}" { return member_screen(ctx, id)? }
     if pattern == "/admin/connect" { return connect_screen(ctx, .None)? }
+    if pattern == "/admin/transfer" { return transfer_page(ctx, query)? }
     fail .Missing
 }
 
@@ -106,6 +107,7 @@ priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, 
     if pattern == "/admin/members" { return create_member_action(ctx, f)? }
     if pattern == "/admin/members/{id}" { return member_action(ctx, id, f)? }
     if pattern == "/admin/connect" { return connect_action(ctx, f)? }
+    if pattern == "/admin/transfer" { return transfer_action(ctx, f)? }
     fail .Missing
 }
 

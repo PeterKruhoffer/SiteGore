@@ -14,7 +14,8 @@ pub fn load_item(id: str) -> Item needs { sql.Db } fails { sql.Error, Fault } {
     from_doc<Item>(doc)?
 }
 
-priv fn store_item(actor: Actor, item: Item, def: ItemType) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn store_item(actor: Actor, item: Item) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let def = known()?.item_type(item.type_id) ?? ItemType { id: "", name: "" }
     let doc = std.json.encode<Item>(item)
     let at = now()
     let _ = sql"""
@@ -41,8 +42,8 @@ pub fn list_item_history(id: str) -> Vec<HistoryRow> needs { sql.Db } fails { sq
 pub fn create_item(actor: Actor, type_id: str, name: str) -> Item needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let item = Item { id: "${slug_or(name, "item")}-${random_hex(4)}", type_id: type_id.clone(), name: name.trim(), fields: empty_fields(), revision: 1 }
     if item.name.len() == 0 { fail .Bad { message: "Give it a name" } }
-    let .Some(def) = known()?.item_type(type_id) else { fail .Bad { message: "Choose what kind of content it is" } }
-    store_item(actor, item, def)?
+    if known()?.item_type(type_id) is .None { fail .Bad { message: "Choose what kind of content it is" } }
+    store_item(actor, item)?
     item
 }
 
@@ -55,7 +56,7 @@ pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.
     item.type_id = old.type_id.clone()
     item.revision = old.revision + 1
     item.published_revision = old.published_revision
-    store_item(actor, item, def)?
+    store_item(actor, item)?
     item
 }
 

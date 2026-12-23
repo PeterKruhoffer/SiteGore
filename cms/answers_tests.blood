@@ -64,7 +64,7 @@ test "a shared item shows its new text on pages that were already in memory, and
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed()?
-            let key = create_key(boss(), "site", "content")?
+            let key = create_key(boss(), "site")?
             save_item_type(boss(), ItemType { id: "author", name: "Author" })?
             let item = create_item(boss(), "author", "Ada")?
             publish_item(boss(), item.id, item.revision)?

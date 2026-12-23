@@ -6,7 +6,7 @@ namespace sitegore
 const MCP_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 /// Tools that change drafts; a read-only agent never sees them.
-const WRITE_TOOLS: [str; 9] = ["create_page", "save_page", "set_fields", "submit_for_review", "create_item", "save_item", "save_component_type", "save_template", "save_item_type"]
+const WRITE_TOOLS: [str; 10] = ["create_page", "save_page", "set_fields", "submit_for_review", "create_item", "save_item", "submit_item", "save_component_type", "save_template", "save_item_type"]
 /// Tools that change structure, for administrators only.
 const ADMIN_TOOLS: [str; 3] = ["save_component_type", "save_template", "save_item_type"]
 
@@ -28,6 +28,7 @@ const TOOLS: str = r#"[
 {"name":"submit_for_review","description":"Asks a reviewer to publish the saved draft at this revision, optionally at a time and with an expiry, both Unix seconds. Nothing goes live until a person approves.","inputSchema":{"type":"object","properties":{"page_id":{"type":"string"},"revision":{"type":"integer"},"publish_at":{"type":"integer"},"unpublish_at":{"type":"integer"}},"required":["page_id","revision"]}},
 {"name":"create_item","description":"Creates a shared item draft of a type from get_schema.","inputSchema":{"type":"object","properties":{"type_id":{"type":"string"},"name":{"type":"string"}},"required":["type_id","name"]}},
 {"name":"save_item","description":"Replaces a shared item draft with the item you send, as get_item returned it with your changes. Needs the revision you read. A reviewer publishes it.","inputSchema":{"type":"object","properties":{"item":{"type":"object"}},"required":["item"]}},
+{"name":"submit_item","description":"Asks a reviewer to publish the saved shared item at this revision. Nothing goes live until a person approves.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"revision":{"type":"integer"}},"required":["id","revision"]}},
 {"name":"save_component_type","description":"Creates or replaces a component type: {id, name, description, renderer, fields}. Refused when it would break an existing draft.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}},
 {"name":"save_template","description":"Creates or replaces a template: {id, name, description, regions: [{name, allowed_component_types, max_components}], fields}. Refused when it would break an existing draft.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}},
 {"name":"save_item_type","description":"Creates or replaces a shared item type: {id, name, description, fields}. Refused when it would break an existing item.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}}
@@ -39,7 +40,7 @@ pub fn mcp(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, st
     if !same_origin(req) { return api_error(403, "requests from web pages on other sites are refused") }
     let .Some(agent) = agent_of(req)? else {
         return api_error(401, "send a SiteGore agent token as Authorization: Bearer <token>")
-            .with_header("WWW-Authenticate", "Bearer resource_metadata=\"${origin_of(req)}/.well-known/oauth-protected-resource\"")
+            .with_header("WWW-Authenticate", "Bearer")
     }
     let msg = std.json.Value.parse_bytes(req.body_bytes()) catch { _ => return rpc_error("null", -32700, "The body is not JSON") }
     if !msg.is_object() { return rpc_error("null", -32600, "Send one JSON-RPC message per request") }

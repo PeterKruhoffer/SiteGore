@@ -1,13 +1,11 @@
-/// Routes for programs rather than people: MCP, OAuth for agents, and moving content.
+/// Routes for programs rather than people: MCP for agents, and moving content.
 namespace sitegore
 
-const API_PATHS: [str; 8] = [
-    "/mcp", "/api/export", "/api/import", "/api/oauth/register", "/api/oauth/token", "/api/oauth/revoke",
-    "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server",
-]
+const API_PATHS: [str; 3] = ["/mcp", "/api/export", "/api/import"]
 
 fn api(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if pattern == "/mcp" { return mcp(req)? }
+    if pattern == "/api/export" || pattern == "/api/import" { return transfer(req, pattern)? }
     api_error(404, "no such route")
 }
 
@@ -15,4 +13,26 @@ fn api(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys
 fn one_of(names: [str], name: str) -> bool {
     for n in names { if n == name { return true } }
     false
+}
+
+priv fn query_value(req: http.Request, name: str) -> str {
+    std.url.query_param(std.bytes.to_str(req.query()) ?? "", name) ?? ""
+}
+
+/// `GET /api/export?parts=structure,content,media&under=/news` and
+/// `POST /api/import?apply=true&prune=true`, for scripts, with an administrator's agent token.
+/// An import only reports what it would change unless `apply=true`.
+priv fn transfer(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let .Some(agent) = agent_of(req)? else {
+        return api_error(401, "send an administrator's agent token as Authorization: Bearer <token>").with_header("WWW-Authenticate", "Bearer")
+    }
+    if pattern == "/api/export" {
+        if req.method() != .Get { return http.Response.text(405, "Use GET").with_header("Allow", "GET") }
+        return bundle_response(export_bundle(agent.actor, parse_parts(query_value(req, "parts"))?, query_value(req, "under"))?)
+    }
+    if req.method() != .Post { return http.Response.text(405, "Use POST").with_header("Allow", "POST") }
+    if !agent.write { fail .Forbidden { message: "This token may only read" } }
+    let b = read_bundle(std.bytes.to_str(req.body_bytes()) ?? "")?
+    let plan = run_import(agent.actor, move b, query_value(req, "apply") == "true", query_value(req, "prune") == "true")?
+    http.Response.json<Plan>(200, plan).with_header("Cache-Control", "no-store")
 }
