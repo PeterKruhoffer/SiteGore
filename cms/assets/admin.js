@@ -323,8 +323,9 @@
   };
 
   /** HTML from the page or the clipboard as the form's rich text keeps it, with library links made relative. */
-  const cleanBlocks = (html) => {
+  const cleanBlocks = (html, pasted) => {
     const doc = parse(html);
+    if (pasted) tidyPasted(doc.body);
     for (const a of $$("a[href]", doc)) {
       const href = a.getAttribute("href");
       if (href.startsWith(`${location.origin}/media/`)) a.setAttribute("href", href.slice(location.origin.length));
@@ -333,7 +334,7 @@
   };
   const cleanHtml = (html, text, allowed) => {
     if (!html) return el("div", { textContent: text ?? "" }).innerHTML.replace(/\n/g, "<br>");
-    const box = el("div", {}, ...allowOnly(cleanBlocks(html), allowed).map(nodeOf));
+    const box = el("div", {}, ...allowOnly(cleanBlocks(html, true), allowed).map(nodeOf));
     return box.children.length === 1 && box.firstChild.tagName === "P" ? box.firstChild.innerHTML : box.innerHTML;
   };
 
@@ -438,6 +439,41 @@
     return [...node.childNodes].flatMap((child) => inlineOf(child, next));
   };
 
+  const HEADINGS = "h1, h2, h3, h4, h5, h6";
+  /** Gives what word processors put on the clipboard the tags the rest reads. Google Docs writes bold and
+   *  the like as styles, inside a <b> that is not bold; Word writes a list as paragraphs with typed bullets. */
+  const tidyPasted = (body) => {
+    for (const node of $$("[style]", body)) {
+      if (isBlock(node) && node.tagName !== "B") continue;
+      const { fontWeight, fontStyle, textDecorationLine } = node.style;
+      const within = (tag) => { const inner = el(tag, {}, ...node.childNodes); node.append(inner); };
+      if (textDecorationLine.includes("line-through")) within("s");
+      if (textDecorationLine.includes("underline") && !node.closest("a")) within("u");
+      if (/italic|oblique/.test(fontStyle)) within("em");
+      if (/^(bold|bolder|[6-9]00)$/.test(fontWeight) && !node.closest(HEADINGS)) within("strong");
+      if (["B", "STRONG"].includes(node.tagName) && /^(normal|lighter|[1-5]00)$/.test(fontWeight)) node.replaceWith(...node.childNodes);
+    }
+    // Google Docs puts a nested list beside the item it belongs to.
+    for (const list of $$(":is(ul, ol) > :is(ul, ol)", body)) if (list.previousElementSibling?.tagName === "LI") list.previousElementSibling.append(list);
+    let open = []; // the Word lists the next paragraph may continue, outermost first
+    for (const p of $$('p[style*="mso-list"]', body)) {
+      const level = Number(/level(\d+)/.exec(p.getAttribute("style"))?.[1] ?? 0);
+      if (!level) continue;
+      const marker = $('[style*="mso-list:Ignore" i]', p);
+      const tag = /^\s*\w+[.)]/.test(marker?.textContent ?? "") ? "OL" : "UL";
+      marker?.remove();
+      if (p.previousElementSibling !== open[0]?.list) open = [];
+      open = open.filter((o) => o.level < level || (o.level === level && o.list.tagName === tag));
+      if (open.at(-1)?.level !== level) {
+        const list = el(tag);
+        if (open.length) open.at(-1).list.lastElementChild.append(list); else p.before(list);
+        open.push({ level, list });
+      }
+      open.at(-1).list.append(el("li", {}, ...p.childNodes));
+      p.remove();
+    }
+  };
+
   const BLOCKS = "P,H1,H2,H3,H4,H5,H6,UL,OL,LI,BLOCKQUOTE,DIV,SECTION,ARTICLE,TABLE,TBODY,TR,TD,PRE,HEADER,MAIN,FOOTER".split(",");
   const isBlock = (node) => node.nodeType === 1 && (BLOCKS.includes(node.tagName) || [...node.children].some(isBlock));
 
@@ -454,7 +490,8 @@
       if (!isBlock(node)) { line.push(...inlineOf(node, [])); continue; }
       flush();
       const heading = /^H([1-6])$/.exec(node.tagName);
-      if (heading && !flat) {
+      // Lists and paragraphs can land inside a heading while editing; they stay what they are.
+      if (heading && !flat && ![...node.children].some(isBlock)) {
         const content = inlineOf(node, []).filter((n) => n.type === "text");
         if (content.length) out.push({ type: "heading", attrs: { level: Number(heading[1]) > 2 ? 3 : 2 }, content });
       } else if (node.tagName === "UL" || node.tagName === "OL") {
@@ -513,9 +550,11 @@
     event.preventDefault();
     const html = event.clipboardData.getData("text/html");
     if (!html) return richEdit(body, "insertText", event.clipboardData.getData("text/plain"));
-    const box = el("div", {}, ...allowOnly(blocksOf(parse(html).body, false), allowedIn(body)).map(nodeOf));
-    const single = box.children.length === 1 && box.firstChild.tagName === "P";
-    richEdit(body, "insertHTML", single ? box.firstChild.innerHTML : box.innerHTML);
+    const clean = cleanHtml(html, "", allowedIn(body));
+    // The browser would put pasted blocks inside an empty heading instead of in its place.
+    const at = document.getSelection().anchorNode, heading = (at?.nodeType === 1 ? at : at?.parentElement)?.closest(HEADINGS);
+    if (/^<(p|h\d|ul|ol|blockquote)>/.test(clean) && heading && !heading.textContent.trim()) document.execCommand("formatBlock", false, "p");
+    richEdit(body, "insertHTML", clean);
   });
 
   document.addEventListener("selectionchange", () => {

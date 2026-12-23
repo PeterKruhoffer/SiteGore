@@ -488,7 +488,12 @@
     if (data.type === "highlight" && data.component !== active) activate(data.component, data.scroll);
     if (data.type === "highlight" && !data.component) activate("");
     if (data.type === "scroll") window.scrollTo(0, data.y);
-    if (data.type === "insert" && editing) document.execCommand("insertHTML", false, data.html);
+    if (data.type === "insert" && editing) {
+      // As in the form: pasted blocks take the place of an empty heading.
+      const at = document.getSelection().anchorNode, heading = (at?.nodeType === 1 ? at : at?.parentElement)?.closest("h1, h2, h3, h4, h5, h6");
+      if (/^<(p|h\d|ul|ol|blockquote)>/.test(data.html) && heading && !heading.textContent.trim()) document.execCommand("formatBlock", false, "p");
+      document.execCommand("insertHTML", false, data.html);
+    }
   });
   addEventListener("resize", place);
   addEventListener("scroll", () => { place(); send({ type: "scrolled", y: scrollY }); }, { passive: true });
