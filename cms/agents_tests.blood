@@ -33,6 +33,16 @@ fn tool_names(token: str) -> Vec<str> needs { http.Call } fails { http.ClientErr
     out
 }
 
+/// The revision `get_schema` gives for a definition in `list`, or "".
+fn schema_revision(token: str, list: str, id: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let (text, _) = tool(token, "get_schema", "{}")?
+    let all = std.json.Value.parse(text)?.get_view(list) ?? std.json.Value.Null
+    for i in 0..all.len() {
+        if all.at_view(i) is .Some(def) { if text_of(def, "id") == id { return text_of(def, "revision") } }
+    }
+    ""
+}
+
 test "an agent acts as its member, within their paths, and never publishes" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
@@ -148,6 +158,11 @@ fn Page.updated_by_eddie(p: Page) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT updated_by FROM pages WHERE id = ${p.id}".scalar<str>()? == "eddie"
 }
 
+/// The arguments that save the component type `quote` under another name.
+fn quote_type(name: str, revision: str) -> str {
+    "{\"definition\":{\"id\":\"quote\",\"name\":\"$name\",\"revision\":\"$revision\",\"fields\":[{\"name\":\"text\",\"label\":\"Text\",\"kind\":\"textarea\"}]}}"
+}
+
 test "an administrator's agent may change structure, and a refused change rolls back" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
@@ -166,10 +181,24 @@ test "an administrator's agent may change structure, and a refused change rolls 
                     assert !failed
                     assert known()?.component_type("quote") is .Some(_)
                     // Removing a field kind the home page uses would break its draft.
-                    let (_, breaks) = tool(token, "save_component_type", "{\"definition\":{\"id\":\"hero\",\"name\":\"Hero\",\"fields\":[{\"name\":\"title\",\"label\":\"Title\",\"kind\":\"number\"}]}}")?
-                    assert breaks
+                    let hero_seen = schema_revision(token, "component_types", "hero")?
+                    let (why, breaks) = tool(token, "save_component_type", "{\"definition\":{\"id\":\"hero\",\"name\":\"Hero\",\"revision\":\"$hero_seen\",\"fields\":[{\"name\":\"title\",\"label\":\"Title\",\"kind\":\"number\"}]}}")?
+                    assert breaks && why.contains("This would break")
                     let .Some(hero) = known()?.component_type("hero") else { assert false; return }
                     assert hero.fields.len() > 1
+
+                    // A change carries the revision it read, so it never replaces somebody else's.
+                    let seen = schema_revision(token, "component_types", "quote")?
+                    let (_, unread) = tool(token, "save_component_type", quote_type("Unread", ""))?
+                    assert unread
+                    let (saved, refused) = tool(token, "save_component_type", quote_type("Pull quote", seen))?
+                    assert !refused
+                    let (_, stale) = tool(token, "save_component_type", quote_type("Late", seen))?
+                    assert stale
+                    let .Some(now_stored) = known()?.component_type("quote") else { assert false; return }
+                    assert now_stored.name == "Pull quote"
+                    let (_, again) = tool(token, "save_component_type", quote_type("Quote again", text_of(std.json.Value.parse(saved)?, "revision")))?
+                    assert !again
                     let (search, _) = tool(token, "search", "{\"query\":\"build your site\"}")?
                     assert search.contains("\"/\"")
                 }

@@ -38,7 +38,19 @@ struct HistoryView { event: str, revision: i64, title: str, path: str, by: str, 
 struct ItemView { id: str, type_id: str, name: str, revision: i64, published_revision: Option<i64> }
 
 @derive(std.Json)
-struct SchemaView { component_types: Vec<ComponentType>, templates: Vec<Template>, item_types: Vec<ItemType> }
+struct SchemaView { component_types: Vec<std.json.Value>, templates: Vec<std.json.Value>, item_types: Vec<std.json.Value> }
+
+/// A definition as agents read and send it: with the revision that a change to it must carry.
+priv fn with_revision<T: std.Json>(def: T) -> std.json.Value {
+    let revision = std.json.object()
+    revision.push("revision", std.json.Value.Str(definition_revision<T>(def)))
+    merge_fields(std.json.Value.parse(std.json.encode<T>(def)) ?? std.json.Value.Null, revision.finish())
+}
+
+/// The `revision` inside the definition an agent sends, or "" for a new one.
+priv fn sent_revision(args: std.json.Value) -> str {
+    text_of(args.get_view("definition") ?? std.json.Value.Null, "revision")
+}
 
 @derive(std.Json)
 struct PreviewView { token: str, url: Option<str>, expires_in: i64 }
@@ -63,7 +75,11 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
     if name == "search" { return std.json.encode<Vec<Found>>(search(actor, text_of(args, "query"), args)?) }
     if name == "get_schema" {
         let k = known()?
-        return std.json.encode<SchemaView>(SchemaView { component_types: k.component_types, templates: k.templates, item_types: k.item_types })
+        return std.json.encode<SchemaView>(SchemaView {
+            component_types: [with_revision<ComponentType>(t) for t in k.component_types],
+            templates: [with_revision<Template>(t) for t in k.templates],
+            item_types: [with_revision<ItemType>(t) for t in k.item_types],
+        })
     }
     if name == "list_media" { return std.json.encode<Vec<Media>>(list_media()?) }
     if name == "get_history" {
@@ -120,16 +136,22 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
     }
     if name == "save_item" { return std.json.encode<Item>(save_item(actor, arg_as<Item>(args, "item")?)?) }
     if name == "save_component_type" {
-        save_component_type(actor, arg_as<ComponentType>(args, "definition")?)?
-        return std.json.encode<Done>(Done { done: "Saved" })
+        let def = arg_as<ComponentType>(args, "definition")?
+        check_unchanged<ComponentType>(known()?.component_type(def.id), sent_revision(args))?
+        save_component_type(actor, def)?
+        return with_revision<ComponentType>(def).encode()
     }
     if name == "save_template" {
-        save_template(actor, arg_as<Template>(args, "definition")?)?
-        return std.json.encode<Done>(Done { done: "Saved" })
+        let def = arg_as<Template>(args, "definition")?
+        check_unchanged<Template>(known()?.template(def.id), sent_revision(args))?
+        save_template(actor, def)?
+        return with_revision<Template>(def).encode()
     }
     if name == "save_item_type" {
-        save_item_type(actor, arg_as<ItemType>(args, "definition")?)?
-        return std.json.encode<Done>(Done { done: "Saved" })
+        let def = arg_as<ItemType>(args, "definition")?
+        check_unchanged<ItemType>(known()?.item_type(def.id), sent_revision(args))?
+        save_item_type(actor, def)?
+        return with_revision<ItemType>(def).encode()
     }
     fail .Bad { message: "Unknown tool: $name" }
 }

@@ -129,14 +129,15 @@ priv fn change_row_list(mut fields: Vec<Field>, verb: str, at: u64) {
     if verb == "down" && at + 1 < fields.len() { fields.swap(at, at + 1) }
 }
 
-/// The form around a definition. `id` is "new" until the first save.
-priv fn definition_screen(ctx: Ctx, kind: str, id: str, title: str, name: str, description: str, extra: kit.html.Html, rows: kit.html.Html) -> http.Response {
+/// The form around a definition. `id` is "new" until the first save. `seen` is the revision the
+/// form was opened at, which stays with it until it is saved.
+priv fn definition_screen(ctx: Ctx, kind: str, id: str, seen: str, title: str, name: str, description: str, extra: kit.html.Html, rows: kit.html.Html) -> http.Response {
     let fresh = id == "new"
     let id_field = if fresh { kit.html"<label class=\"field\"><span>ID in the API</span><input name=\"id\" placeholder=\"from the name\" autocapitalize=\"none\"></label>" } else { kit.html"<p class=\"hint\">ID in the API: <code>$id</code></p>" }
     let remove = kit.html.when(!fresh, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete $name?\">${icon("trash")}Delete</button>")
     let shown = if fresh { title } else { name }
     screen(ctx, shown, "/admin/structure", false, kit.html"""
-        <form class="definition" method="post" action="/admin/structure/$kind/$id">${token(ctx)}<button name="do" value="save" hidden></button>
+        <form class="definition" method="post" action="/admin/structure/$kind/$id">${token(ctx)}<input type="hidden" name="revision" value="$seen"><button name="do" value="save" hidden></button>
         <header class="head"><a class="back" href="/admin/structure" aria-label="Structure">${icon("back")}</a><h1>$shown</h1><button name="do" value="save" class="primary">Save</button></header>
         <div class="two"><label class="field"><span>Name</span><input name="name" value="$name"></label>$id_field</div>
         <label class="field"><span>Description for editors</span><input name="description" value="$description"></label>$extra
@@ -155,17 +156,17 @@ priv fn definition_id(id: str, f: Form, taken: str -> bool) -> str fails { Fault
 
 fn component_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    if id == "new" { return show_component_type(ctx, id, ComponentType { id: "", name: "", fields: [Field { name: "title", label: "Title", kind: .Text }] }, k) }
+    if id == "new" { return show_component_type(ctx, id, ComponentType { id: "", name: "", fields: [Field { name: "title", label: "Title", kind: .Text }] }, k, "") }
     let .Some(def) = k.component_type(id) else { fail .Missing }
-    show_component_type(ctx, id, def, k)
+    show_component_type(ctx, id, def, k, definition_revision<ComponentType>(def))
 }
 
-priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known) -> http.Response {
+priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known, seen: str) -> http.Response {
     let renderer = kit.html"<label class=\"field short\"><span>Renderer</span><input name=\"renderer\" value=\"${def.renderer}\"><small>What your site calls the code that draws it.</small></label>"
     let extra = kit.html"""
         $renderer<h2>Regions inside it</h2><p class="hint">Give it a region to let it hold other components, such as the panels of an accordion or the columns of a row. Most components have none. Components nest at most $MAX_NESTING levels deep.</p>${region_rows(def.regions, k)}
         """
-    definition_screen(ctx, "component", id, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
+    definition_screen(ctx, "component", id, seen, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
 }
 
 fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -180,22 +181,23 @@ fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sq
     if act != "save" {
         change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)
-        return show_component_type(ctx, id, def, k)
+        return show_component_type(ctx, id, def, k, f.get("revision"))
     }
     def.id = definition_id(id, f, { made => k.component_type(made) is .Some(_) })?
+    check_unchanged<ComponentType>(k.component_type(def.id), f.get("revision"))?
     save_component_type(ctx.actor, def)?
     redirect("/admin/structure/component/${def.id}?done=saved")
 }
 
 fn item_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    if id == "new" { return show_item_type(ctx, id, ItemType { id: "", name: "" }, k) }
+    if id == "new" { return show_item_type(ctx, id, ItemType { id: "", name: "" }, k, "") }
     let .Some(def) = k.item_type(id) else { fail .Missing }
-    show_item_type(ctx, id, def, k)
+    show_item_type(ctx, id, def, k, definition_revision<ItemType>(def))
 }
 
-priv fn show_item_type(ctx: Ctx, id: str, def: ItemType, k: Known) -> http.Response {
-    definition_screen(ctx, "item", id, "New kind of shared content", def.name, def.description, kit.html.none(), field_rows(def.fields, "d", k, false))
+priv fn show_item_type(ctx: Ctx, id: str, def: ItemType, k: Known, seen: str) -> http.Response {
+    definition_screen(ctx, "item", id, seen, "New kind of shared content", def.name, def.description, kit.html.none(), field_rows(def.fields, "d", k, false))
 }
 
 fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -208,9 +210,10 @@ fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db 
     let def = ItemType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), fields: read_fields(f, "d") }
     if act != "save" {
         change_fields(mut def.fields, act)
-        return show_item_type(ctx, id, def, k)
+        return show_item_type(ctx, id, def, k, f.get("revision"))
     }
     def.id = definition_id(id, f, { made => k.item_type(made) is .Some(_) })?
+    check_unchanged<ItemType>(k.item_type(def.id), f.get("revision"))?
     save_item_type(ctx.actor, def)?
     redirect("/admin/structure/item/${def.id}?done=saved")
 }
@@ -219,10 +222,10 @@ fn template_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { 
     let k = known()?
     if id == "new" {
         let all = [t.id.clone() for t in k.component_types]
-        return show_template(ctx, id, Template { id: "", name: "", regions: [Region { name: "main", allowed_component_types: all }] }, k)
+        return show_template(ctx, id, Template { id: "", name: "", regions: [Region { name: "main", allowed_component_types: all }] }, k, "")
     }
     let .Some(def) = k.template(id) else { fail .Missing }
-    show_template(ctx, id, def, k)
+    show_template(ctx, id, def, k, definition_revision<Template>(def))
 }
 
 /// The rows that edit `regions`, shared by templates and component types.
@@ -252,9 +255,9 @@ priv fn change_regions(mut regions: Vec<Region>, act: str) {
     }
 }
 
-priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known) -> http.Response {
+priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known, seen: str) -> http.Response {
     let extra = kit.html"<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p>${region_rows(def.regions, k)}"
-    definition_screen(ctx, "template", id, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
+    definition_screen(ctx, "template", id, seen, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
 }
 
 fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -268,9 +271,10 @@ fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db }
     if act != "save" {
         change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)
-        return show_template(ctx, id, def, k)
+        return show_template(ctx, id, def, k, f.get("revision"))
     }
     def.id = definition_id(id, f, { made => k.template(made) is .Some(_) })?
+    check_unchanged<Template>(k.template(def.id), f.get("revision"))?
     save_template(ctx.actor, def)?
     redirect("/admin/structure/template/${def.id}?done=saved")
 }
