@@ -1,0 +1,88 @@
+# SiteGore
+
+A headless CMS written in [Blood](https://github.com/anomalyco/blood), modelled on [BaddieCore](https://github.com/PeterKruhoffer/baddiecore) and, through it, on Sitecore. Editors build pages from components, see them in the real site while they type, and publish them. Sites read the published content over JSON.
+
+Blood is in early alpha and so is this. SiteGore is pinned to **Blood 0.0.19**; a newer compiler may refuse the code.
+
+| Folder | What it is |
+| --- | --- |
+| `cms/` | The CMS: admin, publishing, headless API, webhooks. Stores everything in PostgreSQL. |
+| `site/` | An example website, Claret & Co., that shows what the CMS publishes. |
+| `kit/` | What the two share, and what another Blood site would use: API types, a client, rich text. |
+
+## Run it
+
+With Docker, from a checkout:
+
+```sh
+docker compose up --build
+```
+
+The admin is at `http://localhost:3000/admin` (`admin` / `change-this-password`) and the site at `http://localhost:3001`.
+
+Without Docker, you need Clang, lld and PostgreSQL:
+
+```sh
+scripts/install-blood && export PATH="$HOME/.blood/bin:$PATH"
+blood build sitegore.main -o build/sitegore
+DATABASE_URL='postgres://user:password@127.0.0.1/sitegore?sslmode=disable' \
+  SITEGORE_ADMIN_PASSWORD='ten characters or more' SITEGORE_API_KEY='24 characters or more, for the site' \
+  SITEGORE_PREVIEW_URL=http://localhost:4000/preview SITEGORE_DEMO=true PORT=3000 build/sitegore
+```
+
+```sh
+blood build site.main -o build/site
+SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 build/site
+```
+
+[docs/deployment.md](docs/deployment.md) covers servers, Railway and Amp orbs.
+
+## What it does
+
+- **Pages** in a tree of paths, with templates, regions and components. Drafts save while you type, with undo. Moving a page moves the pages below it, and old addresses can redirect.
+- **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site.
+- **Preview** of the draft in your own site, inside the editor. Clicking something in the page opens its field.
+- **Review**: editors work under the paths they are given and submit pages; reviewers approve them or ask for changes.
+- **History** of every published version, compared with the draft, and restored into it.
+- **Shared content**, such as an author or product, written once and shown on many pages.
+- **Media** in the database: images and PDFs up to 10 MB, recognised by content, not by name.
+- **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field.
+- **Webhooks**, signed and retried, when something goes live or offline.
+
+## The headless API
+
+Every request carries `Authorization: Bearer` and an API key from **Connected site**. The JSON has BaddieCore's shapes, so BaddieCore's own Next.js example and kit work against SiteGore unchanged.
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/headless/content?slug=/about` | One live page with its template, component types, media, links and shared items. An old address answers 404 with `redirect`. |
+| `GET /api/headless/pages` | Every live page. |
+| `GET /api/headless/query?under=/journal&sort=-field.date&limit=10` | A sorted listing, 1 to 100 at a time. `template=` and `field.<name>=` filter it, and `field.<name>.gt`, `.gte`, `.lt` and `.lte` give ranges. |
+| `GET /api/headless/items`, `/api/headless/items/{id}` | Live shared content. |
+| `GET /api/headless/preview?token=…` | The draft a preview token names. Tokens last an hour. |
+
+A site that wants click-to-edit puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on its fields, and loads `/assets/bridge.js` from the CMS on its preview page only.
+
+## What is not Blood
+
+- **PostgreSQL** stores the data. Blood has a PostgreSQL client but no MySQL one, which BaddieCore uses.
+- **`cms/assets/admin.js`** does what only a browser can: saving while you type, rich text, dragging, uploads and the preview. The forms themselves come from Blood and post without it.
+- **`cms/assets/bridge.js`** runs in the site's preview page and reports what an editor clicks.
+- **CSS**, and shell, YAML and TypeScript for installing and deploying. `scripts/orb-gateway.mjs` is a small Node proxy for Amp orbs only.
+
+## Know before you rely on it
+
+- Blood's cryptography, including TLS and the Argon2id behind passwords, has had no outside audit.
+- A runtime error in Blood, such as an integer overflow, ends the whole process instead of one request. Run the CMS under something that restarts it, as Compose and Railway do.
+- Blood's HTTP server accepts at most 32 header lines and 8 KiB of headers per request, and answers 431 beyond that. A proxy that adds many headers can reach it.
+- Blood's PostgreSQL client connects over IPv4 only and refuses a certificate it cannot verify, hence `sslmode=disable` on private networks.
+- While other requests are in flight, a 10 MB upload can take several seconds and slow them down. The cause is in Blood's HTTP server.
+- Eight wrong passwords lock a username for ten minutes, for its owner too.
+
+## Test
+
+```sh
+SITEGORE_TEST_DATABASE_URL='postgres://user:password@127.0.0.1/sitegore_test?sslmode=disable' blood test
+```
+
+Each database test makes a schema of its own and drops it.

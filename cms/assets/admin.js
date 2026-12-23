@@ -85,7 +85,7 @@
   const send = (form, name, value, accept) => {
     const body = new URLSearchParams(new FormData(form));
     if (name) body.set(name, value);
-    return fetch(form.getAttribute("action") || location.pathname, { method: "POST", body, headers: { Accept: accept, "X-CSRF": csrf() } });
+    return fetch(form.getAttribute("action") || location.pathname, { method: "POST", body, headers: { Accept: accept } });
   };
 
   const submit = async (form, button) => {
@@ -209,6 +209,8 @@
     if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
     if (target.matches("[data-filter]")) filter(target);
     if (target.matches(".rich-body")) writeRich(target);
+    const card = target.closest("[data-component]");
+    if (card && target.name === `c.${card.dataset.component}.title`) $(".excerpt", card).textContent = target.value;
     touched(target);
   });
 
