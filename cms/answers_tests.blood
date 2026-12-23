@@ -13,7 +13,7 @@ test "an answer kept in memory gives way to every change that has settled" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed()?
@@ -60,7 +60,7 @@ test "a shared item shows its new text on pages that were already in memory, and
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed()?

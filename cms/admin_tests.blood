@@ -36,7 +36,7 @@ test "a post needs a session and the token of its own form" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed_members()?
@@ -58,7 +58,7 @@ test "signing in with an unknown name or an absurd password is refused like any 
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed_members()?
@@ -77,7 +77,7 @@ test "an editor is kept to their paths and away from the system screens" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed_members()?
@@ -100,7 +100,7 @@ test "saving stores the form, refuses a stale revision and can be undone" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed_members()?
@@ -127,7 +127,7 @@ test "a component's button acts on what was typed, in the order of the form" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed_members()?
@@ -156,7 +156,7 @@ test "structure forms add rows without storing them, and store what Save sends" 
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed_members()?

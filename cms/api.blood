@@ -6,7 +6,7 @@ const API_PATHS: [str; 11] = [
     "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
 ]
 
-fn api(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+fn api(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if pattern == "/mcp" { return mcp(req)? }
     if pattern == "/api/export" || pattern == "/api/import" { return transfer(req, pattern)? }
     if pattern == "/api/import/media/{id}" { return import_file(req)? }
@@ -29,7 +29,7 @@ priv fn query_value(req: http.Request, name: str) -> str {
 /// An import only reports what it would change unless `apply=true`. With `files=separate`, the
 /// export names files without their bytes, so it stays small: fetch each from `/media/{id}` and
 /// send it to `POST /api/import/media/{id}` before the import.
-priv fn transfer(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+priv fn transfer(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let .Some(agent) = agent_of(req)? else {
         return api_error(401, "send an administrator's agent token as Authorization: Bearer <token>").with_header("WWW-Authenticate", "Bearer")
     }
@@ -53,7 +53,7 @@ priv struct FileReceived { id: str, added: bool }
 /// the body, one file per request so that each stays within the upload limit. Keeps the ID, and
 /// a file already here with the same bytes is left as it is. From a script with an
 /// administrator's personal token; from the export screen with its session and form token.
-priv fn import_file(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+priv fn import_file(req: http.Request) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if req.method() != .Post { return http.Response.text(405, "Use POST").with_header("Allow", "POST") }
     let actor = if agent_of(req)? is .Some(agent) {
         if agent.oauth { fail .Forbidden { message: "An app signed in through OAuth may use MCP only. Make a personal token on your Account page" } }
@@ -72,7 +72,6 @@ priv fn import_file(req: http.Request) -> http.Response needs { sql.Db, std.sys.
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
     let added = provide { sql.InTx(tx) } {
-        lock()?
         import_media(actor, m, req.body_bytes())?
     }
     sql.Db.commit(tx)?

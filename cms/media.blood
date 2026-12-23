@@ -26,12 +26,12 @@ pub fn sniff(bytes: [u8]) -> Option<str> {
 
 /// Adds a file from another installation under its own ID, checked as an upload is. A file
 /// with that ID already here must be the same bytes, because files never change.
-pub fn import_media(actor: Actor, m: Media, bytes: [u8]) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+pub fn import_media(actor: Actor, m: Media, bytes: [u8]) -> bool needs { sql.Db, Files, std.sys.Clock } fails { sql.Error, Fault } {
     check_import_id(m.id)?
     if bytes.len() > MAX_UPLOAD { fail .Bad { message: "${m.filename} is larger than 10 MB" } }
-    if sql"SELECT id FROM media WHERE id = ${m.id}".scalar_opt<str>()? is .Some(_) {
-        let hash = sql"SELECT encode(sha256(bytes), 'hex') FROM media_bytes WHERE media_id = ${m.id}".scalar<str>()?
-        if hash != std.enc.hex_str(std.crypto.sha256(bytes)) { fail .Conflict { message: "Another file already has the ID ${m.id}" } }
+    let hash = std.enc.hex_str(std.crypto.sha256(bytes))
+    if sql"SELECT sha256 FROM media WHERE id = ${m.id}".scalar_opt<str>()? is .Some(had) {
+        if had != hash { fail .Conflict { message: "Another file already has the ID ${m.id}" } }
         return false
     }
     if bytes.len() == 0 { fail .Bad { message: "${m.filename} is empty" } }
@@ -39,8 +39,8 @@ pub fn import_media(actor: Actor, m: Media, bytes: [u8]) -> bool needs { sql.Db,
     let name = clean_filename(m.filename)
     if content_type == "application/pdf" && !std.text.lower(name).ends_with(".pdf") { name.push(".pdf") }
     let at = now()
-    let _ = sql"INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at) VALUES(${m.id}, $name, $content_type, ${bytes.len().to_i64()}, ${m.alt.trim()}, ${m.folder.trim()}, ${actor.id}, $at)".exec()?
-    let _ = sql"INSERT INTO media_bytes(media_id, bytes) VALUES(${m.id}, ${bytes.to_vec()})".exec()?
+    let _ = sql"INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at, sha256) VALUES(${m.id}, $name, $content_type, ${bytes.len().to_i64()}, ${m.alt.trim()}, ${m.folder.trim()}, ${actor.id}, $at, $hash)".exec()?
+    store_file(m.id, content_type, bytes)?
     true
 }
 
@@ -54,14 +54,14 @@ pub fn check_import_id(id: str) -> () fails { Fault } {
     if !ok { fail .Bad { message: "\"$id\" is not a valid ID. IDs use letters, numbers, hyphens and underscores" } }
 }
 
-pub fn add_media(actor: Actor, filename: str, bytes: [u8]) -> Media needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+pub fn add_media(actor: Actor, filename: str, bytes: [u8]) -> Media needs { sql.Db, Files, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if bytes.len() == 0 { fail .Bad { message: "The file is empty" } }
     let .Some(content_type) = sniff(bytes) else { fail .Bad { message: "Upload a PNG, JPEG, GIF, WebP or AVIF image, or a PDF" } }
     let name = clean_filename(filename)
     if content_type == "application/pdf" && !std.text.lower(name).ends_with(".pdf") { name.push(".pdf") }
     let media = Media { id: random_hex(12), filename: name, content_type, size: bytes.len().to_i64(), alt: "", uploaded_by: actor.id.clone(), created_at: now() }
-    let _ = sql"INSERT INTO media(id, filename, content_type, size, uploaded_by, created_at) VALUES(${media.id}, ${media.filename}, ${media.content_type}, ${media.size}, ${media.uploaded_by}, ${media.created_at})".exec()?
-    let _ = sql"INSERT INTO media_bytes(media_id, bytes) VALUES(${media.id}, ${bytes.to_vec()})".exec()?
+    let _ = sql"INSERT INTO media(id, filename, content_type, size, uploaded_by, created_at, sha256) VALUES(${media.id}, ${media.filename}, ${media.content_type}, ${media.size}, ${media.uploaded_by}, ${media.created_at}, ${std.enc.hex_str(std.crypto.sha256(bytes))})".exec()?
+    store_file(media.id, media.content_type, bytes)?
     media
 }
 
@@ -117,7 +117,7 @@ priv fn media_page_paths(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error
     out
 }
 
-pub fn delete_media(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn delete_media(actor: Actor, id: str) -> () needs { sql.Db, Files } fails { sql.Error, Fault } {
     need_admin(actor)?
     let users = media_users(id)?
     if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
@@ -132,17 +132,26 @@ struct FileRow { content_type: str, filename: str, size: i64 }
 /// whole CMS about a hundred times slower until it restarted.
 pub const READ_SLICE: i64 = 64 * 1024
 
+/// Deletes a deleted file's bytes from the bucket. Runs after the deletion is committed, so that a
+/// slow bucket holds up nobody's save. A file that is still in the library stays.
+pub fn forget_file(id: str) needs { sql.Db, Files } fails { sql.Error, Fault } {
+    if sql"SELECT id FROM media WHERE id = $id".scalar_opt<str>()? is .None { Files.forget(id)? }
+}
+
 /// Answers file downloads and uploads on threads of their own. A process answers every other
 /// request on one thread, so a 10 MB file read in 160 queries, or written in one, held up everything
 /// else it was answering. An upload runs the same transaction as any other change.
-pub layer FileRequests(pool: sql.pg.Pool): http.WorkerHandler
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+pub layer FileRequests(pool: sql.pg.Pool, bucket: Option<Bucket>): http.WorkerHandler
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client }
 {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let pattern: str = (req.route_pattern() ?? "").to_owned()
         let res = try {
             provide { sql.pg.Pooled(pool) } {
-                if pattern.starts_with("/api/") { api(req, pattern)? } else if req.method() == .Post { change(req, pattern)? } else { serve_media(req.param(0) ?? "")? }
+                match bucket {
+                    .Some(b) => provide { FilesInBucket(b) } { file_request(req, pattern)? },
+                    .None => provide { FilesInDb } { file_request(req, pattern)? },
+                }
             }
         } catch {
             // As in [[Cms]]'s `handle`.
@@ -150,6 +159,10 @@ pub layer FileRequests(pool: sql.pg.Pool): http.WorkerHandler
             Fault.Bad { message } => failure_page(pattern, 400, "That did not work", message),
             Fault.Forbidden { message } => failure_page(pattern, 403, "You cannot do this", message),
             Fault.Conflict { message } => failure_page(pattern, 409, "That did not work", message),
+            Fault.Unavailable { message } => {
+                std.sys.Stdio.eprintln("error: ${req.method()} $pattern: $message")
+                failure_page(pattern, 503, "Something went wrong", message)
+            }
             sql.Error.Decode if has_nul(req) => failure_page(pattern, 400, "That did not work", "Text cannot contain a NUL character"),
             err => {
                 std.sys.Stdio.eprintln("error: ${req.method()} $pattern: ${std.text.show(err)}")
@@ -160,22 +173,29 @@ pub layer FileRequests(pool: sql.pg.Pool): http.WorkerHandler
     }
 }
 
+priv fn file_request(req: http.Request, pattern: str) -> http.Response needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Fault } {
+    if pattern.starts_with("/api/") { return api(req, pattern)? }
+    if pattern.starts_with("/media/") { return serve_media(req.param(0) ?? "")? }
+    if req.method() != .Post { return admin(req, pattern)? }
+    let res = change(req, pattern)?
+    if pattern == "/admin/media/{id}" {
+        let id = req.param(0) ?? ""
+        try { forget_file(id)? } catch {
+            Fault.Unavailable { message } => std.sys.Stdio.eprintln("error: file $id is deleted but its bytes are still in the bucket: $message"),
+            _ => ?,
+        }
+    }
+    res
+}
+
 /// `GET /media/{id}` and `/media/{id}/{filename}`. Files never change, so browsers keep them.
-pub fn serve_media(id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
-    let .Some(file) = sql"SELECT m.content_type, m.filename, length(b.bytes)::bigint AS size FROM media m JOIN media_bytes b ON b.media_id = m.id WHERE m.id = $id".query_opt<FileRow>()? else {
+pub fn serve_media(id: str) -> http.Response needs { sql.Db, Files } fails { sql.Error, Fault } {
+    let .Some(file) = sql"SELECT content_type, filename, size FROM media WHERE id = $id".query_opt<FileRow>()? else {
         return http.Response.text(404, "Not found")
     }
-    let body = std.bytes.Bytes.with_capacity(file.size.to_u64())
-    loop (from: i64 = 1) {
-        if from > file.size { break }
-        let .Some(part) = sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar_opt<Vec<u8>>()? else {
-            return http.Response.text(404, "Not found")
-        }
-        body.push_bytes(part)
-        continue(from + READ_SLICE)
-    }
+    let .Some(bytes) = load_file(id)? else { return http.Response.text(404, "Not found") }
     let FileRow { content_type, filename, .. } = move file
-    let res = http.Response.bytes(200, std.bytes.Bytes.into_vec(move body)).with_content_type(content_type)
+    let res = http.Response.bytes(200, bytes).with_content_type(content_type)
         .with_header("Cache-Control", "public, max-age=31536000, immutable")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Security-Policy", "default-src 'none'; sandbox")

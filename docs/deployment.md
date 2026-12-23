@@ -22,6 +22,7 @@ The defaults in `compose.yaml` suit a machine of your own. Before anyone else ca
 | `SITEGORE_CMS_URL`, `SITEGORE_SITE_URL` | The addresses browsers use for the CMS and the site, when not localhost. |
 | `SITEGORE_DEMO` | `true` (the default here) for demo content. |
 | `SITEGORE_WORKERS` | How many CMS worker processes answer requests. 4 by default. See [Workers](#workers). |
+| `SITEGORE_MEDIA_STORE` and `AWS_*` | Where uploaded files go. Unset keeps them in PostgreSQL. See [Media storage](#media-storage). |
 
 Content, including uploaded media, lives in the `postgres_data` volume. `docker compose down -v` deletes it. Back it up with `docker compose exec postgres pg_dump -U sitegore sitegore`.
 
@@ -48,6 +49,35 @@ Only worker 0 publishes and unpublishes on schedule and sends webhooks, so they 
 Each worker answers requests on one thread, and stores and reads media files on two more, so a 10 MB upload or download does not hold up the requests it answers meanwhile. Writing a 10 MB file to PostgreSQL takes about 150 ms, and reading one about 50 ms; on the request thread, every other request on that worker waited that long. The file threads share the worker's 4 database connections. Handing requests to them uses Blood's slightly slower server loop, which costs about 2% of cached read throughput at 4 workers.
 
 More workers than CPU cores gain nothing. Set `SITEGORE_WORKERS=1` on a machine with one core.
+
+### Media storage
+
+Uploaded images and PDFs stay in PostgreSQL unless `SITEGORE_MEDIA_STORE` names a bucket. That default needs no setup, and a database backup holds the files too. A bucket keeps the database small, and backups of it fast, once there are many files. The `media` table keeps every file's name, size and SHA-256 either way, and the CMS still serves files itself at `/media/{id}`, so the bucket can stay private.
+
+| Setting | What it is |
+| --- | --- |
+| `SITEGORE_MEDIA_STORE` | `s3://bucket` or `s3://bucket/prefix`. Unset or empty: PostgreSQL. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The bucket's key. Needed with a bucket. |
+| `AWS_REGION` | `us-east-1` when unset. Cloudflare R2 and Railway use `auto`. |
+| `AWS_ENDPOINT` | For stores other than AWS, such as `https://<account>.r2.cloudflarestorage.com`. Unset: AWS. |
+| `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` | `true` when the endpoint already names the bucket, as Railway's does. Otherwise requests name the bucket in the path. |
+
+These are the settings BaddieCore reads, with the same meanings. On start the CMS logs where it keeps files and asks the bucket for a file that is not there; when the bucket refuses, the log says why, for example a wrong key or a bucket that does not exist. The CMS still starts, and uploads and file downloads answer `503` with the reason until the settings are right.
+
+**Moving existing files into a bucket.** Set the variables and restart. Worker 0 then moves the files still in PostgreSQL into the bucket, 20 every 5 seconds, and logs `SiteGore moved 20 files from PostgreSQL into the media bucket; 180 to go`. It reads each file back from the bucket and deletes it from PostgreSQL only when the bytes match, so a wrong endpoint or a full bucket loses nothing; such a file stays and is tried again. Files not moved yet are served from PostgreSQL meanwhile. Moving back is an export with files from the bucket installation and an import into one without a bucket, from **Connected site → Export and import** or `/api/export` and `/api/import`. Exports carry the files' bytes from wherever they are.
+
+**Back up the bucket separately**, for example with the provider's versioning or replication: a database backup then holds the files' details but not their bytes. Files never change after upload, so a deleted file is the only thing to lose.
+
+On Railway, add a bucket to the project (**New → Bucket**, or `const media = bucket("media")` in `.railway/railway.ts`) and give the `sitegore` service:
+
+```ts
+SITEGORE_MEDIA_STORE: "s3://${{media.BUCKET}}",
+AWS_ENDPOINT: "https://${{media.BUCKET}}.t3.storageapi.dev",
+AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "true",
+AWS_REGION: ref(media, "REGION"),
+AWS_ACCESS_KEY_ID: ref(media, "ACCESS_KEY_ID"),
+AWS_SECRET_ACCESS_KEY: ref(media, "SECRET_ACCESS_KEY"),
+```
 
 ## Deploy to Railway
 

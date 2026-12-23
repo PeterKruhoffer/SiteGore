@@ -13,7 +13,7 @@ test "a scheduled page goes live at its time and offline at its expiry" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -43,7 +43,7 @@ test "a schedule whose whole time online passed while the server was down never 
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -68,7 +68,7 @@ test "an expiry that came before a scheduled revision does not take that revisio
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -97,7 +97,7 @@ test "a revision scheduled inside the online period keeps the expiry" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -121,7 +121,7 @@ test "an approval publishes exactly what was submitted and refuses a page change
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -157,7 +157,7 @@ test "an approved review with a passed time goes live at once" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -179,7 +179,7 @@ test "events name every path that changed, sorted" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -219,7 +219,7 @@ test "a new alt text does not block approval, a changed image does" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -264,7 +264,7 @@ test "schedules refuse paths live elsewhere and times too far ahead, and unpubli
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -299,7 +299,7 @@ test "a schedule fails when another draft took its path after it was made" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {

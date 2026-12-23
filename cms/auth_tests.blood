@@ -5,7 +5,7 @@ test "preview tokens read one page until they expire, and refuse any change" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -40,7 +40,7 @@ test "deliveries are signed over the timestamp and body, and retried with growin
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -85,7 +85,7 @@ test "repeated wrong passwords lock the username for ten minutes" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -112,7 +112,7 @@ test "changing or resetting a password ends the member's other sessions" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -156,7 +156,7 @@ test "files are served so a browser never runs them" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -180,7 +180,7 @@ test "large files come back byte for byte across read slices" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
