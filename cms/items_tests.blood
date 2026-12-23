@@ -9,10 +9,10 @@ fn refers_to(field: str, id: str) -> std.json.Value {
 
 /// A person who may name a friend, and a profile template whose pages name a person.
 fn person_types() needs { sql.Db } fails { sql.Error, Fault } {
-    save_item_type(ItemType { id: "person", name: "Person", fields: [
+    save_item_type(boss(), ItemType { id: "person", name: "Person", fields: [
         Field { name: "friend", label: "Friend", kind: .Item, item_types: ["person"] },
     ] })?
-    save_template(Template { id: "profile", name: "Profile", fields: [
+    save_template(boss(), Template { id: "profile", name: "Profile", fields: [
         Field { name: "person", label: "Person", kind: .Item, item_types: ["person"] },
     ] })?
 }
@@ -159,6 +159,21 @@ test "editors reach only the paths they were given" {
                 assert del
                 let item_pub = try { publish_item(ed, "nothing", 1)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert item_pub
+                // Structure, members, keys and other people's history and previews are out of reach.
+                assert try { let _ = list_members(ed)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert try { let _ = list_keys(ed)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert try { let _ = list_webhooks(ed)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert try { save_template(ed, Template { id: "mine", name: "Mine" })?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert try { delete_template(ed, "standard")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert try { let _ = page_history(ed, about.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert try { let _ = preview_token(ed, about.id, true)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                let _ = preview_token(ed, mine.id, true)?
+                let pic = add_media(ed, "p.png", b"\x89PNG\r\n\x1a\nx")?
+                describe_media(ed, pic.id, "Mine to describe", "")?
+                let used = load_page(boss(), about.id)?
+                used.seo.image = .Some(pic.id.clone())
+                let _ = save_page(boss(), move used)?
+                assert try { describe_media(ed, pic.id, "Not any more", "")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
             }
         }
     }
@@ -184,11 +199,11 @@ test "deletes refuse while something still uses the page, item or definition" {
                 let p = profile("/ann", a.id)?
                 let used_item = try { delete_item(boss(), a.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert used_item
-                let used_template = try { delete_template("profile")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                let used_template = try { delete_template(boss(), "profile")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert used_template
-                let used_type = try { delete_item_type("person")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                let used_type = try { delete_item_type(boss(), "person")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert used_type
-                let used_component = try { delete_component_type("hero")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                let used_component = try { delete_component_type(boss(), "hero")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert used_component
                 // A page that another page links to stays.
                 let link = load_page(boss(), child.id)?

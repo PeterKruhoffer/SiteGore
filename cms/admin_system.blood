@@ -1,7 +1,7 @@
 /// Members, the connected site and the signed-in member's own account.
 namespace sitegore
 
-fn account_screen(ctx: Ctx) -> http.Response {
+fn account_screen(ctx: Ctx, origin: str, fresh: Option<Secret>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let a = ctx.actor
     let reach = if a.role == .Editor { if a.paths.len() == 0 { "You have no pages to edit yet." } else { "You can edit pages at and below ${std.text.join(a.paths, ", ")}, and submit them for review." } }
         else if a.role == .Reviewer { "You can edit, review and publish every page." } else { "You can do everything, including managing members and structure." }
@@ -11,10 +11,42 @@ fn account_screen(ctx: Ctx) -> http.Response {
         <label class="field"><span>Current password</span><input type="password" name="current" autocomplete="current-password" required></label>
         <label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. You are signed out everywhere else.</small></label>
         <button class="primary">Change password</button></form>
+        ${agents_box(ctx, origin, fresh)?}
         """)
 }
 
+/// Personal tokens for AI agents and scripts, and the agents that are connected.
+priv fn agents_box(ctx: Ctx, origin: str, fresh: Option<Secret>) -> kit.html.Html needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let shown = match fresh {
+        .Some(s) => kit.html"<div class=\"banner secret\" role=\"status\"><p><b>${s.title}</b> Copy it now. It is not shown again.</p><code data-copy>${s.value}</code></div>",
+        .None => kit.html.none(),
+    }
+    let rows: Vec<kit.html.Html> = []
+    for g in list_agents(ctx.actor)? {
+        let used = match g.last_used_at { .Some(at) => kit.html"last used ${when_html(at)}", .None => kit.html"never used" }
+        let who = if g.member_id == ctx.actor.id { "" } else { " for ${g.member_id}" }
+        let can = if g.can_write { "reads and writes drafts" } else { "reads only" }
+        rows.push(kit.html"<li class=\"line\"><div><b>${g.name}</b><span class=\"path\">$can$who, until ${when_html(g.expires_at)}</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/account\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${g.id}\"><button name=\"do\" value=\"revoke-agent\" class=\"quiet danger\" data-confirm=\"Disconnect ${g.name}?\">Disconnect</button></form></li>")
+    }
+    kit.html"""
+        <section class="box"><h2>AI agents</h2>$shown<p class="hint">An agent such as Claude or ChatGPT connects to <code>$origin/mcp</code> and acts as you: it reads and edits the drafts you may edit and submits them for review. It never publishes or deletes. Apps that sign in through the browser ask you here; for scripts and other apps, make a token and send it as <code>Authorization: Bearer</code>.</p>
+        <ul class="lines">$rows</ul>
+        <form class="inline-form" method="post" action="/admin/account">${token(ctx)}<label class="field"><span>Agent or script</span><input name="name" required maxlength="100"></label>
+        <label class="field"><span>It may</span><select name="access"><option value="write">Read and edit drafts</option><option value="read">Only read</option></select></label>
+        <label class="field short"><span>Days</span><input name="days" type="number" min="1" max="$AGENT_MAX_DAYS" value="30"></label><button name="do" value="create-agent">Make token</button></form>
+        <p class="hint">Only read suits an agent that reads text from people you don't know, because such text can try to steer it. Changing your password disconnects every agent.</p></section>
+        """
+}
+
 fn account_action(ctx: Ctx, req: http.Request, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if f.get("do") == "create-agent" {
+        let made = create_agent_token(ctx.actor, f.get("name"), f.get("access") == "write", std.num.parse_i64(f.get("days")) ?? 30)?
+        return account_screen(ctx, origin_of(req), .Some(Secret { title: "The token for ${f.get("name").trim()}.", value: made }))?.with_header("Cache-Control", "no-store")
+    }
+    if f.get("do") == "revoke-agent" {
+        revoke_agent(ctx.actor, f.get("id"))?
+        return redirect("/admin/account?done=deleted")
+    }
     let session = change_password(ctx.actor, f.get("current"), f.get("password"))?
     redirect("/admin/account?done=password").with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
 }
@@ -35,7 +67,7 @@ priv fn paths_input(paths: Vec<str>) -> kit.html.Html {
 
 fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let rows: Vec<kit.html.Html> = []
-    for m in list_members()? {
+    for m in list_members(ctx.actor)? {
         let paths = std.json.decode<Vec<str>>(m.paths) ?? []
         let reach = if m.role == "editor" { if paths.len() == 0 { "No paths yet" } else { std.text.join(paths, ", ") } } else { "" }
         rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a><span class=\"chip\">${m.role}</span><span class=\"meta\">$reach</span></li>")
@@ -55,7 +87,7 @@ fn create_member_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.
 }
 
 fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let .Some(m) = list_members()?.find({ m => m.id == id }) else { fail .Missing }
+    let .Some(m) = list_members(ctx.actor)?.find({ m => m.id == id }) else { fail .Missing }
     let paths = std.json.decode<Vec<str>>(m.paths) ?? []
     let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
     screen(ctx, m.name, "/admin/members", false, kit.html"""
@@ -90,13 +122,14 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
         .None => kit.html.none(),
     }
     let keys: Vec<kit.html.Html> = []
-    for k in list_keys()? {
+    for k in list_keys(ctx.actor)? {
         let used = match k.last_used_at { .Some(at) => kit.html"last used ${when_html(at)}", .None => kit.html"never used" }
-        keys.push(kit.html"<li class=\"line\"><div><b>${k.name}</b><span class=\"path\">…${k.hint}</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${k.id}\"><button name=\"do\" value=\"delete-key\" class=\"quiet danger\" data-confirm=\"Delete the key for ${k.name}? The site stops getting content at once.\">Delete</button></form></li>")
+        let does = if k.scope == "components" { "registers component types" } else { "reads content" }
+        keys.push(kit.html"<li class=\"line\"><div><b>${k.name}</b><span class=\"path\">…${k.hint}, $does</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${k.id}\"><button name=\"do\" value=\"delete-key\" class=\"quiet danger\" data-confirm=\"Delete the key for ${k.name}? The site stops getting content at once.\">Delete</button></form></li>")
     }
-    let hooks = [kit.html"<li class=\"line\"><b class=\"wrap\">${w.url}</b><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${w.id}\"><button name=\"do\" value=\"delete-webhook\" class=\"quiet danger\" data-confirm=\"Delete this webhook?\">Delete</button></form></li>" for w in list_webhooks()?]
+    let hooks = [kit.html"<li class=\"line\"><b class=\"wrap\">${w.url}</b><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${w.id}\"><button name=\"do\" value=\"delete-webhook\" class=\"quiet danger\" data-confirm=\"Delete this webhook?\">Delete</button></form></li>" for w in list_webhooks(ctx.actor)?]
     let sent: Vec<kit.html.Html> = []
-    for d in list_deliveries()? {
+    for d in list_deliveries(ctx.actor)? {
         let state = match d.delivered_at {
             .Some(at) => kit.html"<span class=\"chip live\">Delivered</span><span class=\"meta\">${when_html(at)}</span>",
             .None => if d.next_at is .Some(next) { kit.html"<span class=\"chip timed\">Waiting</span><span class=\"meta\">Attempt ${d.attempts}. ${d.error} ${when_html(next)}</span>" }
@@ -111,7 +144,8 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
         <section class="box"><h2>Preview</h2><form method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Your site's preview page</span><input name="preview_url" type="url" value="${setting("preview_url")?}" placeholder="https://www.example.com/preview"></label>
         <p class="hint">SiteGore opens it with ?token=…&amp;slug=… and your site asks for the draft with that token.</p><button name="do" value="preview">Save</button></form></section>
         <section class="box"><h2>API keys</h2><p class="hint">A site sends its key to read published content: <code>GET /api/headless/content?slug=/about</code> with <code>Authorization: Bearer</code> and the key.</p><ul class="lines">$keys</ul>
-        <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Site or app</span><input name="name" required></label><button name="do" value="create-key">Create key</button></form></section>
+        <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Site or app</span><input name="name" required></label><label class="field"><span>It may</span><select name="scope"><option value="content">Read published content</option><option value="components">Only register component types</option></select></label><button name="do" value="create-key">Create key</button></form>
+        <p class="hint">A site registers its own component types with <code>PUT /api/headless/component-types/{id}</code> and a key that may only do that. You then allow them in a template's regions.</p></section>
         <section class="box"><h2>Webhooks</h2><p class="hint">SiteGore calls these addresses when something goes live or offline, so your site can refresh its cache. Every call is signed.</p><ul class="lines">$hooks</ul>
         <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Address</span><input name="url" type="url" required placeholder="https://www.example.com/hooks/sitegore"></label><button name="do" value="create-webhook">Add webhook</button></form>$log</section>
         """)
@@ -121,7 +155,7 @@ fn connect_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Cl
     let act = f.get("do")
     let id = f.get("id")
     if act == "create-key" {
-        let key = create_key(ctx.actor, f.get("name"))?
+        let key = create_key(ctx.actor, f.get("name"), if f.get("scope") == "components" { "components" } else { "content" })?
         return connect_screen(ctx, .Some(Secret { title: "The key for ${f.get("name").trim()}.", value: key }))?.with_header("Cache-Control", "no-store")
     }
     if act == "create-webhook" {

@@ -1,0 +1,191 @@
+/// What each MCP tool does, in terms of the core functions the admin uses. Results are JSON text.
+namespace sitegore
+
+@derive(std.Json)
+struct MemberView { id: str, name: str, role: str, paths: Vec<str> }
+
+@derive(std.Json)
+struct NameView { id: str, name: str }
+
+@derive(std.Json)
+struct PageView {
+    id: str, path: str, title: str, template_id: str, revision: i64, published_revision: Option<i64>,
+    live_path: Option<str>, review: Option<str>, publish_at: Option<i64>, unpublish_at: Option<i64>,
+}
+
+@derive(std.Json)
+struct SiteView { member: MemberView, can_write: bool, preview_url: str, templates: Vec<NameView>, pages: Vec<PageView> }
+
+@derive(std.Json)
+struct LiveView { path: str, title: str, revision: i64, published_at: i64, unpublish_at: Option<i64> }
+
+@derive(std.Json)
+struct ReviewView { status: str, revision: i64, submitted_by: str, feedback: str }
+
+@derive(std.Json)
+struct ScheduleView { revision: i64, publish_at: i64, unpublish_at: Option<i64>, error: str }
+
+@derive(std.Json)
+struct PageDetail { page: Page, live: Option<LiveView>, review: Option<ReviewView>, schedule: Option<ScheduleView>, problems: Vec<str> }
+
+@derive(std.Json)
+struct Found { kind: str, id: str, title: str, path: str }
+
+@derive(std.Json)
+struct HistoryView { event: str, revision: i64, title: str, path: str, by: str, at: i64, note: str }
+
+@derive(std.Json)
+struct ItemView { id: str, type_id: str, name: str, revision: i64, published_revision: Option<i64> }
+
+@derive(std.Json)
+struct SchemaView { component_types: Vec<ComponentType>, templates: Vec<Template>, item_types: Vec<ItemType> }
+
+@derive(std.Json)
+struct PreviewView { token: str, url: Option<str>, expires_in: i64 }
+
+@derive(std.Json)
+struct Done { done: str }
+
+fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let actor = agent.actor
+    if name == "get_site" {
+        let pages = [PageView {
+            id: r.id.clone(), path: r.slug.clone(), title: r.title.clone(), template_id: r.template_id.clone(), revision: r.revision,
+            published_revision: r.published_revision, live_path: r.live_slug.clone(), review: r.review.clone(), publish_at: r.publish_at, unpublish_at: r.unpublish_at,
+        } for r in list_pages(actor)?]
+        return std.json.encode<SiteView>(SiteView {
+            member: MemberView { id: actor.id.clone(), name: actor.name.clone(), role: actor.role.id().clone(), paths: actor.paths.clone() },
+            can_write: agent.write, preview_url: setting("preview_url")?,
+            templates: [NameView { id: t.id.clone(), name: t.name.clone() } for t in known()?.templates], pages,
+        })
+    }
+    if name == "get_page" { return std.json.encode<PageDetail>(page_detail(actor, page_id_of(args)?)?) }
+    if name == "search" { return std.json.encode<Vec<Found>>(search(actor, text_of(args, "query"), args)?) }
+    if name == "get_schema" {
+        let k = known()?
+        return std.json.encode<SchemaView>(SchemaView { component_types: k.component_types, templates: k.templates, item_types: k.item_types })
+    }
+    if name == "list_media" { return std.json.encode<Vec<Media>>(list_media()?) }
+    if name == "get_history" {
+        let rows = page_history(actor, text_of(args, "page_id"))?
+        return std.json.encode<Vec<HistoryView>>([HistoryView { event: h.event.clone(), revision: h.revision, title: h.title.clone(), path: h.slug.clone(), by: h.by_member.clone(), at: h.at, note: h.note.clone() } for h in rows])
+    }
+    if name == "list_items" {
+        let type_id = text_of(args, "type_id")
+        return std.json.encode<Vec<ItemView>>([ItemView { id: i.id.clone(), type_id: i.type_id.clone(), name: i.name.clone(), revision: i.revision, published_revision: i.published_revision } for i in list_items()? if type_id.len() == 0 || i.type_id == type_id])
+    }
+    if name == "get_item" { return std.json.encode<Item>(load_item(text_of(args, "id"))?) }
+    if name == "preview_link" {
+        let id = text_of(args, "page_id")
+        let page = load_page(actor, id)?
+        let token = preview_token(actor, id, false)?
+        let base = setting("preview_url")?
+        let url: Option<str> = if base.len() == 0 { .None } else {
+            let slug = ""
+            std.url.encode_component(mut slug, page.slug)
+            .Some("$base${if base.contains("?") { "&" } else { "?" }}token=$token&slug=$slug")
+        }
+        return std.json.encode<PreviewView>(PreviewView { token, url, expires_in: 3600 })
+    }
+    fail .Bad { message: "Unknown tool: $name" }
+}
+
+fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if name == "create_page" {
+        return std.json.encode<Page>(create_page(actor, text_of(args, "title"), text_of(args, "path"), text_of(args, "template_id"))?)
+    }
+    if name == "save_page" { return std.json.encode<Page>(save_page(actor, arg_as<Page>(args, "page")?)?) }
+    if name == "set_fields" {
+        let page = load_page(actor, text_of(args, "page_id"))?
+        page.revision = arg_revision(args)?
+        let changes = args.get_view("fields") ?? std.json.Value.Null
+        let component = text_of(args, "component_id")
+        if component.len() == 0 {
+            page.fields = merge_fields(page.fields, changes)
+        } else {
+            let .Some(i) = page.components.find_index({ c => c.id == component }) else { fail .Bad { message: "The page has no component $component" } }
+            page.components[i].fields = merge_fields(page.components[i].fields, changes)
+        }
+        if args.get_view("title") is .Some(_) { page.title = text_of(args, "title") }
+        return std.json.encode<Page>(save_page(actor, move page)?)
+    }
+    if name == "submit_for_review" {
+        submit_page(actor, text_of(args, "page_id"), arg_revision(args)?, arg_time(args, "publish_at"), arg_time(args, "unpublish_at"))?
+        return std.json.encode<Done>(Done { done: "Submitted. A reviewer decides whether it goes live" })
+    }
+    if name == "create_item" { return std.json.encode<Item>(create_item(actor, text_of(args, "type_id"), text_of(args, "name"))?) }
+    if name == "save_item" { return std.json.encode<Item>(save_item(actor, arg_as<Item>(args, "item")?)?) }
+    if name == "save_component_type" {
+        save_component_type(actor, arg_as<ComponentType>(args, "definition")?)?
+        return std.json.encode<Done>(Done { done: "Saved" })
+    }
+    if name == "save_template" {
+        save_template(actor, arg_as<Template>(args, "definition")?)?
+        return std.json.encode<Done>(Done { done: "Saved" })
+    }
+    if name == "save_item_type" {
+        save_item_type(actor, arg_as<ItemType>(args, "definition")?)?
+        return std.json.encode<Done>(Done { done: "Saved" })
+    }
+    fail .Bad { message: "Unknown tool: $name" }
+}
+
+priv fn page_id_of(args: std.json.Value) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    let id = text_of(args, "id")
+    if id.len() > 0 { return id }
+    let path = text_of(args, "path")
+    let .Some(found) = sql"SELECT id FROM pages WHERE slug = $path".scalar_opt<str>()? else { fail .Missing }
+    found
+}
+
+fn page_detail(actor: Actor, id: str) -> PageDetail needs { sql.Db } fails { sql.Error, Fault } {
+    let page = load_page(actor, id)?
+    let live: Option<LiveView> = match live_page(id)? {
+        .Some(l) => Option.Some(LiveView { path: l.slug.clone(), title: l.title.clone(), revision: l.revision, published_at: l.published_at, unpublish_at: l.unpublish_at }),
+        .None => .None,
+    }
+    let review: Option<ReviewView> = match review_of(id)? {
+        .Some(r) => Option.Some(ReviewView { status: r.status.clone(), revision: r.revision, submitted_by: r.submitted_by.clone(), feedback: r.feedback.clone() }),
+        .None => .None,
+    }
+    let schedule: Option<ScheduleView> = match schedule_of(id)? {
+        .Some(s) => Option.Some(ScheduleView { revision: s.revision, publish_at: s.publish_at, unpublish_at: s.unpublish_at, error: s.error.clone() }),
+        .None => .None,
+    }
+    let problems = [if p.at.len() > 0 { "${p.message} (component ${p.at})" } else { p.message.clone() } for p in check_page(page, known()?)]
+    PageDetail { page, live, review, schedule, problems }
+}
+
+priv fn search(actor: Actor, query: str, args: std.json.Value) -> Vec<Found> needs { sql.Db } fails { sql.Error, Fault } {
+    let words = query.trim()
+    if words.len() == 0 { fail .Bad { message: "Say what to look for" } }
+    let limit = std.num.min(std.num.max(arg_time(args, "limit") ?? 20, 1), 50).to_u64()
+    let out: Vec<Found> = []
+    for r in sql"SELECT id, slug AS value FROM pages WHERE strpos(lower(doc), lower($words)) > 0 ORDER BY slug".query_as<IdPair>()? {
+        if out.len() >= limit { break }
+        if !actor.can_edit(r.value) { continue }
+        let title = sql"SELECT title FROM pages WHERE id = ${r.id}".scalar<str>()?
+        out.push(Found { kind: "page", id: r.id.clone(), title, path: r.value.clone() })
+    }
+    for r in sql"SELECT id, name AS value FROM items WHERE strpos(lower(doc), lower($words)) > 0 ORDER BY lower(name)".query_as<IdPair>()? {
+        if out.len() >= limit { break }
+        out.push(Found { kind: "item", id: r.id.clone(), title: r.value.clone(), path: "" })
+    }
+    out
+}
+
+/// `base` with the members of `changes` set, and those set to null removed.
+fn merge_fields(base: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if changes.get_view(keys[i]) is .None { out.push(keys[i], values[i].clone()) }
+        }
+    }
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !values[i].is_null() { out.push(keys[i], values[i].clone()) }
+        }
+    }
+    out.finish()
+}

@@ -156,7 +156,7 @@ priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known) -> 
 fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let act = f.get("do")
     if act == "delete" {
-        delete_component_type(id)?
+        delete_component_type(ctx.actor, id)?
         return redirect("/admin/structure?done=deleted")
     }
     let k = known()?
@@ -167,7 +167,7 @@ fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sq
         return show_component_type(ctx, id, def, k)
     }
     def.id = definition_id(id, f, { made => k.component_type(made) is .Some(_) })?
-    save_component_type(def)?
+    save_component_type(ctx.actor, def)?
     redirect("/admin/structure/component/${def.id}?done=saved")
 }
 
@@ -185,7 +185,7 @@ priv fn show_item_type(ctx: Ctx, id: str, def: ItemType, k: Known) -> http.Respo
 fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let act = f.get("do")
     if act == "delete" {
-        delete_item_type(id)?
+        delete_item_type(ctx.actor, id)?
         return redirect("/admin/structure?done=deleted")
     }
     let k = known()?
@@ -195,7 +195,7 @@ fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db 
         return show_item_type(ctx, id, def, k)
     }
     def.id = definition_id(id, f, { made => k.item_type(made) is .Some(_) })?
-    save_item_type(def)?
+    save_item_type(ctx.actor, def)?
     redirect("/admin/structure/item/${def.id}?done=saved")
 }
 
@@ -227,7 +227,7 @@ priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known) -> http.Respon
 fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let act = f.get("do")
     if act == "delete" {
-        delete_template(id)?
+        delete_template(ctx.actor, id)?
         return redirect("/admin/structure?done=deleted")
     }
     let k = known()?
@@ -246,6 +246,6 @@ fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db }
         return show_template(ctx, id, def, k)
     }
     def.id = definition_id(id, f, { made => k.template(made) is .Some(_) })?
-    save_template(def)?
+    save_template(ctx.actor, def)?
     redirect("/admin/structure/template/${def.id}?done=saved")
 }

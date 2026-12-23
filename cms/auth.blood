@@ -98,7 +98,8 @@ pub fn ensure_admin(password: str) -> bool needs { sql.Db, std.sys.Clock, std.sy
     true
 }
 
-pub fn list_members() -> Vec<MemberRow> needs { sql.Db } fails { sql.Error } {
+pub fn list_members(actor: Actor) -> Vec<MemberRow> needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     sql"SELECT id, name, role, paths, created_at FROM members ORDER BY lower(name)".query_as<MemberRow>()?
 }
 
@@ -140,20 +141,23 @@ priv fn keep_an_admin() -> () needs { sql.Db } fails { sql.Error, Fault } {
     if sql"SELECT count(*) FROM members WHERE role = 'admin'".scalar<i64>()? == 0 { fail .Conflict { message: "At least one administrator must remain" } }
 }
 
-/// Sets a member's password and ends all their sessions.
+/// Sets a member's password, ends all their sessions and disconnects their agents.
 pub fn reset_password(actor: Actor, id: str, password: str) -> () needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
     need_admin(actor)?
     let hashed = new_password(password)?
     if sql"UPDATE members SET password = $hashed WHERE id = $id".exec()? == 0 { fail .Missing }
     let _ = sql"DELETE FROM sessions WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM agent_tokens WHERE member_id = $id".exec()?
 }
 
-/// Changes the actor's own password, ends their other sessions and returns a new session token.
+/// Changes the actor's own password, ends their other sessions, disconnects their agents and
+/// returns a new session token.
 pub fn change_password(actor: Actor, current: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let stored = sql"SELECT password FROM members WHERE id = ${actor.id}".scalar<str>()?
     if !password_matches(stored, current) { fail .Bad { message: "Your current password is wrong" } }
     let hashed = new_password(password)?
     let _ = sql"UPDATE members SET password = $hashed WHERE id = ${actor.id}".exec()?
     let _ = sql"DELETE FROM sessions WHERE member_id = ${actor.id}".exec()?
+    let _ = sql"DELETE FROM agent_tokens WHERE member_id = ${actor.id}".exec()?
     start_session(actor.id)?
 }
