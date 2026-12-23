@@ -102,6 +102,10 @@ priv fn page_from_form(page: Page, f: Form, k: Known) -> Page fails { Fault } {
         let .Some(old) = page.components.find({ c => c.id == id }) else { continue }
         let slot = f.get("slot.$id")
         if slot.len() > 0 { old.slot = slot }
+        if f.has("parent.$id") {
+            let parent = f.get("parent.$id")
+            old.parent = if parent.len() > 0 { .Some(parent) } else { .None }
+        }
         if k.component_type(old.type_id) is .Some(def) { old.fields = f.values(def.fields, "c.$id.")? }
         components.push(old)
     }
@@ -184,21 +188,36 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     redirect("$to?done=saved")
 }
 
+/// Where a new or moved component goes: a region of the template, or of component `parent`.
+priv fn region_for(page: Page, k: Known, name: str, parent: str) -> Region fails { Fault } {
+    if parent.len() == 0 {
+        let .Some(template) = k.template(page.template_id) else { fail .Bad { message: "The page's template no longer exists" } }
+        let .Some(r) = template.regions.find({ r => r.name == name }) else { fail .Bad { message: "The template has no region called $name" } }
+        return r
+    }
+    let .Some(outer) = page.components.find({ c => c.id == parent }) else { fail .Bad { message: "That component is gone. Reload the page" } }
+    let .Some(def) = k.component_type(outer.type_id) else { fail .Bad { message: "That component's type no longer exists" } }
+    let .Some(r) = def.regions.find({ r => r.name == name }) else { fail .Bad { message: "${def.name} has no region called $name" } }
+    if (nesting_depth(page.components, parent) ?? MAX_NESTING) >= MAX_NESTING { fail .Bad { message: "Components nest at most $MAX_NESTING levels deep" } }
+    r
+}
+
 /// Applies a component button to `page`. Returns the anchor of the component to show, or "" when
 /// the button is not about components.
 priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) -> str needs { std.sys.Random } fails { Fault } {
     let target: str = if parts.len() > 1 { parts[1].clone() } else { "" }
     if verb == "add" {
-        // add:<region>:<component type>
+        // add:<region>:<component type>, with :<parent> after it for a region inside a component.
         if parts.len() < 3 { fail .Bad { message: "Choose a component to add" } }
-        let .Some(template) = k.template(page.template_id) else { fail .Bad { message: "The page's template no longer exists" } }
-        let .Some(place) = template.regions.find({ r => r.name == target }) else { fail .Bad { message: "The template has no region called $target" } }
+        let parent: str = if parts.len() > 3 { parts[3].clone() } else { "" }
+        let place = region_for(page, k, target, parent)?
         let count: u64 = 0
-        for c in page.components { if c.slot == target { count += 1 } }
+        let within: Option<str> = if parent.len() > 0 { .Some(parent.clone()) } else { .None }
+        for c in page.components { if c.slot == target && c.parent == within { count += 1 } }
         if count >= place.max_components { fail .Bad { message: "$target is full: it holds at most ${place.max_components} components" } }
         if !place.allowed_component_types.contains(parts[2]) { fail .Bad { message: "That component is not allowed in $target" } }
         let id = random_hex(6)
-        page.components.push(Component { id: id.clone(), type_id: parts[2].clone(), slot: target, fields: empty_fields() })
+        page.components.push(Component { id: id.clone(), type_id: parts[2].clone(), slot: target, parent: within, fields: empty_fields() })
         return "c-$id"
     }
     if verb.starts_with("entry-") {
@@ -214,31 +233,46 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
         }
         return "main"
     }
-    if verb != "remove" && verb != "copy" && verb != "up" && verb != "down" && verb != "hide" && verb != "show" { return "" }
+    if verb != "remove" && verb != "copy" && verb != "up" && verb != "down" && verb != "hide" && verb != "show" && verb != "move" { return "" }
     let .Some(at) = page.components.find_index({ c => c.id == target }) else { fail .Bad { message: "That component is gone. Reload the page" } }
+    // The form has already put a dragged component where it was dropped.
+    if verb == "move" { return "c-$target" }
+    let inside = inside_of(page.components, target)
     if verb == "remove" {
-        let _ = try page.components.remove(at)
-        return "main"
+        let outer = page.components[at].parent.clone()
+        page.components.retain({ c => c.id != target && !inside.contains(c.id) })
+        return match outer { .Some(p) => "c-$p", .None => "main" }
     }
     if verb == "copy" {
-        let copy = page.components[at].clone()
-        copy.id = random_hex(6)
-        let anchor = "c-${copy.id}"
-        page.components.push(copy)
-        let i = page.components.len() - 1
-        while i > at + 1 {
-            page.components.swap(i, i - 1)
-            i -= 1
+        // The copy and everything inside it get new IDs and go right after the original.
+        let ids: Map<str, str> = Map.new<str, str>()
+        ids.insert(target.clone(), random_hex(6))
+        for id in inside { ids.insert(id.clone(), random_hex(6)) }
+        let copies: Vec<Component> = []
+        let last = at
+        for i in 0..page.components.len() {
+            let c = page.components[i].clone()
+            let .Some(fresh) = ids.get_cloned(c.id) else { continue }
+            last = i
+            c.id = fresh
+            if c.parent is .Some(p) { if ids.get_cloned(p) is .Some(q) { c.parent = .Some(q) } }
+            copies.push(c)
         }
+        let anchor = "c-${ids.get_cloned(target) ?? ""}"
+        let tail = page.components.slice(last + 1, page.components.len())
+        page.components.truncate(last + 1)
+        for c in move copies { page.components.push(c) }
+        for c in move tail { page.components.push(c) }
         return anchor
     }
     if verb == "hide" || verb == "show" { page.components[at].hidden = verb == "hide" }
     let slot = page.components[at].slot.clone()
+    let parent = page.components[at].parent.clone()
     if verb == "up" {
         let i = at
         while i > 0 {
             i -= 1
-            if page.components[i].slot == slot {
+            if page.components[i].slot == slot && page.components[i].parent == parent {
                 page.components.swap(at, i)
                 break
             }
@@ -246,7 +280,7 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
     }
     if verb == "down" {
         for i in (at + 1)..page.components.len() {
-            if page.components[i].slot == slot {
+            if page.components[i].slot == slot && page.components[i].parent == parent {
                 page.components.swap(at, i)
                 break
             }
@@ -273,46 +307,102 @@ fn open_preview(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Cloc
     redirect(url)
 }
 
-priv fn component_card(c: Component, def: Option<ComponentType>, ch: Choices, problems: Vec<Problem>) -> kit.html.Html {
-    let name = match def { .Some(d) => d.name, .None => "Unknown component" }
-    let title = ""
-    if def is .Some(d) {
-        title = text_of(c.fields, "title").trim()
-        for field in d.fields {
-            if title.len() > 0 { break }
-            if field.kind == .Text { title = text_of(c.fields, field.name).trim() }
-            if field.kind == .Richtext || field.kind == .Textarea { title = kit.rich_text_plain(text_of(c.fields, field.name)) }
-        }
+/// What the outline of a page's components is drawn from.
+priv struct Outline { page: Page, k: Known, ch: Choices, problems: Vec<Problem> }
+
+/// A line that tells components of one type apart: the title, or the first text.
+priv fn excerpt_of(c: Component, def: Option<ComponentType>) -> str {
+    let .Some(d) = def else { return "" }
+    let title = text_of(c.fields, "title").trim()
+    for field in d.fields {
+        if title.len() > 0 { break }
+        if field.kind == .Text { title = text_of(c.fields, field.name).trim() }
+        if field.kind == .Richtext || field.kind == .Textarea { title = kit.rich_text_plain(text_of(c.fields, field.name)) }
     }
-    let wrong = problems.any({ p => p.at == c.id })
-    let body = match def { .Some(d) => inputs(d.fields, c.fields, "c.${c.id}.", ch), .None => kit.html"<p>Its type was deleted. Remove it before publishing.</p>" }
+    title
+}
+
+priv fn type_name(k: Known, c: Component) -> str {
+    match k.component_type(c.type_id) { .Some(d) => d.name, .None => "Unknown component" }
+}
+
+/// The components `c` is inside, outermost first.
+priv fn ancestors(page: Page, c: Component) -> Vec<Component> {
+    let out: Vec<Component> = []
+    let parent = c.parent.clone()
+    while parent is .Some(p) {
+        if out.len() >= page.components.len() { break }
+        let .Some(outer) = page.components.find({ x => x.id == p }) else { break }
+        parent = outer.parent.clone()
+        out.push(outer)
+    }
+    out.reverse()
+    out
+}
+
+priv fn component_card(o: Outline, c: Component, def: Option<ComponentType>) -> kit.html.Html {
+    let name = match def { .Some(d) => d.name.clone(), .None => "Unknown component" }
+    let title = excerpt_of(c, def)
+    let wrong = o.problems.any({ p => p.at == c.id })
+    let body = match def { .Some(d) => inputs(d.fields, c.fields, "c.${c.id}.", o.ch), .None => kit.html"<p>Its type was deleted. Remove it before publishing.</p>" }
     let eye = if c.hidden { kit.html"<button name=\"do\" value=\"show:${c.id}\" class=\"quiet\">${icon("eye")}Show on the site</button>" }
         else { kit.html"<button name=\"do\" value=\"hide:${c.id}\" class=\"quiet\">${icon("hidden")}Hide</button>" }
+    let outer = ancestors(o.page, c)
+    let path = if outer.len() == 0 { kit.html.none() } else {
+        let steps = [kit.html"<button type=\"button\" class=\"link\" data-go=\"${a.id}\" data-up>${type_name(o.k, a)}</button><span aria-hidden=\"true\">›</span>" for a in outer]
+        kit.html"<nav class=\"path-bar\" aria-label=\"Inside\">$steps<b>$name</b></nav>"
+    }
+    let has_regions = match def { .Some(d) => d.regions.len() > 0, .None => false }
+    let note = kit.html.when(has_regions, kit.html"<p class=\"hint\">Remove, Duplicate and Hide include everything inside it.</p>")
     kit.html"""
         <details class="component${if c.hidden { " is-hidden" } else { "" }}" id="c-${c.id}" data-component="${c.id}" data-type="${c.type_id}">
         <summary><span class="grip" data-grip title="Drag to move">${icon("drag")}</span><b>$name</b><span class="excerpt">$title</span>${kit.html.when(c.hidden, kit.html"<span class=\"chip draft\">Hidden</span>")}<span class="dot" title="Something is missing"${flag("hidden", !wrong)}></span></summary>
-        <input type="hidden" name="component" value="${c.id}"><input type="hidden" name="slot.${c.id}" value="${c.slot}" data-slot>
-        <div class="component-body">$body
+        <input type="hidden" name="component" value="${c.id}"><input type="hidden" name="slot.${c.id}" value="${c.slot}" data-slot><input type="hidden" name="parent.${c.id}" value="${c.parent ?? ""}" data-parent-input>
+        <div class="component-body">$path$body$note
         <div class="row tools"><button name="do" value="up:${c.id}" class="quiet" aria-label="Move up">${icon("up")}</button><button name="do" value="down:${c.id}" class="quiet" aria-label="Move down">${icon("down")}</button>
         <button name="do" value="copy:${c.id}" class="quiet">${icon("copy")}Duplicate</button>$eye<button name="do" value="remove:${c.id}" class="quiet danger">${icon("trash")}Remove</button></div></div></details>
         """
 }
 
-priv fn region_block(r: Region, page: Page, k: Known, ch: Choices, problems: Vec<Problem>, only: bool) -> kit.html.Html {
+/// A component with, below its card, the regions it holds and what is in them.
+priv fn outline_node(o: Outline, c: Component, depth: u64, mut done: Set<str>) -> kit.html.Html {
+    let _ = done.insert(c.id.clone())
+    let def = o.k.component_type(c.type_id)
+    let regions: Vec<kit.html.Html> = []
+    if def is .Some(d) { for r in d.regions { regions.push(region_block(o, r, .Some(c.clone()), depth + 1, mut done)) } }
+    let inner = kit.html.when(regions.len() > 0, kit.html"<div class=\"inside\">$regions</div>")
+    kit.html"<div class=\"node${if c.hidden { " is-hidden" } else { "" }}\" data-node=\"${c.id}\">${component_card(o, c, def)}$inner</div>"
+}
+
+/// A region of the template, or of component `parent`, on nesting level `depth`.
+priv fn region_block(o: Outline, r: Region, parent: Option<Component>, depth: u64, mut done: Set<str>) -> kit.html.Html {
+    let within: Option<str> = match parent { .Some(p) => .Some(p.id.clone()), .None => .None }
     let cards: Vec<kit.html.Html> = []
-    for c in page.components { if c.slot == r.name { cards.push(component_card(c, k.component_type(c.type_id), ch, problems)) } }
+    for c in o.page.components {
+        if c.slot == r.name && c.parent == within && !done.contains(c.id) { cards.push(outline_node(o, c, depth, mut done)) }
+    }
+    let pid = within ?? ""
     let adds: Vec<kit.html.Html> = []
     for id in r.allowed_component_types {
-        if k.component_type(id) is .Some(t) {
-            adds.push(kit.html"<button name=\"do\" value=\"add:${r.name}:$id\"><b>${t.name}</b><span>${t.description}</span></button>")
+        if o.k.component_type(id) is .Some(t) {
+            let value = if pid.len() > 0 { "add:${r.name}:$id:$pid" } else { "add:${r.name}:$id" }
+            adds.push(kit.html"<button name=\"do\" value=\"$value\"><b>${t.name}</b><span>${t.description}</span></button>")
         }
     }
     let n = cards.len()
-    let head = kit.html.when(!only || n > 0, kit.html"<h2 class=\"region-name\">${r.name}<small>$n of ${r.max_components}</small></h2>")
-    let empty = kit.html.when(n == 0, kit.html"<p class=\"empty\">Nothing here yet.</p>")
-    let menu = if adds.len() == 0 { kit.html"<p class=\"hint\">The template allows no components here. An administrator sets this under Structure.</p>" }
-        else { kit.html"<details class=\"add-menu\"><summary class=\"add\">${icon("plus")}Add component</summary><div class=\"add-list\">$adds</div></details>" }
-    kit.html"<section class=\"region\" data-region=\"${r.name}\" data-allows=\"${std.text.join(r.allowed_component_types, " ")}\" data-max=\"${r.max_components}\">$head$empty<div class=\"components\" data-components>$cards</div>$menu</section>"
+    let nested = pid.len() > 0
+    let full = n >= r.max_components
+    let head = if nested { kit.html"<p class=\"inside-name\">${r.name}<small>$n of ${r.max_components}</small></p>" }
+        else { kit.html"<h2 class=\"region-name\">${r.name}<small>$n of ${r.max_components}</small></h2>" }
+    let empty = kit.html.when(n == 0 && !nested, kit.html"<p class=\"empty\">Nothing here yet.</p>")
+    let label = if nested { "Add to ${r.name}" } else { "Add component" }
+    let menu = if depth > MAX_NESTING { kit.html"<p class=\"hint\">Nothing more fits this deep: components nest at most $MAX_NESTING levels.</p>" }
+        else if full { kit.html.none() }
+        else if adds.len() == 0 { kit.html"<p class=\"hint\">Nothing is allowed here yet. An administrator sets this under Structure.</p>" }
+        else { kit.html"<details class=\"add-menu\"><summary class=\"add\">${icon("plus")}$label</summary><div class=\"add-list\">$adds</div></details>" }
+    kit.html"""
+        <section class="region${if nested { " region--inside" } else { "" }}" data-region="${r.name}" data-parent="$pid" data-depth="$depth" data-allows="${std.text.join(r.allowed_component_types, " ")}" data-max="${r.max_components}">$head$empty<div class="components" data-components>$cards</div>$menu</section>
+        """
 }
 
 fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
@@ -327,11 +417,13 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
     let can_undo = sql"SELECT count(*) FROM undo WHERE page_id = $id".scalar<i64>()? > 0
 
     let regions: Vec<kit.html.Html> = []
-    let only = template.regions.len() == 1
-    for r in template.regions { regions.push(region_block(r, page, k, ch, problems, only)) }
-    // Components whose region is gone would otherwise vanish from the form, and so from the page.
+    let o = Outline { page: page.clone(), k: k.clone(), ch: ch.clone(), problems: problems.clone() }
+    let done = Set.new<str>()
+    for r in template.regions { regions.push(region_block(o, r, .None, 1, mut done)) }
+    // Components whose region or parent is gone would otherwise vanish from the form, and so
+    // from the page.
     for c in page.components {
-        if !template.regions.any({ r => r.name == c.slot }) { regions.push(component_card(c, k.component_type(c.type_id), ch, problems)) }
+        if !done.contains(c.id) { regions.push(outline_node(o, c, 1, mut done)) }
     }
 
     let state: Vec<kit.html.Html> = []
