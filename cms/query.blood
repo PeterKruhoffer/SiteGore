@@ -158,7 +158,7 @@ fn Query.matches(q: Query, fields: std.json.Value) -> bool {
         if is_unset(value) { return false }
         let .Some(v) = value else { return false }
         let order: Ordering = if v.is_number() {
-            let limit = std.num.parse_f64(r.value) catch { _ => return false }
+            let limit = std.num.parse_f64(r.value) catch { std.Malformed { .. } => return false }
             compare_values(v, std.json.Value.from_f64(limit))
         } else if v.is_str() { (v.as_str() ?? "").cmp(r.value) } else { return false }
         let ok = match r.op {

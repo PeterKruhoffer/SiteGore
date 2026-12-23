@@ -72,13 +72,10 @@ fn change(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.
 /// The stylesheet and scripts, read once at startup.
 pub struct Assets { files: Vec<(str, str)> }
 
-pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let files: Vec<(str, str)> = []
     for name in ["admin.css", "admin.js", "bridge.js"] {
-        files.push((name.clone(), std.sys.Fs.read_text("$dir/$name") catch {
-            std.Malformed { .. } => "",
-            e => fail e,
-        }))
+        files.push((name.clone(), std.sys.Fs.read_text("$dir/$name")?))
     }
     Assets { files }
 }

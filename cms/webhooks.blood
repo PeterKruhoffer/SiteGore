@@ -103,5 +103,9 @@ priv fn send_delivery(d: DueRow, at: i64) -> str needs { http.Client } {
             .with_timeout(http.ClientTimeout { total_ms: 10_000 })
         let res = http.Client.execute(req)?
         if res.is_ok() { "" } else { "HTTP ${res.status}" }
-    } catch { _ => "could not connect" }
+    } catch {
+        http.ClientError.Response { status, .. } => "HTTP $status",
+        http.ClientError.Request { .. } => "could not connect",
+        _ => "the request could not be built",
+    }
 }

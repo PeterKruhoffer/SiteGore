@@ -21,7 +21,7 @@ pub struct Session { actor: Actor, csrf: str }
 /// Argon2id with OWASP's parameters: 19 MiB, two passes, one lane. "" when `salt` is not usable,
 /// which matches no stored password. Failing softly matters: a trap here would stop the server.
 fn hash_password(password: str, salt: str) -> str {
-    let digest = std.crypto.argon2id(password, salt, 19456, 2, 1, 32) catch { _ => return "" }
+    let .Some(digest) = (try std.crypto.argon2id(password, salt, 19456, 2, 1, 32)).ok() else { return "" }
     std.enc.hex_str(digest)
 }
 

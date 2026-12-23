@@ -12,7 +12,7 @@ pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_00
 
 /// `n` random bytes as hex. A machine without randomness cannot run the CMS, so that traps.
 pub fn random_hex(n: u64) -> str needs { std.sys.Random } {
-    let bytes = std.sys.Random.bytes(n) catch { _ => [] }
+    let bytes = (try std.sys.Random.bytes(n)).ok() ?? []
     assert bytes.len() == n
     std.enc.hex_str(bytes)
 }

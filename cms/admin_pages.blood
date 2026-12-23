@@ -374,7 +374,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
 
 fn site_url(slug: str) -> str needs { sql.Db } fails { sql.Error } {
     let base = setting("preview_url")?
-    let u = std.url.parse(base) catch { _ => return "" }
+    let u = std.url.parse(base) catch { std.Malformed { .. } => return "" }
     "${u.origin()}$slug"
 }
 

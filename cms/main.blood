@@ -55,16 +55,22 @@ fn prepare(config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random 
 priv fn background(database_url: str) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client, std.tasks.Tasks
 } {
-    let pool = open_pool(database_url) catch { _ => return }
-    defer pool.close()
-    provide { sql.pg.Pooled(pool) } {
-        while true {
-            try {
-                due_in_transaction()?
-                let _ = deliver_due()?
-            } catch { _ => std.sys.Stdio.eprintln("error: background work failed; trying again in 5 seconds") }
-            std.tasks.sleep(std.time.seconds(5)) catch { _ => return }
+    while true {
+        try {
+            let pool = open_pool(database_url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                while true {
+                    due_in_transaction()?
+                    let _ = deliver_due()?
+                    std.tasks.sleep(std.time.seconds(5))?
+                }
+            }
+        } catch {
+            std.tasks.Cancelled => return,
+            _ => std.sys.Stdio.eprintln("error: background work failed; trying again in 5 seconds"),
         }
+        std.tasks.sleep(std.time.seconds(5)) catch { std.tasks.Cancelled => return }
     }
 }
 

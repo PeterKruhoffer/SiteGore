@@ -228,7 +228,7 @@ pub fn is_date(raw: str) -> bool {
 /// Why `raw` is not rich text the CMS accepts, or `.None`.
 pub fn rich_problem(raw: str) -> Option<str> {
     if !raw.starts_with("{") { return .None }
-    let doc = std.json.Value.parse(raw) catch { _ => return .Some("is not valid rich text") }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .Some("is not valid rich text") }
     if sitegore.kit.type_of(doc) != "doc" { return .Some("is not a rich-text document") }
     rich_node_problem(doc, 0)
 }
