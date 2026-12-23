@@ -6,7 +6,7 @@ import http from "node:http";
 
 const CMS = 3100;
 const SITE = 3200;
-const isCms = (path) => /^\/(admin|api|media|health)(\/|$)|^\/assets\/(admin\.css|admin\.js|bridge\.js)$/.test(path);
+const isCms = (path) => /^\/(admin|api|media|health)(\/|$)|^\/assets\/(admin\.css|admin\.js|bridge\.js|find\.js)$/.test(path);
 
 http.createServer((req, res) => {
   const port = isCms(req.url.split("?")[0]) ? CMS : SITE;
