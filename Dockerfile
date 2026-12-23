@@ -34,7 +34,8 @@ FROM gcr.io/distroless/base-debian13:nonroot@sha256:90ec1ffea069bc956aefca8e868e
 COPY --from=busybox:1.37-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d /bin/busybox /bin/busybox
 COPY --from=build /out/sitegore /out/site /usr/local/bin/
 COPY cms/assets/ /app/assets/
-ENV PORT=3000 SITEGORE_ASSETS=/app/assets
+COPY site/assets/ /app/site-assets/
+ENV PORT=3000 SITEGORE_ASSETS=/app/assets SITE_ASSETS=/app/site-assets
 WORKDIR /app
 # The nonroot user, uid 65532.
 USER nonroot

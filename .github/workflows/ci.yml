@@ -30,6 +30,8 @@ jobs:
           --health-retries 30
     env:
       DATABASE_URL: postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable
+      # Each database test makes a schema of its own here and drops it.
+      SITEGORE_TEST_DATABASE_URL: postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get install -y -qq --no-install-recommends clang lld
@@ -64,8 +66,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Waits for the CMS only, because the example site is still a stub that exits at once.
-      - run: docker compose up --build --detach --wait cms
+      - run: docker compose up --build --detach --wait
       - run: scripts/smoke http://127.0.0.1:3000 local-development-api-key-change-me
+      # The site shows a page the CMS published.
+      - run: curl -fsS http://127.0.0.1:3001/about | grep -q '<h1'
       - if: failure()
         run: docker compose logs
