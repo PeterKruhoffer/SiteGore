@@ -1,0 +1,57 @@
+/// Groups of members: a name and paths. An editor may edit their own paths and those of every group
+/// they are in. Sessions and agents read the combined set on every request, through the database's
+/// `member_paths`, so a change to a group counts from the next request.
+namespace sitegore
+
+@derive(sql.Row)
+pub struct GroupRow { id: str, name: str, paths: str, members: i64 }
+
+pub fn list_groups(actor: Actor) -> Vec<GroupRow> needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    sql"""
+        SELECT g.id, g.name, g.paths, (SELECT count(*) FROM member_groups mg WHERE mg.group_id = g.id) AS members
+        FROM groups g ORDER BY lower(g.name)
+        """.query_as<GroupRow>()?
+}
+
+/// Creates a group when `id` is "", or renames it and replaces its paths. Returns its ID.
+pub fn save_group(actor: Actor, id: str, name: str, paths: Vec<str>) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let shown = name.trim()
+    if shown.len() == 0 || shown.len() > 100 { fail .Bad { message: "A group needs a name of up to 100 characters" } }
+    for p in paths { check_path(p)? }
+    if sql"SELECT id FROM groups WHERE lower(name) = ${shown.lower()} AND id <> $id".scalar_opt<str>()? is .Some(_) {
+        fail .Conflict { message: "There is already a group called $shown" }
+    }
+    let encoded = std.json.encode<Vec<str>>(paths)
+    if id.len() == 0 {
+        let made = random_hex(8)
+        let _ = sql"INSERT INTO groups(id, name, paths) VALUES($made, $shown, $encoded)".exec()?
+        return made
+    }
+    if sql"UPDATE groups SET name = $shown, paths = $encoded WHERE id = $id".exec()? == 0 { fail .Missing }
+    id.clone()
+}
+
+/// Deletes a group; its members lose its paths.
+pub fn delete_group(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if sql"DELETE FROM groups WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+/// Puts a member in exactly `group_ids`.
+pub fn set_member_groups(actor: Actor, member_id: str, group_ids: Vec<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if sql"SELECT id FROM members WHERE id = $member_id".scalar_opt<str>()? is .None { fail .Missing }
+    let _ = sql"DELETE FROM member_groups WHERE member_id = $member_id".exec()?
+    for g in group_ids {
+        if sql"INSERT INTO member_groups(member_id, group_id) SELECT $member_id, id FROM groups WHERE id = $g ON CONFLICT DO NOTHING".exec()? == 0 {
+            if sql"SELECT id FROM groups WHERE id = $g".scalar_opt<str>()? is .None { fail .Bad { message: "There is no group $g" } }
+        }
+    }
+}
+
+/// The IDs of the groups a member is in.
+pub fn groups_of(member_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT group_id FROM member_groups WHERE member_id = $member_id ORDER BY group_id")?
+}

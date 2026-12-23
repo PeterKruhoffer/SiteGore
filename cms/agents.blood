@@ -60,7 +60,7 @@ pub fn agent_of(req: http.Request) -> Option<Agent> needs { sql.Db, std.sys.Cloc
     if !token.starts_with("sga_") { return .None }
     let t = now()
     let .Some(row) = sql"""
-        SELECT m.id, m.name, m.role, m.paths, a.can_write, a.kind, a.id AS token_id, a.last_used_at FROM agent_tokens a JOIN members m ON m.id = a.member_id
+        SELECT m.id, m.name, m.role, member_paths(m.id) AS paths, a.can_write, a.kind, a.id AS token_id, a.last_used_at FROM agent_tokens a JOIN members m ON m.id = a.member_id
         WHERE a.hash = ${sha256_hex(token)} AND a.expires_at > $t
         """.query_opt<AgentMember>()? else { return .None }
     if (row.last_used_at ?? 0) < t - 60 {

@@ -71,20 +71,42 @@ fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
     let rows: Vec<kit.html.Html> = []
     for m in list_members(ctx.actor)? {
         let paths = std.json.decode<Vec<str>>(m.paths) ?? []
-        let reach = if m.role == "editor" { if paths.len() == 0 { "No paths yet" } else { std.text.join(paths, ", ") } } else { "" }
+        let in_groups = std.json.decode<Vec<str>>(m.groups) ?? []
+        let reach = if m.role != "editor" { "" } else if paths.len() + in_groups.len() == 0 { "No paths yet" } else {
+            let parts = paths.clone()
+            for g in in_groups { parts.push("group $g") }
+            std.text.join(parts, ", ")
+        }
         rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a><span class=\"chip\">${m.role}</span><span class=\"meta\">$reach</span></li>")
     }
     let email_field = member_email_input(oidc_label()?, "", false)
+    let groups = list_groups(ctx.actor)?
+    let group_forms = [kit.html"""
+        <form class="narrow group" method="post" action="/admin/members">${token(ctx)}<input type="hidden" name="group" value="${g.id}">
+        <label class="field"><span>Name</span><input name="name" value="${g.name}" required></label>${paths_input(std.json.decode<Vec<str>>(g.paths) ?? [])}
+        <div class="row"><button name="do" value="save-group">Save group</button><button name="do" value="delete-group" class="quiet danger" formnovalidate data-confirm="Delete ${g.name}? Its ${g.members} members lose its paths.">${icon("trash")}Delete group</button><span class="meta">${if g.members == 1 { "1 member" } else { "${g.members} members" }}</span></div></form><hr>
+        """ for g in groups]
     screen(ctx, "Members", "/admin/members", false, kit.html"""
         <header class="head"><h1>Members</h1></header><ul class="lines">$rows</ul>
         <details class="box"><summary>Add a member</summary><form class="narrow" method="post" action="/admin/members">${token(ctx)}
         <div class="two"><label class="field"><span>Username</span><input name="id" autocapitalize="none" autocomplete="off" required></label><label class="field"><span>Name</span><input name="name" autocomplete="off"></label></div>
         $email_field${role_inputs("editor")}${paths_input([])}<label class="field"><span>First password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. They can change it under their name.</small></label>
         <button class="primary">Add member</button></form></details>
+        <details class="box"><summary>Groups</summary><p class="meta">An editor in a group may also edit the group's paths. Choose a member's groups on their page.</p>$group_forms
+        <form class="narrow" method="post" action="/admin/members">${token(ctx)}<h2>New group</h2><label class="field"><span>Name</span><input name="name" required></label>${paths_input([])}
+        <button name="do" value="save-group">Add group</button></form></details>
         """)
 }
 
 fn create_member_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if f.get("do") == "save-group" {
+        let _ = save_group(ctx.actor, f.get("group"), f.get("name"), f.lines("paths"))?
+        return redirect("/admin/members?done=saved")
+    }
+    if f.get("do") == "delete-group" {
+        delete_group(ctx.actor, f.get("group"))?
+        return redirect("/admin/members?done=removed")
+    }
     create_member(ctx.actor, f.get("id").trim(), f.get("name"), f.get("role"), f.lines("paths"), f.get("password"))?
     if f.get("email").trim().len() > 0 { set_member_email(ctx.actor, f.get("id").trim(), f.get("email"))? }
     redirect("/admin/members?done=created")
@@ -93,10 +115,14 @@ fn create_member_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.
 fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(m) = list_members(ctx.actor)?.find({ m => m.id == id }) else { fail .Missing }
     let paths = std.json.decode<Vec<str>>(m.paths) ?? []
+    let all_groups = list_groups(ctx.actor)?
+    let mine = groups_of(m.id)?
+    let boxes = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"groups\" value=\"${g.id}\"${flag("checked", mine.contains(g.id))}><span>${g.name}</span></label>" for g in all_groups]
+    let group_boxes = kit.html.when(all_groups.len() > 0, kit.html"<fieldset class=\"checks\"><legend>Groups</legend><input type=\"hidden\" name=\"in-groups\" value=\"1\">$boxes</fieldset><small class=\"meta\">An editor may also edit their groups' paths.</small>")
     let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
     screen(ctx, m.name, "/admin/members", false, kit.html"""
         <header class="head"><a class="back" href="/admin/members" aria-label="All members">${icon("back")}</a><h1>${m.name}</h1><span class="meta">${m.id}</span></header>
-        <form class="narrow" method="post">${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, m.email, m.linked)}${role_inputs(m.role)}${paths_input(paths)}
+        <form class="narrow" method="post">${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, m.email, m.linked)}${role_inputs(m.role)}${paths_input(paths)}$group_boxes
         <div class="row"><button name="do" value="save" class="primary">Save</button>$remove</div></form>
         <form class="narrow box" method="post">${token(ctx)}<h2>Set a new password</h2><label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>This signs them out everywhere.</small></label>
         <button name="do" value="password">Set password</button></form>
@@ -115,6 +141,7 @@ fn member_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db, st
     }
     update_member(ctx.actor, id, f.get("name"), f.get("role"), f.lines("paths"))?
     if f.has("email") { set_member_email(ctx.actor, id, f.get("email"))? }
+    if f.has("in-groups") { set_member_groups(ctx.actor, id, f.all("groups"))? }
     redirect("/admin/members?done=saved")
 }
 

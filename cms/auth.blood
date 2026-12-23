@@ -18,6 +18,8 @@ pub struct MemberRow {
     id: str, name: str, role: str, paths: str, created_at: i64,
     /// The address they sign in with through the provider, and whether an account there is linked.
     email: str = "", linked: bool = false,
+    /// The names of their groups, as a JSON list.
+    groups: str = "[]",
 }
 
 @derive(sql.Row)
@@ -112,7 +114,7 @@ pub fn session_of(req: http.Request) -> Option<Session> needs { sql.Db, std.sys.
     let .Some(token) = session_token(req) else { return .None }
     let t = now()
     let .Some(row) = sql"""
-        SELECT m.id, m.name, m.role, m.paths, s.csrf FROM sessions s JOIN members m ON m.id = s.member_id
+        SELECT m.id, m.name, m.role, member_paths(m.id) AS paths, s.csrf FROM sessions s JOIN members m ON m.id = s.member_id
         WHERE s.token = ${sha256_hex(token)} AND s.expires_at > $t
         """.query_opt<SessionRow>()? else { return .None }
     let paths = std.json.decode<Vec<str>>(row.paths) ?? []
@@ -140,7 +142,11 @@ pub fn ensure_admin(password: str) -> bool needs { sql.Db, std.sys.Clock, std.sy
 
 pub fn list_members(actor: Actor) -> Vec<MemberRow> needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
-    sql"SELECT id, name, role, paths, created_at, email, oidc_subject IS NOT NULL AS linked FROM members ORDER BY lower(name)".query_as<MemberRow>()?
+    sql"""
+        SELECT id, name, role, paths, created_at, email, oidc_subject IS NOT NULL AS linked,
+            (SELECT coalesce(json_agg(g.name ORDER BY lower(g.name)), '[]')::text FROM member_groups mg JOIN groups g ON g.id = mg.group_id WHERE mg.member_id = members.id) AS groups
+        FROM members ORDER BY lower(name)
+        """.query_as<MemberRow>()?
 }
 
 priv fn need_admin(actor: Actor) -> () fails { Fault } {
