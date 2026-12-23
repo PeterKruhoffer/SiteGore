@@ -1,14 +1,15 @@
 /// Routes for programs rather than people: MCP, OAuth for agents, and moving content.
 namespace sitegore
 
-const API_PATHS: [str; 8] = [
-    "/mcp", "/api/export", "/api/import", "/api/oauth/register", "/api/oauth/token", "/api/oauth/revoke",
-    "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server",
+const API_PATHS: [str; 10] = [
+    "/mcp", "/api/export", "/api/import", "/api/oauth/register", "/api/oauth/token", "/api/oauth/revoke", "/api/oauth/authorize",
+    "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
 ]
 
 fn api(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if pattern == "/mcp" { return mcp(req)? }
     if pattern == "/api/export" || pattern == "/api/import" { return transfer(req, pattern)? }
+    if pattern.starts_with("/api/oauth/") || pattern.starts_with("/.well-known/") { return oauth(req, pattern)? }
     api_error(404, "no such route")
 }
 
@@ -29,6 +30,7 @@ priv fn transfer(req: http.Request, pattern: str) -> http.Response needs { sql.D
     let .Some(agent) = agent_of(req)? else {
         return api_error(401, "send an administrator's agent token as Authorization: Bearer <token>").with_header("WWW-Authenticate", "Bearer")
     }
+    if agent.oauth { fail .Forbidden { message: "An app signed in through OAuth may use MCP only. Make a personal token on your Account page" } }
     if pattern == "/api/export" {
         if req.method() != .Get { return http.Response.text(405, "Use GET").with_header("Allow", "GET") }
         return bundle_response(export_bundle(agent.actor, parse_parts(query_value(req, "parts"))?, query_value(req, "under"))?)

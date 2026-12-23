@@ -1,0 +1,201 @@
+/// Signing an MCP app in with OAuth, through the real routes, against PostgreSQL: the flow a
+/// person sees, and the attacks a stolen code or a forged form would try.
+namespace sitegore
+
+const APP_REDIRECT: str = "http://127.0.0.1:33418/callback"
+const VERIFIER: str = "a-verifier-that-is-long-enough-0123456789abcdefghij"
+
+fn challenge_of(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) }
+
+fn post_form(path: str, pairs: Vec<(str, str)>, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post("$CMS$path").with_text_body(form_query(pairs)).with_header("Content-Type", "application/x-www-form-urlencoded")?
+    if cookie.len() > 0 { req = req.with_header("Cookie", cookie)? }
+    http.Call.execute(req)?
+}
+
+fn get_with(url: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.get(url)
+    if cookie.len() > 0 { req = req.with_header("Cookie", cookie)? }
+    http.Call.execute(req)?
+}
+
+fn register_app(name: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let req = http.ClientRequest.post("$CMS/api/oauth/register").with_json_body("{\"client_name\":\"$name\",\"redirect_uris\":[\"$APP_REDIRECT\"]}")
+    let res = http.Call.execute(req)?
+    assert res.status == 201
+    text_of(std.json.Value.parse_bytes(res.body)?, "client_id")
+}
+
+/// What the app sends to the authorization endpoint.
+fn asking(client_id: str, redirect: str, method: str) -> Vec<(str, str)> {
+    [("response_type", "code"), ("client_id", client_id.clone()), ("redirect_uri", redirect.clone()), ("state", "xyz"),
+     ("code_challenge", challenge_of(VERIFIER)), ("code_challenge_method", method.clone())]
+}
+
+fn plus(move a: Vec<(str, str)>, b: Vec<(str, str)>) -> Vec<(str, str)> {
+    for x in b { a.push(x.clone()) }
+    a
+}
+
+/// A member's browser: their session cookie and the form token their pages carry.
+fn browser_of(member: str, password: str) -> (str, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let token = sign_in(member, password)?
+    ("sitegore_session=$token", sql"SELECT csrf FROM sessions WHERE token = ${sha256_hex(token)}".scalar<str>()?)
+}
+
+/// Approves as the browser's member and returns the code the app is sent.
+fn approve(client_id: str, browser: (str, str), access: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let pairs = asking(client_id, APP_REDIRECT, "S256")
+    pairs.push(("csrf", browser.1.clone()))
+    pairs.push(("access", access.clone()))
+    pairs.push(("decision", "allow"))
+    let res = post_form("/api/oauth/authorize", pairs, browser.0)?
+    assert res.status == 303
+    sent_param(res, "code")
+}
+
+fn sent_param(res: http.ClientResponse, name: str) -> str {
+    let location = res.header("location") ?? ""
+    let at = location.find("?") ?? location.len()
+    if at == location.len() { return "" }
+    std.url.query_param(location[at + 1..], name) ?? ""
+}
+
+fn exchange(code: str, verifier: str, client_id: str, redirect: str) -> (u16, str) needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let res = post_form("/api/oauth/token", [("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", verifier.clone()),
+        ("client_id", client_id.clone()), ("redirect_uri", redirect.clone())], "")?
+    let token = if res.status == 200 { text_of(std.json.Value.parse_bytes(res.body)?, "access_token") } else { "" }
+    (res.status, token)
+}
+
+test "an app signs in with OAuth as the member who approved it, read-only unless they chose more" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                create_member(boss(), "eddie", "Eddie", "editor", ["/blog"], "a long password")?
+                let _ = page_at("Post", "/blog/post")?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    // Discovery leads from /mcp to the endpoints.
+                    let refused = http.Call.execute(http.ClientRequest.post("$CMS/mcp").with_json_body("{}"))?
+                    assert refused.status == 401 && (refused.header("www-authenticate") ?? "").contains("/.well-known/oauth-protected-resource")
+                    let server = std.json.Value.parse_bytes(http.Call.execute(http.ClientRequest.get("$CMS/.well-known/oauth-authorization-server"))?.body)?
+                    assert text_of(server, "token_endpoint").ends_with("/api/oauth/token")
+
+                    let unsafe_app = http.ClientRequest.post("$CMS/api/oauth/register").with_json_body("{\"client_name\":\"X\",\"redirect_uris\":[\"http://evil.example/cb\"]}")
+                    assert http.Call.execute(unsafe_app)?.status == 400
+                    let app = register_app("Claude")?
+
+                    // Signed out, the page asks for a sign-in and carries the request through it.
+                    let query = form_query(asking(app, APP_REDIRECT, "S256"))
+                    let first = get_with("$CMS/api/oauth/authorize?$query", "")?
+                    assert first.status == 200 && first.text()?.contains("name=\"password\"")
+                    let signed = post_form("/api/oauth/authorize", plus(asking(app, APP_REDIRECT, "S256"), [("step", "sign_in"), ("username", "eddie"), ("password", "a long password")]), "")?
+                    assert signed.status == 303 && (signed.header("set-cookie") ?? "").starts_with("sitegore_session=")
+                    let eddie = browser_of("eddie", "a long password")?
+                    let page = get_with("$CMS/api/oauth/authorize?$query", eddie.0)?
+                    let html = page.text()?
+                    assert page.status == 200 && html.contains("Claude") && html.contains("value=\"read\" checked") && html.contains("127.0.0.1")
+                    assert page.header("content-security-policy") == .Some("frame-ancestors 'none'")
+
+                    // Read-only: the token acts as Eddie, sees his paths only, and gets no write tools.
+                    let (status, reader) = exchange(approve(app, eddie, "read")?, VERIFIER, app, APP_REDIRECT)?
+                    assert status == 200
+                    let read_tools = tool_names(reader)?
+                    assert read_tools.contains("get_page") && !read_tools.contains("create_page")
+                    let (site, _) = tool(reader, "get_site", "{}")?
+                    assert site.contains("\"id\":\"eddie\"") && site.contains("/blog/post") && !site.contains("/about")
+                    let (status_w, writer) = exchange(approve(app, eddie, "write")?, VERIFIER, app, APP_REDIRECT)?
+                    assert status_w == 200 && tool_names(writer)?.contains("create_page")
+
+                    // An OAuth token is for MCP only, even an administrator's.
+                    let admin = browser_of("admin", "the admin's password")?
+                    let (_, admin_token) = exchange(approve(app, admin, "write")?, VERIFIER, app, APP_REDIRECT)?
+                    assert http.Call.execute(http.ClientRequest.get("$CMS/api/export").with_header("Authorization", "Bearer $admin_token")?)?.status == 403
+
+                    // Denying sends the app access_denied and no code.
+                    let deny = plus(asking(app, APP_REDIRECT, "S256"), [("csrf", eddie.1.clone()), ("decision", "deny")])
+                    let denied = post_form("/api/oauth/authorize", deny, eddie.0)?
+                    assert sent_param(denied, "error") == "access_denied" && sent_param(denied, "code") == ""
+
+                    // Revoking ends it.
+                    assert post_form("/api/oauth/revoke", [("token", writer.clone())], "")?.status == 200
+                    let (gone, _) = rpc(writer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")?
+                    assert gone == 401
+                }
+            }
+        }
+    }
+}
+
+test "a stolen or replayed OAuth code gets nothing" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                create_member(boss(), "eddie", "Eddie", "editor", ["/blog"], "a long password")?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    let app = register_app("Claude")?
+                    let other = register_app("Other")?
+                    let eddie = browser_of("eddie", "a long password")?
+                    let admin = browser_of("admin", "the admin's password")?
+
+                    // A second use fails and revokes the token the first use gave.
+                    let code = approve(app, eddie, "write")?
+                    let (ok, token) = exchange(code, VERIFIER, app, APP_REDIRECT)?
+                    assert ok == 200
+                    let (again, _) = exchange(code, VERIFIER, app, APP_REDIRECT)?
+                    assert again == 400
+                    let (revoked, _) = rpc(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")?
+                    assert revoked == 401
+
+                    // A wrong verifier fails and spends the code.
+                    let spent = approve(app, eddie, "read")?
+                    let (wrong, _) = exchange(spent, "another-verifier-that-is-long-enough-0123456789", app, APP_REDIRECT)?
+                    let (late, _) = exchange(spent, VERIFIER, app, APP_REDIRECT)?
+                    assert wrong == 400 && late == 400
+
+                    // The redirect must be exactly the registered one, at both ends.
+                    let moved = get_with("$CMS/api/oauth/authorize?${form_query(asking(app, "$APP_REDIRECT/x", "S256"))}", eddie.0)?
+                    assert moved.status == 400 && moved.header("location") is .None
+                    let (changed, _) = exchange(approve(app, eddie, "read")?, VERIFIER, app, "$APP_REDIRECT/x")?
+                    assert changed == 400
+
+                    // A code one app got does not work for another, and a client ID cannot be made up.
+                    let (stolen, _) = exchange(approve(app, eddie, "read")?, VERIFIER, other, APP_REDIRECT)?
+                    assert stolen == 400
+                    let forged = "${other[..other.len() - 1]}${if other.ends_with("0") { "1" } else { "0" }}"
+                    assert get_with("$CMS/api/oauth/authorize?${form_query(asking(forged, APP_REDIRECT, "S256"))}", eddie.0)?.status == 400
+
+                    // PKCE is required, with S256.
+                    let plain = get_with("$CMS/api/oauth/authorize?${form_query(asking(app, APP_REDIRECT, "plain"))}", eddie.0)?
+                    assert sent_param(plain, "error") == "invalid_request"
+
+                    // An approval needs the form token of the member whose session sends it.
+                    let crossed = plus(asking(app, APP_REDIRECT, "S256"), [("csrf", admin.1.clone()), ("access", "write"), ("decision", "allow")])
+                    let forged_post = post_form("/api/oauth/authorize", crossed, eddie.0)?
+                    assert forged_post.status == 403 && forged_post.header("location") is .None
+
+                    // A code expires after two minutes.
+                    let slow = approve(app, eddie, "read")?
+                    std.sys.Clock.Test.advance(std.time.seconds(121))
+                    let (expired, _) = exchange(slow, VERIFIER, app, APP_REDIRECT)?
+                    assert expired == 400
+                    assert sql"SELECT count(*) FROM agent_tokens WHERE kind = 'oauth'".scalar<i64>()? == 0
+                }
+            }
+        }
+    }
+}

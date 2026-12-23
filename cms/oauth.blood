@@ -1,0 +1,345 @@
+/// OAuth 2.1 for MCP clients such as Claude and ChatGPT: someone pastes the CMS address, signs in
+/// here and approves, and the app gets an agent token for that member, read-only unless they chose
+/// otherwise. Follows the MCP authorization spec: protected resource metadata (RFC 9728), server
+/// metadata (RFC 8414), dynamic client registration (RFC 7591), PKCE with S256 only, exact
+/// redirect URIs, and revocation (RFC 7009).
+///
+/// A registration is not stored: the client ID carries the app's name and redirect URIs, signed
+/// with a secret only this CMS knows. A code is stored by its hash, lives two minutes and works
+/// once. Using it again also revokes the token it gave.
+namespace sitegore
+
+priv const CODE_SECONDS: i64 = 120
+priv const CLIENT_PREFIX: str = "sgc_"
+/// A code row is kept this long after it was used, to catch a second use.
+priv const USED_CODE_SECONDS: i64 = 24 * 3600
+
+@derive(std.Json)
+struct OAuthClient { name: str, redirect_uris: Vec<str> }
+
+@derive(std.Json)
+priv struct ResourceMetadata { resource: str, authorization_servers: Vec<str>, bearer_methods_supported: Vec<str>, resource_name: str }
+
+@derive(std.Json)
+priv struct ServerMetadata {
+    issuer: str, authorization_endpoint: str, token_endpoint: str, registration_endpoint: str, revocation_endpoint: str,
+    response_types_supported: Vec<str>, grant_types_supported: Vec<str>, code_challenge_methods_supported: Vec<str>,
+    token_endpoint_auth_methods_supported: Vec<str>, revocation_endpoint_auth_methods_supported: Vec<str>,
+    authorization_response_iss_parameter_supported: bool,
+}
+
+@derive(std.Json)
+priv struct Registered {
+    client_id: str, client_id_issued_at: i64, client_name: str, redirect_uris: Vec<str>, grant_types: Vec<str>,
+    response_types: Vec<str>, token_endpoint_auth_method: str,
+}
+
+@derive(std.Json)
+priv struct Issued { access_token: str, token_type: str, expires_in: i64, scope: str }
+
+@derive(std.Json)
+priv struct OAuthError { error: str, error_description: str }
+
+@derive(sql.Row)
+priv struct CodeRow { client_id: str, redirect_uri: str, challenge: str, member_id: str, can_write: bool, expires_at: i64 }
+
+/// What an app asks for at the authorization endpoint, from the query or the approval form.
+priv struct Ask { response_type: str, client_id: str, redirect_uri: str, state: str, challenge: str, method: str, resource: str, scope: str }
+
+priv fn Ask.read(f: Form) -> Ask {
+    Ask {
+        response_type: f.get("response_type"), client_id: f.get("client_id"), redirect_uri: f.get("redirect_uri"), state: f.get("state"),
+        challenge: f.get("code_challenge"), method: f.get("code_challenge_method"), resource: f.get("resource"), scope: f.get("scope"),
+    }
+}
+
+/// The pairs that carry an `Ask` through the sign-in and approval forms.
+priv fn Ask.pairs(a: Ask) -> Vec<(str, str)> {
+    [("response_type", a.response_type.clone()), ("client_id", a.client_id.clone()), ("redirect_uri", a.redirect_uri.clone()),
+     ("state", a.state.clone()), ("code_challenge", a.challenge.clone()), ("code_challenge_method", a.method.clone()),
+     ("resource", a.resource.clone()), ("scope", a.scope.clone())]
+}
+
+/// Answers `/.well-known/oauth-*` and `/api/oauth/*`.
+fn oauth(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let origin = origin_of(req)
+    if pattern.starts_with("/.well-known/oauth-protected-resource") {
+        return public_json(http.Response.json<ResourceMetadata>(200, ResourceMetadata {
+            resource: "$origin/mcp", authorization_servers: [origin.clone()], bearer_methods_supported: ["header"], resource_name: "SiteGore",
+        }))
+    }
+    if pattern == "/.well-known/oauth-authorization-server" {
+        return public_json(http.Response.json<ServerMetadata>(200, ServerMetadata {
+            issuer: origin.clone(), authorization_endpoint: "$origin/api/oauth/authorize", token_endpoint: "$origin/api/oauth/token",
+            registration_endpoint: "$origin/api/oauth/register", revocation_endpoint: "$origin/api/oauth/revoke",
+            response_types_supported: ["code"], grant_types_supported: ["authorization_code"], code_challenge_methods_supported: ["S256"],
+            token_endpoint_auth_methods_supported: ["none"], revocation_endpoint_auth_methods_supported: ["none"],
+            authorization_response_iss_parameter_supported: true,
+        }))
+    }
+    if pattern == "/api/oauth/authorize" { return authorize(req, origin)? }
+    if req.method() != .Post { return http.Response.text(405, "Use POST").with_header("Allow", "POST") }
+    if pattern == "/api/oauth/register" { return register_client(req)? }
+    if pattern == "/api/oauth/token" { return public_json(exchange_code(req, origin)?) }
+    if pattern == "/api/oauth/revoke" {
+        let f = Form.read(req)
+        let _ = sql"DELETE FROM agent_tokens WHERE hash = ${sha256_hex(f.get("token"))}".exec()?
+        return public_json(http.Response.empty(200))
+    }
+    api_error(404, "no such route")
+}
+
+/// Answers that any web page may read: they hold nothing a page could not get by asking itself.
+priv fn public_json(move res: http.Response) -> http.Response {
+    res.with_header("Cache-Control", "no-store").with_header("Access-Control-Allow-Origin", "*")
+}
+
+priv fn oauth_error(status: u16, error: str, description: str) -> http.Response {
+    http.Response.json<OAuthError>(status, OAuthError { error: error.clone(), error_description: description.clone() })
+}
+
+// Registration
+
+priv fn register_client(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let body = std.json.Value.parse_bytes(req.body_bytes()) catch { _ => return oauth_error(400, "invalid_client_metadata", "The body is not JSON") }
+    let name = text_of(body, "client_name").trim()
+    if name.len() == 0 { name = "An unnamed app" }
+    if name.len() > 100 { return public_json(oauth_error(400, "invalid_client_metadata", "client_name is longer than 100 characters")) }
+    let uris: Vec<str> = []
+    if body.get_view("redirect_uris") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(u) { uris.push(u.as_str() ?? "") } }
+    }
+    if uris.len() == 0 || uris.len() > 5 { return public_json(oauth_error(400, "invalid_redirect_uri", "Send one to five redirect_uris")) }
+    for u in uris {
+        if !redirect_allowed(u) { return public_json(oauth_error(400, "invalid_redirect_uri", "$u is not allowed: use https, a loopback http address or an app's own scheme, without a fragment")) }
+    }
+    let client = OAuthClient { name, redirect_uris: uris }
+    public_json(http.Response.json<Registered>(201, Registered {
+        client_id: client_id_of(client)?, client_id_issued_at: now(), client_name: client.name.clone(), redirect_uris: client.redirect_uris.clone(),
+        grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }))
+}
+
+/// https anywhere, http only back to this device, or an app's own scheme (RFC 8252). Never a
+/// fragment, and never a scheme a browser would run or read.
+fn redirect_allowed(uri: str) -> bool {
+    if uri.len() > 1000 || uri.contains("#") { return false }
+    let u = std.url.parse(uri) catch { _ => return false }
+    if u.scheme == "https" { return u.host.len() > 0 && u.userinfo.len() == 0 }
+    if u.scheme == "http" { return u.host == "localhost" || u.host == "127.0.0.1" || u.host == "[::1]" }
+    let refused: [str; 9] = ["javascript", "data", "file", "vbscript", "about", "blob", "ftp", "ws", "wss"]
+    !one_of(refused, u.scheme)
+}
+
+priv fn client_id_of(client: OAuthClient) -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let body = std.enc.base64_str(std.json.encode<OAuthClient>(client), .UrlNoPad)
+    "$CLIENT_PREFIX$body.${client_signature(body)?}"
+}
+
+/// The app a client ID names, when this CMS signed it.
+fn client_of(id: str) -> Option<OAuthClient> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if !id.starts_with(CLIENT_PREFIX) { return .None }
+    let rest = id[CLIENT_PREFIX.len()..].clone()
+    let parts = std.text.split(rest, ".")
+    if parts.len() != 2 { return .None }
+    if !std.crypto.ct_eq(client_signature(parts[0])?, parts[1]) { return .None }
+    let bytes = std.enc.base64_decode_vec(parts[0], .UrlNoPad) catch { _ => return .None }
+    let json = std.bytes.to_str(bytes) ?? ""
+    let client = std.json.decode<OAuthClient>(json) catch { _ => return .None }
+    .Some(client)
+}
+
+priv fn client_signature(body: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    std.enc.hex_str(std.crypto.hmac_sha256(oauth_secret()?, "oauth-client.$body"))
+}
+
+/// The key that signs client IDs, made once. Every server process reads the same one.
+priv fn oauth_secret() -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let _ = sql"INSERT INTO settings(key, value) VALUES('oauth_secret', ${random_hex(32)}) ON CONFLICT (key) DO NOTHING".exec()?
+    setting("oauth_secret")?
+}
+
+// Authorization: sign in, look, approve
+
+priv fn authorize(req: http.Request, origin: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let post = req.method() == .Post
+    let f = if post { Form.read(req) } else { Form { pairs: http.Form.parse(std.bytes.to_str(req.query()) ?? "") } }
+    let ask = Ask.read(f)
+    let .Some(client) = client_of(ask.client_id)? else {
+        return oauth_page(400, "This app is not registered here", kit.html"<p>Start connecting again from the app. If it keeps happening, the app may be connecting to a different address.</p>")
+    }
+    if !client.redirect_uris.contains(ask.redirect_uri) {
+        return oauth_page(400, "This app asked to be sent somewhere it did not register", kit.html"<p>Nothing was shared. Start connecting again from the app.</p>")
+    }
+    // From here the app is known and the address is its own, so problems go back to it.
+    if ask.response_type != "code" { return back(ask, origin, "unsupported_response_type", "Only response_type=code is supported") }
+    if ask.method != "S256" || !pkce_shape(ask.challenge) { return back(ask, origin, "invalid_request", "Send a PKCE code_challenge with code_challenge_method=S256") }
+    if ask.resource.len() > 0 && !resource_ok(ask.resource, origin) { return back(ask, origin, "invalid_target", "This server is $origin/mcp") }
+
+    let step = f.get("step")
+    if post && step == "sign_in" {
+        let token: Option<str> = try { Option.Some(sign_in(f.get("username"), f.get("password"))?) } catch {
+            Fault.Bad { message } | Fault.Forbidden { message } => return sign_in_page(ask, client, f.get("username"), message),
+            _ => ?,
+        }
+        let .Some(session) = token else { fail .Missing }
+        let again = "/api/oauth/authorize?${form_query(ask.pairs())}"
+        return redirect(again).with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
+    }
+    let .Some(session) = session_of(req)? else { return sign_in_page(ask, client, "", "") }
+    if !post { return approval_page(ask, client, session) }
+
+    if !std.crypto.ct_eq(f.get("csrf"), session.csrf) {
+        return oauth_page(403, "The form is out of date", kit.html"<p>Nothing was shared. Start connecting again from the app.</p>")
+    }
+    if f.get("decision") != "allow" { return back(ask, origin, "access_denied", "${session.actor.name} did not allow it") }
+    let write = f.get("access") == "write"
+    let code = random_hex(32)
+    let t = now()
+    let _ = sql"DELETE FROM agent_codes WHERE expires_at < ${t - USED_CODE_SECONDS}".exec()?
+    let _ = sql"""
+        INSERT INTO agent_codes(hash, client_id, redirect_uri, challenge, member_id, can_write, expires_at)
+        VALUES(${sha256_hex(code)}, ${ask.client_id}, ${ask.redirect_uri}, ${ask.challenge}, ${session.actor.id}, $write, ${t + CODE_SECONDS})
+        """.exec()?
+    redirect(with_query(ask.redirect_uri, [("code", code), ("state", ask.state.clone()), ("iss", origin.clone())]))
+}
+
+/// RFC 7636: 43 to 128 of the unreserved characters.
+priv fn pkce_shape(s: str) -> bool {
+    if s.len() < 43 || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The MCP endpoint of this server, which is the only resource a token is for.
+priv fn resource_ok(resource: str, origin: str) -> bool {
+    let r = if resource.ends_with("/") { resource[..resource.len() - 1] } else { resource }
+    r == "$origin/mcp" || r == origin
+}
+
+/// Sends the app an error at its own registered address.
+priv fn back(ask: Ask, origin: str, error: str, description: str) -> http.Response {
+    redirect(with_query(ask.redirect_uri, [("error", error.clone()), ("error_description", description.clone()), ("state", ask.state.clone()), ("iss", origin.clone())]))
+}
+
+priv fn with_query(uri: str, pairs: Vec<(str, str)>) -> str {
+    let kept: Vec<(str, str)> = [p.clone() for p in pairs if p.0 != "state" || p.1.len() > 0]
+    "$uri${if uri.contains("?") { "&" } else { "?" }}${form_query(kept)}"
+}
+
+fn form_query(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for p in pairs {
+        if out.len() > 0 { out.push("&") }
+        std.url.encode_component(mut out, p.0)
+        out.push("=")
+        std.url.encode_component(mut out, p.1)
+    }
+    out
+}
+
+/// Where the browser goes after approving, in words a person can check.
+priv fn destination(uri: str) -> str {
+    let u = std.url.parse(uri) catch { _ => return uri.clone() }
+    if u.scheme == "https" { return u.host.clone() }
+    if u.scheme == "http" { return "a program on this computer (${u.host})" }
+    "the app that opens ${u.scheme}: links on this device"
+}
+
+priv fn hidden(ask: Ask) -> kit.html.Html {
+    let out: Vec<kit.html.Html> = [kit.html"<input type=\"hidden\" name=\"${p.0}\" value=\"${p.1}\">" for p in ask.pairs()]
+    kit.html"$out"
+}
+
+priv fn sign_in_page(ask: Ask, client: OAuthClient, username: str, problem: str) -> http.Response {
+    let warn = kit.html.when(problem.len() > 0, kit.html"<p class=\"warn\" role=\"alert\">$problem</p>")
+    oauth_page(if problem.len() > 0 { 401 } else { 200 }, "Sign in to connect ${client.name}", kit.html"""
+        <p>Sign in to SiteGore first. Next you will see what ${client.name} asks for, and nothing is shared until you allow it.</p>$warn
+        <form method="post" action="/api/oauth/authorize">${hidden(ask)}<input type="hidden" name="step" value="sign_in">
+        <label class="field"><span>Username</span><input name="username" value="$username" autocomplete="username" autocapitalize="none" required autofocus></label>
+        <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" required></label>
+        <p class="actions"><button class="primary">Sign in</button></p></form>
+        """)
+}
+
+priv fn approval_page(ask: Ask, client: OAuthClient, session: Session) -> http.Response {
+    let a = session.actor
+    let reach = match a.role {
+        .Admin => "every page, as an administrator",
+        .Reviewer => "every page, as a reviewer",
+        .Editor => "pages under ${std.text.join(a.paths, ", ")}",
+    }
+    let structure = kit.html.when(a.is_admin(), kit.html" Because you are an administrator, it can also change templates, component types and shared content types.")
+    oauth_page(200, "Connect ${client.name}?", kit.html"""
+        <p><strong>${client.name}</strong> asks to use SiteGore as you, <strong>${a.name}</strong>, on $reach. The app chose this name itself.</p>
+        <p>When you choose, your browser goes to <strong>${destination(ask.redirect_uri)}</strong>:<br><code>${ask.redirect_uri}</code><br>
+        If that is not the app you are connecting, choose Deny.</p>
+        <form method="post" action="/api/oauth/authorize">${hidden(ask)}<input type="hidden" name="csrf" value="${session.csrf}">
+        <fieldset><legend>What it may do</legend>
+        <label class="choice"><input type="radio" name="access" value="read" checked><span><strong>Read only</strong><br>It reads pages, drafts, shared content and media you can reach, and changes nothing.</span></label>
+        <label class="choice"><input type="radio" name="access" value="write"><span><strong>Read and write drafts</strong><br>It can also create and change drafts and send them for review.$structure It can never publish, take offline or delete anything.</span></label>
+        </fieldset>
+        <p>It keeps this for $SIGN_IN_DAYS days, until you change your password, or until you disconnect it on your Account page.</p>
+        <p class="actions"><button class="primary" name="decision" value="allow">Allow</button> <button name="decision" value="deny">Deny</button></p></form>
+        """)
+}
+
+/// A page of the sign-in flow, which no other site may frame.
+priv fn oauth_page(status: u16, title: str, body: kit.html.Html) -> http.Response {
+    kit.html"""
+        <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title · SiteGore</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><link rel="stylesheet" href="/assets/admin.css">
+        <style>fieldset{border:0;padding:0;margin:1.25rem 0}legend{font-weight:700;margin-bottom:.25rem}
+        .choice{display:flex;gap:.75rem;align-items:flex-start;padding:.75rem .9rem;margin:.5rem 0;border:1px solid #d4d4d8;border-radius:8px;cursor:pointer}
+        .choice:has(input:checked){border-color:#b3122b;background:#fdf3f4}.choice input{margin-top:.3rem}.actions{display:flex;gap:.5rem;margin-top:1rem}
+        code{overflow-wrap:anywhere}</style></head>
+        <body class="bare"><main class="card-box login"><svg class="drop" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z"/></svg>
+        <h1>$title</h1>$body</main></body></html>
+        """.page(status).with_header("Cache-Control", "no-store").with_header("Content-Security-Policy", "frame-ancestors 'none'").with_header("X-Frame-Options", "DENY")
+}
+
+// The token endpoint
+
+/// Trades a code for a token, once. The code is marked used before anything else is checked,
+/// so a wrong verifier or a second try spends it, and a second try also revokes the token it gave.
+priv fn exchange_code(req: http.Request, origin: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let f = Form.read(req)
+    if f.get("grant_type") != "authorization_code" { return oauth_error(400, "unsupported_grant_type", "Only authorization_code is supported") }
+    if f.get("resource").len() > 0 && !resource_ok(f.get("resource"), origin) { return oauth_error(400, "invalid_target", "This server is $origin/mcp") }
+    let hash = sha256_hex(f.get("code"))
+    let tx = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
+    let answer = provide { sql.InTx(tx) } {
+        let .Some(row) = sql"SELECT client_id, redirect_uri, challenge, member_id, can_write, expires_at FROM agent_codes WHERE hash = $hash FOR UPDATE".query_opt<CodeRow>()? else {
+            return oauth_error(400, "invalid_grant", "The code is wrong or expired")
+        }
+        if row.challenge.starts_with("used:") {
+            let given = row.challenge[5..]
+            let _ = sql"DELETE FROM agent_tokens WHERE id = $given AND kind = 'oauth'".exec()?
+            oauth_error(400, "invalid_grant", "The code was already used, so the token it gave is revoked")
+        } else {
+            let _ = sql"UPDATE agent_codes SET challenge = 'used:' WHERE hash = $hash".exec()?
+            let verifier = f.get("code_verifier")
+            let expected = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+            let client = client_of(row.client_id)?
+            if row.expires_at < now() || f.get("client_id") != row.client_id || f.get("redirect_uri") != row.redirect_uri
+                || !pkce_shape(verifier) || !std.crypto.ct_eq(expected, row.challenge) || client is .None {
+                oauth_error(400, "invalid_grant", "The code, client, redirect_uri or code_verifier does not match")
+            } else {
+                let .Some(c) = client else { fail .Missing }
+                let token = store_agent_token(row.member_id, c.name, "oauth", row.can_write, SIGN_IN_DAYS)?
+                let id = sql"SELECT id FROM agent_tokens WHERE hash = ${sha256_hex(token)}".scalar<str>()?
+                let _ = sql"UPDATE agent_codes SET challenge = ${"used:$id"} WHERE hash = $hash".exec()?
+                http.Response.json<Issued>(200, Issued { access_token: token, token_type: "Bearer", expires_in: SIGN_IN_DAYS * 24 * 3600, scope: if row.can_write { "read write" } else { "read" } })
+            }
+        }
+    }
+    sql.Db.commit(tx)?
+    done = true
+    answer.with_header("Pragma", "no-cache")
+}
