@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb to build and run SiteGore: Clang and lld, the Blood toolchain that
+# workspace.blood pins, and PostgreSQL 18 with a sitegore role and database at
+#   postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable
+# Amp snapshots the result and reruns this on an older snapshot after main moves, so every step
+# skips work it finds done. sslmode=disable because Debian's PostgreSQL serves a self-signed
+# certificate, which pkg/pg's default, prefer, refuses.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+step() {
+  local start=$SECONDS
+  echo "== $1"
+  "${@:2}"
+  echo "== $1 took $((SECONDS - start))s"
+}
+
+# PostgreSQL 18 from the PostgreSQL project's apt repository, the major version compose.yaml,
+# CI and Railway run. Debian 13 itself ships 17.
+packages() {
+  local want=(clang lld git curl ca-certificates postgresql-18)
+  dpkg-query -W -f '${Status}\n' "${want[@]}" 2>/dev/null | grep -c 'ok installed' | grep -qx "${#want[@]}" && return
+  if [ ! -f /etc/apt/sources.list.d/pgdg.sources ]; then
+    sudo install -d /usr/share/postgresql-common/pgdg
+    sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+    . /etc/os-release
+    printf 'Types: deb\nURIs: https://apt.postgresql.org/pub/repos/apt\nSuites: %s-pgdg\nComponents: main\nSigned-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc\n' "$VERSION_CODENAME" |
+      sudo tee /etc/apt/sources.list.d/pgdg.sources >/dev/null
+  fi
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${want[@]}"
+}
+
+database() {
+  if [ -d /run/systemd/system ]; then
+    sudo systemctl enable -q --now postgresql
+  else
+    sudo pg_ctlcluster 18 main status >/dev/null || sudo pg_ctlcluster 18 main start
+  fi
+  sudo -u postgres psql -q -v ON_ERROR_STOP=1 <<'SQL'
+SELECT 'CREATE ROLE sitegore LOGIN PASSWORD ''sitegore''' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'sitegore')\gexec
+SELECT 'CREATE DATABASE sitegore OWNER sitegore' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'sitegore')\gexec
+SQL
+}
+
+# Builds what .amp/services.yaml runs, so the first service start compiles nothing.
+toolchain() {
+  scripts/install-blood
+  sudo ln -sfn "$HOME/.blood/bin/blood" /usr/local/bin/blood
+  command blood pkg fetch
+  command blood build sitegore.main -o build/sitegore
+  command blood build site.main -o build/site
+}
+
+step packages packages
+step database database
+step blood toolchain

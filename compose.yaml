@@ -1,0 +1,65 @@
+# The CMS, the example site and PostgreSQL: `docker compose up`. The defaults suit a machine of
+# your own, where every port listens on 127.0.0.1 only. Set the secrets in .env before anyone
+# else can reach it; see docs/deployment.md.
+services:
+  cms:
+    build: .
+    image: sitegore
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      # sslmode=disable: the database is only reachable on compose's own network, and pkg/pg's
+      # default, prefer, refuses a server whose certificate it cannot verify.
+      DATABASE_URL: postgres://sitegore:${POSTGRES_PASSWORD:-sitegore}@postgres:5432/sitegore?sslmode=disable
+      SITEGORE_ADMIN_PASSWORD: ${SITEGORE_ADMIN_PASSWORD:-change-this-password}
+      SITEGORE_API_KEY: ${SITEGORE_API_KEY:-local-development-api-key-change-me}
+      SITEGORE_PREVIEW_URL: ${SITEGORE_SITE_URL:-http://localhost:3001}/preview
+      SITEGORE_DEMO: ${SITEGORE_DEMO:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  site:
+    image: sitegore
+    command: ["site"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      # The site fetches content from the CMS over compose's network, and gives browsers the
+      # CMS's published address for media.
+      SITEGORE_URL: http://cms:3000
+      SITEGORE_PUBLIC_URL: ${SITEGORE_CMS_URL:-http://localhost:3000}
+      SITEGORE_API_KEY: ${SITEGORE_API_KEY:-local-development-api-key-change-me}
+    depends_on:
+      cms:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sitegore
+      POSTGRES_USER: sitegore
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sitegore}
+    volumes:
+      # PostgreSQL 18 images keep their data under a versioned directory inside this mount.
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U sitegore -d sitegore"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  postgres_data:

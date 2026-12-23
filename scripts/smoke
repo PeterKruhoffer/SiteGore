@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Checks a running CMS from outside: it answers /health once its database works, and its
+# headless API refuses a request without the key and answers one with it.
+#   scripts/smoke http://127.0.0.1:3000 "$SITEGORE_API_KEY"
+# Waits up to a minute for /health, so it can follow `docker compose up -d` or a deploy.
+set -euo pipefail
+url=${1:?usage: scripts/smoke CMS_URL API_KEY}
+key=${2:?usage: scripts/smoke CMS_URL API_KEY}
+
+for _ in $(seq 60); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "$url/health")" = 200 ] && break
+  sleep 1
+done
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+expect() {
+  local want=$1 got
+  got=$(status "${@:3}")
+  [ "$got" = "$want" ] || { echo "smoke: $2 answered $got, expected $want" >&2; exit 1; }
+  echo "smoke: $2 answered $got"
+}
+expect 200 "/health" "$url/health"
+expect 401 "the API without a key" "$url/api/headless/pages"
+expect 200 "the API with the key" -H "Authorization: Bearer $key" "$url/api/headless/pages"
