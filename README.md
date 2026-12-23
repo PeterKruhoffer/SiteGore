@@ -71,6 +71,21 @@ Answers come from memory until something live changes. Once a publish is answere
 
 A site that wants editing on the page puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on the element that shows a field, and loads `/assets/bridge.js` from the CMS on its preview page only. `data-sg-region="<region>"` on the element that holds a region's components lets editors drag into it while it is empty. The top of that file describes both marks, fields inside groups and empty fields.
 
+### JavaScript sites
+
+`js/kit` (`@sitegore/kit`) does the same for a React, Next.js or Astro site, with no dependencies of its own. `createClient` reads the API on the server, and `view(content, { publicUrl })` reads fields, media, links, group entries and shared items, and gives the marks above only when the content is a preview. `richTextHtml` writes the same safe HTML as the Blood kit. `@sitegore/kit/react` and `@sitegore/kit/astro/*.astro` wrap it as `Component`, `Region`, `Text`, `RichText`, `Image`, `File`, `Item` and `Bridge`; the React ones are server components.
+
+```jsx
+const content = await cms.preview(token);
+const v = view(content, { publicUrl: process.env.SITEGORE_PUBLIC_URL });
+<Region view={v} name="main">{(c) => (
+  <Component view={v} component={c}><Text view={v} source={c} field="title" as="h2" /></Component>
+)}</Region>
+<Bridge view={v} />
+```
+
+`js/examples/next-app` (App Router) and `js/examples/astro` show every page and a preview page at `/preview`, with the headers that let only the CMS frame it. Run one with `SITEGORE_URL`, `SITEGORE_PUBLIC_URL` and `SITEGORE_API_KEY`, and set `SITEGORE_PREVIEW_URL` on the CMS to its `/preview`. In an orb, `SITE_PORT=<its port>` on `scripts/orb-gateway.mjs` puts it at the editor's address in place of the Blood site. `node --test js/kit` tests the kit.
+
 A site can also register its component types from its own code: `PUT /api/headless/component-types/{id}` with a key that has that right.
 
 ## Agents and scripts
@@ -84,6 +99,7 @@ Paste `https://<your CMS>/mcp` into an app that supports MCP and sign-in. It ope
 - **PostgreSQL** stores the data. Blood has a PostgreSQL client but no MySQL one, which BaddieCore uses.
 - **`cms/assets/admin.js`** does what only a browser can: saving while you type, rich text, dragging, uploads and the preview. The forms themselves come from Blood and post without it.
 - **`cms/assets/bridge.js`** runs in the site's preview page, where it lets an editor type and shows the component tools. It sends every change to the editor, which saves it.
+- **`js/`**: the kit and examples for JavaScript sites, which are JavaScript by nature. `kit/` is the Blood version.
 - **CSS**, and shell, YAML and TypeScript for installing and deploying. `scripts/orb-gateway.mjs` is a small Node proxy for Amp orbs only.
 
 ## Know before you rely on it

@@ -1,0 +1,16 @@
+---
+// Every published page.
+import { CmsError, view } from "@sitegore/kit";
+import Page from "../components/Page.astro";
+import { cms, publicUrl } from "../cms.js";
+
+let content;
+try {
+  content = await cms.content("/" + (Astro.params.slug ?? ""));
+} catch (error) {
+  if (error instanceof CmsError && error.redirect) return Astro.redirect(error.redirect, 301);
+  const down = !(error instanceof CmsError) || error.status === 0;
+  return new Response(down ? "The CMS is not answering. Try again in a minute." : "Not found", { status: down ? 503 : 404 });
+}
+---
+<Page view={view(content, { publicUrl })} />

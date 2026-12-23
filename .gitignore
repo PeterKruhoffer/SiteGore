@@ -4,3 +4,9 @@
 /build/
 *.log
 .env
+node_modules/
+js/examples/*/.next/
+js/examples/*/.astro/
+js/examples/*/dist/
+js/examples/*/next-env.d.ts
+js/examples/*/AGENTS.md
