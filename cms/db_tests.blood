@@ -1,0 +1,81 @@
+/// A scratch PostgreSQL schema per test. Set SITEGORE_TEST_DATABASE_URL to a database the tests
+/// may create schemas in, such as postgres://sitegore:sitegore@localhost/sitegore_test?sslmode=disable.
+namespace sitegore
+
+@derive(Show)
+struct NoTestDatabase { fix: str }
+
+fn scratch_url() -> str needs { std.sys.Env, std.r#test.Asserts } fails { NoTestDatabase } {
+    let url = std.sys.Env.var("SITEGORE_TEST_DATABASE_URL") ?? ""
+    if url.len() == 0 {
+        std.r#test.fail_msg("No database: set SITEGORE_TEST_DATABASE_URL to a PostgreSQL database these tests may create schemas in, such as postgres://user:pass@localhost/sitegore_test?sslmode=disable")
+        fail NoTestDatabase { fix: "set SITEGORE_TEST_DATABASE_URL" }
+    }
+    url
+}
+
+/// A one-connection pool on the test database, so a schema chosen with [[fresh_schema]] holds
+/// for the whole test.
+fn scratch_pool() -> sql.pg.Pool needs { std.sys.Env, std.r#test.Asserts } fails { NoTestDatabase, pg.Error, sql.Error } {
+    let config = sql.pg.PoolConfig.from_pg(pg.Config.from_url(scratch_url()?)?)
+    config.max_size = 1
+    sql.pg.Pool.open(config)?
+}
+
+/// Creates empty tables in a schema of their own and returns the schema, for [[drop_schema]].
+fn fresh_schema() -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let schema = "t_${random_hex(8)}"
+    let _ = sql"CREATE SCHEMA ${sql.ident(schema)}".exec()?
+    let _ = sql"SET search_path TO ${sql.ident(schema)}".exec()?
+    migrate()?
+    schema
+}
+
+fn drop_schema(schema: str) needs { sql.Db } {
+    let _ = (try sql"DROP SCHEMA ${sql.ident(schema)} CASCADE".exec()).ok()
+}
+
+/// 2026-12-24T00:00:00Z, where the test clock starts.
+const T0: i64 = 1_798_070_400
+
+fn start_clock() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(T0)) }
+
+fn boss() -> Actor { Actor { id: "admin", name: "Admin", role: .Admin, paths: [] } }
+fn reviewer() -> Actor { Actor { id: "rita", name: "Rita", role: .Reviewer, paths: [] } }
+fn editor(move paths: Vec<str>) -> Actor { Actor { id: "eddie", name: "Eddie", role: .Editor, paths } }
+
+/// A page on the starter template, saved and ready to publish.
+fn page_at(title: str, slug: str) -> Page needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    create_page(boss(), title, slug, "standard")?
+}
+
+fn publish_now(p: Page) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let current = load_page(boss(), p.id)?
+    publish_page(boss(), p.id, current.revision, .None, .None)?
+}
+
+fn live_title(slug: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    match live_content(slug)? { .Some(c) => c.page.title.clone(), .None => "" }
+}
+
+fn advance(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(seconds)) }
+
+fn is_conflict(f: Fault) -> bool { f is .Conflict { .. } }
+fn is_forbidden(f: Fault) -> bool { f is .Forbidden { .. } }
+
+test "probe" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                assert now() == T0
+                set_setting("a", "b")?
+                assert setting("a")? == "b"
+            }
+        }
+    }
+}

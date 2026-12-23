@@ -1,0 +1,71 @@
+/// Listings over published pages: filters, sorting and paging, against PostgreSQL.
+namespace sitegore
+
+fn page_with(title: str, slug: str, fields: str) -> Page needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault, std.json.Bad } {
+    let p = page_at(title, slug)?
+    p.fields = std.json.Value.parse(fields)?
+    let saved = save_page(boss(), move p)?
+    publish_now(saved)?
+    saved
+}
+
+fn slugs(q: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
+    [p.slug.clone() for p in query_pages(Query.parse(q, true)?)?.pages]
+}
+
+fn refused(q: str) -> bool needs { sql.Db } fails { sql.Error, Fault } {
+    try { let _ = query_pages(Query.parse(q, true)?)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+}
+
+test "listings filter, sort and page published pages only" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = page_with("News", "/news", "{}")?
+                let _ = page_with("Alpha", "/news/a", "{\"order\":3,\"nav_title\":\"First\"}")?
+                let b = page_with("Bravo", "/news/b", "{\"order\":1,\"hide_in_menu\":true}")?
+                let _ = page_with("Deep", "/news/b/deep", "{\"order\":2}")?
+                let _ = page_with("Charlie", "/news/c", "{\"nav_title\":\"\"}")?
+                let _ = page_with("Newsletter", "/newsletter", "{\"order\":10}")?
+                let _ = page_at("Draft only", "/news/draft")?
+                let changed = load_page(boss(), b.id)?
+                changed.title = "Bravo, unpublished edit"
+                let _ = save_page(boss(), move changed)?
+
+                assert slugs("parent=/news")? == ["/news/a", "/news/b", "/news/c"]
+                assert slugs("under=/news")? == ["/news/a", "/news/b", "/news/b/deep", "/news/c"]
+                assert slugs("under=/news&sort=field.order")? == ["/news/b", "/news/b/deep", "/news/a", "/news/c"]
+                assert slugs("under=/news&sort=-field.order")? == ["/news/a", "/news/b/deep", "/news/b", "/news/c"]
+                assert slugs("under=/news&sort=-title")? == ["/news/b/deep", "/news/c", "/news/b", "/news/a"]
+                assert slugs("field.order.gte=2&field.order.lt=10")? == ["/news/a", "/news/b/deep"]
+                assert slugs("field.order=1&field.order=3")? == ["/news/a", "/news/b"]
+                // Unset, empty and missing equal only the empty value or false.
+                assert slugs("parent=/news&field.hide_in_menu=false")? == ["/news/a", "/news/c"]
+                assert slugs("parent=/news&field.nav_title=")? == ["/news/b", "/news/c"]
+                assert slugs("parent=/news&field.order.gt=0")? == ["/news/a", "/news/b"]
+
+                let page = query_pages(Query.parse("under=/news&sort=slug&limit=2&offset=1", true)?)?
+                assert page.total == 4
+                assert [p.slug.clone() for p in page.pages] == ["/news/b", "/news/b/deep"]
+                assert page.pages[0].title == "Bravo"
+                let picked = query_pages(Query.parse("parent=/news&fields=nav_title&limit=1", true)?)?
+                assert picked.pages[0].fields.encode() == "{\"nav_title\":\"First\"}"
+
+                assert refused("limit=0")?
+                assert refused("limit=101")?
+                assert refused("offset=-1")?
+                assert refused("sort=date")?
+                assert refused("parent=news")?
+                assert refused("field.order.near=1")?
+                assert refused("limit=1&limit=2")?
+                assert refused("colour=red")?
+            }
+        }
+    }
+}

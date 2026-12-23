@@ -60,9 +60,10 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
     let before = live_paths(id)?
     let paths: Vec<str> = [slug.clone()]
     for alias in snap.page.aliases { paths.push(alias.clone()) }
+    refuse_taken(id, paths)?
+    // A schedule holds paths its draft may have left since, which another draft may have taken.
     for path in paths {
-        let taken = sql"SELECT title FROM snapshots s WHERE page_id <> $id AND (slug = $path OR EXISTS (SELECT 1 FROM live_aliases a WHERE a.page_id = s.page_id AND a.path = $path))".scalar_opt<str>()?
-        if taken is .Some(title) { fail .Conflict { message: "$path is already live as $title" } }
+        if draft_holding(id, path)? is .Some(title) { fail .Conflict { message: "$path is now used by the draft of $title" } }
     }
     let expiry = match unpublish_at {
         .Some(t) => Option.Some(t),
@@ -88,7 +89,16 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
     set_published(id, .Some(revision))?
     add_history(snap.page, "published", actor_id, via, .Some(doc))?
     for path in before { if !paths.contains(path) { paths.push(path.clone()) } }
+    paths.sort()
     announce(Event { event: "page.published", page_id: .Some(id), revision: .Some(revision), slug: .Some(slug), paths })?
+}
+
+/// Refuses paths another page is live at.
+priv fn refuse_taken(id: str, paths: Vec<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    for path in paths {
+        let taken = sql"SELECT title FROM snapshots WHERE page_id <> $id AND (slug = $path OR page_id IN (SELECT page_id FROM live_aliases WHERE path = $path))".scalar_opt<str>()?
+        if taken is .Some(title) { fail .Conflict { message: "$path is already live as $title" } }
+    }
 }
 
 /// Every path that answers with the page now: its live path and aliases.
@@ -98,7 +108,12 @@ priv fn live_paths(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
 
 priv fn check_times(publish_at: Option<i64>, unpublish_at: Option<i64>) -> () needs { std.sys.Clock } fails { Fault } {
     let t = now()
-    if publish_at is .Some(p) { if p <= t { fail .Bad { message: "The publishing time has already passed" } } }
+    let latest = t + 10 * 366 * 24 * 3600
+    if publish_at is .Some(p) {
+        if p <= t { fail .Bad { message: "The publishing time has already passed" } }
+        if p > latest { fail .Bad { message: "The publishing time is more than ten years ahead" } }
+    }
+    if unpublish_at is .Some(u) { if u > latest { fail .Bad { message: "The page can go offline at most ten years ahead" } } }
     if unpublish_at is .Some(u) {
         if u <= (publish_at ?? t) { fail .Bad { message: "The page must go offline after it goes live, and in the future" } }
     }
@@ -123,7 +138,12 @@ pub fn publish_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64
     let snap = snapshot_page(page, known()?)?
     match publish_at {
         .None => go_live(actor.id, move snap, unpublish_at, "")?,
-        .Some(at) => schedule_snapshot(actor, snap, at, unpublish_at)?,
+        .Some(at) => {
+            let paths: Vec<str> = [snap.page.slug.clone()]
+            for alias in snap.page.aliases { paths.push(alias.clone()) }
+            refuse_taken(id, paths)?
+            schedule_snapshot(actor, snap, at, unpublish_at)?
+        },
     }
 }
 
@@ -167,12 +187,15 @@ pub fn set_expiry(actor: Actor, id: str, at: Option<i64>) -> () needs { sql.Db, 
 pub fn unpublish_page(actor: Actor, id: str, via: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     need_publisher(actor)?
     let page = load_page(actor, id)?
+    // By hand, a page goes offline for good: a pending schedule would bring it back.
+    if sql"DELETE FROM schedules WHERE page_id = $id".exec()? > 0 { add_history(page, "schedule_cancelled", actor.id, "", .None)? }
     take_offline(actor.id, page, via)?
 }
 
 priv fn take_offline(actor_id: str, page: Page, via: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let paths = live_paths(page.id)?
     if paths.len() == 0 { return }
+    paths.sort()
     let _ = sql"DELETE FROM snapshots WHERE page_id = ${page.id}".exec()?
     set_published(page.id, .None)?
     add_history(page, "unpublished", actor_id, via, .None)?
@@ -217,7 +240,7 @@ pub fn decide_review(actor: Actor, id: str, submission: str, approve: bool, feed
         return
     }
     let snap = snapshot_page(page, known()?)?
-    if page.revision != review.revision || std.json.encode<Snapshot>(snap) != review.doc {
+    if page.revision != review.revision || review_form(snap) != review_form(from_doc<Snapshot>(review.doc)?) {
         fail .Conflict { message: "The page changed after it was submitted. Ask for a new submission" }
     }
     let _ = sql"UPDATE reviews SET status = 'approved', feedback = $feedback, reviewed_by = ${actor.id} WHERE page_id = $id".exec()?
@@ -227,6 +250,13 @@ pub fn decide_review(actor: Actor, id: str, submission: str, approve: bool, feed
         check_times(.None, review.unpublish_at)?
         go_live(actor.id, move snap, review.unpublish_at, "review")?
     }
+}
+
+/// A snapshot as approval compares it: media by ID only, so a changed alt text does not count.
+priv fn review_form(snap: Snapshot) -> str {
+    let ids = std.text.join([m.id.clone() for m in snap.media], ",")
+    let bare = Snapshot { page: snap.page.clone(), template: snap.template.clone(), component_types: snap.component_types.clone() }
+    "${std.json.encode<Snapshot>(bare)} $ids"
 }
 
 pub fn page_history(id: str) -> Vec<HistoryRow> needs { sql.Db } fails { sql.Error } {
@@ -257,6 +287,12 @@ pub fn run_due() -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { 
     let done: u64 = 0
     for id in sql.column<str>(sql"SELECT page_id FROM schedules WHERE publish_at <= $t AND error = '' ORDER BY publish_at")? {
         let .Some(s) = schedule_of(id)? else { continue }
+        // An expiry that came before this publication happened first, while the server was down,
+        // and must not carry over to the new revision.
+        if sql"SELECT page_id FROM snapshots WHERE page_id = $id AND unpublish_at <= ${s.publish_at}".scalar_opt<str>()? is .Some(_) {
+            expire(id)?
+            done += 1
+        }
         let doc = sql"SELECT doc FROM schedules WHERE page_id = $id".scalar<str>()?
         let why = try {
             // A page whose whole online period passed while the server was down is never shown.
@@ -272,10 +308,14 @@ pub fn run_due() -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { 
         done += 1
     }
     for id in sql.column<str>(sql"SELECT page_id FROM snapshots WHERE unpublish_at <= $t")? {
-        let doc = sql"SELECT doc FROM pages WHERE id = $id".scalar<str>()?
-        let by = sql"SELECT coalesce(unpublish_by, published_by) FROM snapshots WHERE page_id = $id".scalar<str>()?
-        take_offline(by, from_doc<Page>(doc)?, "expiry")?
+        expire(id)?
         done += 1
     }
     done
+}
+
+priv fn expire(id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let doc = sql"SELECT doc FROM pages WHERE id = $id".scalar<str>()?
+    let by = sql"SELECT coalesce(unpublish_by, published_by) FROM snapshots WHERE page_id = $id".scalar<str>()?
+    take_offline(by, from_doc<Page>(doc)?, "expiry")?
 }

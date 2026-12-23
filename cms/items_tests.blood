@@ -1,0 +1,235 @@
+/// Shared items, editors' paths and deletes, against PostgreSQL.
+namespace sitegore
+
+fn refers_to(field: str, id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push(field, std.json.Value.Str(id.clone()))
+    o.finish()
+}
+
+/// A person who may name a friend, and a profile template whose pages name a person.
+fn person_types() needs { sql.Db } fails { sql.Error, Fault } {
+    save_item_type(ItemType { id: "person", name: "Person", fields: [
+        Field { name: "friend", label: "Friend", kind: .Item, item_types: ["person"] },
+    ] })?
+    save_template(Template { id: "profile", name: "Profile", fields: [
+        Field { name: "person", label: "Person", kind: .Item, item_types: ["person"] },
+    ] })?
+}
+
+fn person(name: str, friend: str) -> Item needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let item = create_item(boss(), "person", name)?
+    if friend.len() > 0 { item.fields = refers_to("friend", friend) }
+    save_item(boss(), move item)?
+}
+
+fn profile(slug: str, person_id: str) -> Page needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let p = create_page(boss(), "Profile", slug, "profile")?
+    p.fields = refers_to("person", person_id)
+    save_page(boss(), move p)?
+}
+
+fn item_ids(c: Content) -> Vec<str> { [i.id.clone() for i in c.items] }
+
+test "an item reaches a live page through another item, and only once it is live" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let b = person("Bea", "")?
+                let a = person("Ann", b.id)?
+                let p = profile("/ann", a.id)?
+                let with_alias = load_page(boss(), p.id)?
+                with_alias.aliases = ["/people/ann"]
+                let _ = save_page(boss(), move with_alias)?
+                publish_now(p)?
+                publish_item(boss(), a.id, a.revision)?
+                let .Some(first) = live_content("/ann")? else { assert false; return }
+                assert item_ids(first) == [a.id.clone()]
+                publish_item(boss(), b.id, b.revision)?
+                let .Some(second) = live_content("/ann")? else { assert false; return }
+                assert item_ids(second).len() == 2
+                assert item_ids(second).contains(b.id)
+                // B's event names the page that shows it through A, with its alias.
+                let payload = sql"SELECT payload FROM deliveries WHERE event = 'item.published' ORDER BY id DESC LIMIT 1".scalar<str>()?
+                let e = std.json.decode<Event>(payload)?
+                assert e.item_id == .Some(b.id.clone())
+                assert e.paths == ["/ann", "/people/ann"]
+                // A draft of B stays off the live page.
+                let draft = load_item(b.id)?
+                draft.name = "Bea, draft"
+                let _ = save_item(boss(), move draft)?
+                let .Some(third) = live_content("/ann")? else { assert false; return }
+                assert third.items.any({ i => i.name == "Bea" })
+                assert !third.items.any({ i => i.name == "Bea, draft" })
+                unpublish_item(boss(), b.id)?
+                let .Some(fourth) = live_content("/ann")? else { assert false; return }
+                assert item_ids(fourth) == [a.id.clone()]
+            }
+        }
+    }
+}
+
+test "items that refer to each other in a cycle resolve once each" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let a = person("Ann", "")?
+                let b = person("Bea", a.id)?
+                a.fields = refers_to("friend", b.id)
+                let a2 = save_item(boss(), move a)?
+                publish_item(boss(), a2.id, a2.revision)?
+                publish_item(boss(), b.id, b.revision)?
+                let p = profile("/ann", a2.id)?
+                publish_now(p)?
+                let .Some(c) = live_content("/ann")? else { assert false; return }
+                assert c.items.len() == 2
+                assert pages_showing(b.id)?.len() == 1
+                let self_loop = person("Cy", "")?
+                self_loop.fields = refers_to("friend", self_loop.id)
+                let cy = save_item(boss(), move self_loop)?
+                publish_item(boss(), cy.id, cy.revision)?
+                assert resolve_items([cy.id.clone()], false)?.len() == 1
+            }
+        }
+    }
+}
+
+test "editors reach only the paths they were given" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let ed = editor(["/blog"])
+                let about = page_at("About", "/about")?
+                let blogroll = page_at("Blogroll", "/blogroll")?
+                let mine = create_page(ed, "Post", "/blog/post", "standard")?
+                let _ = create_page(ed, "Blog", "/blog", "standard")?
+                assert [r.slug.clone() for r in list_pages(ed)?] == ["/blog", "/blog/post"]
+                let outside = try { let _ = create_page(ed, "X", "/x", "standard")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert outside
+                // A shared prefix is not a grant.
+                let prefix = try { let _ = load_page(ed, blogroll.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert prefix
+                let read = try { let _ = load_page(ed, about.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert read
+                let moved = load_page(ed, mine.id)?
+                moved.slug = "/elsewhere"
+                let move_out = try { let _ = save_page(ed, move moved)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert move_out
+                let aliased = load_page(ed, mine.id)?
+                aliased.aliases = ["/promo"]
+                let alias_out = try { let _ = save_page(ed, move aliased)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert alias_out
+                // Saving someone else's page under its ID is reading it too.
+                let forged = load_page(ed, mine.id)?
+                forged.id = about.id.clone()
+                forged.revision = 1
+                let forge = try { let _ = save_page(ed, move forged)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert forge
+                assert load_page(boss(), about.id)?.title == "About"
+                // Moving a page within the grant takes its children only when they stay inside.
+                let parent = load_page(ed, mine.id)?
+                parent.slug = "/blog/posts"
+                let _ = save_page(ed, move parent)?
+                let dup = try { let _ = duplicate_page(ed, about.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert dup
+                let submit = try { submit_page(ed, about.id, 1, .None, .None)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert submit
+                let del = try { delete_page(ed, mine.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert del
+                let item_pub = try { publish_item(ed, "nothing", 1)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert item_pub
+            }
+        }
+    }
+}
+
+test "deletes refuse while something still uses the page, item or definition" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let parent = page_at("Parent", "/parent")?
+                let child = page_at("Child", "/parent/child")?
+                let below = try { delete_page(boss(), parent.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert below
+                let a = person("Ann", "")?
+                let p = profile("/ann", a.id)?
+                let used_item = try { delete_item(boss(), a.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert used_item
+                let used_template = try { delete_template("profile")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert used_template
+                let used_type = try { delete_item_type("person")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert used_type
+                let used_component = try { delete_component_type("hero")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert used_component
+                // A page that another page links to stays.
+                let link = load_page(boss(), child.id)?
+                link.components = [Component { id: "c1", type_id: "cards", slot: "main", fields: std.json.Value.parse("{\"cards\":[{\"title\":\"Go\",\"link\":\"${p.id}\"}]}")? }]
+                let _ = save_page(boss(), move link)?
+                let linked = try { delete_page(boss(), p.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert linked
+                // Deleting a live page takes it offline and says so.
+                let lone = page_at("Lone", "/lone")?
+                publish_now(lone)?
+                delete_page(boss(), lone.id)?
+                assert live_content("/lone")? is .None
+                assert event_kinds()?.contains("page.unpublished")
+            }
+        }
+    }
+}
+
+test "live items carry no unpublished flag, editing previews mark changed drafts" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let a = person("Ann", "")?
+                publish_item(boss(), a.id, a.revision)?
+                let live = resolve_items([a.id.clone()], false)?
+                assert !std.json.encode<Vec<PublishedItem>>(live).contains("unpublished")
+                let same = resolve_items([a.id.clone()], true)?
+                assert same[0].unpublished is .None
+                let draft = load_item(a.id)?
+                draft.name = "Ann B"
+                let _ = save_item(boss(), move draft)?
+                let changed = resolve_items([a.id.clone()], true)?
+                assert std.json.encode<Vec<PublishedItem>>(changed).contains("\"unpublished\":true")
+            }
+        }
+    }
+}

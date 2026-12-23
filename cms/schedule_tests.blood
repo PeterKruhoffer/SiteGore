@@ -1,0 +1,322 @@
+/// Schedules, expiry, reviews and the events they record, against PostgreSQL.
+namespace sitegore
+
+fn events() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT payload FROM deliveries ORDER BY id")?
+}
+
+fn event_kinds() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT event FROM deliveries ORDER BY id")?
+}
+
+test "a scheduled page goes live at its time and offline at its expiry" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let p = page_at("Sale", "/sale")?
+                publish_page(boss(), p.id, 1, .Some(T0 + 100), .Some(T0 + 200))?
+                advance(50)
+                let _ = run_due()?
+                assert live_content("/sale")? is .None
+                advance(60)
+                let _ = run_due()?
+                assert live_title("/sale")? == "Sale"
+                assert schedule_of(p.id)? is .None
+                advance(100)
+                let _ = run_due()?
+                assert live_content("/sale")? is .None
+                assert load_page(boss(), p.id)?.published_revision is .None
+                assert event_kinds()? == ["page.published", "page.unpublished"]
+            }
+        }
+    }
+}
+
+test "a schedule whose whole time online passed while the server was down never shows" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("Sale", "/sale")?
+                publish_page(boss(), p.id, 1, .Some(T0 + 100), .Some(T0 + 200))?
+                advance(1000)
+                let _ = run_due()?
+                assert live_content("/sale")? is .None
+                let .Some(s) = schedule_of(p.id)? else { assert false; return }
+                assert s.error.len() > 0
+                // Waiting for a person, it is not tried again.
+                let _ = run_due()?
+                assert live_content("/sale")? is .None
+            }
+        }
+    }
+}
+
+test "an expiry that came before a scheduled revision does not take that revision down" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("News", "/news")?
+                publish_page(boss(), p.id, 1, .None, .Some(T0 + 100))?
+                let next = load_page(boss(), p.id)?
+                next.title = "News, part two"
+                let saved = save_page(boss(), move next)?
+                publish_page(boss(), p.id, saved.revision, .Some(T0 + 500), .None)?
+                // Running all along, the page goes offline at +100 and comes back for good at +500.
+                // A server that was down from +50 to +600 must end the same way.
+                advance(600)
+                let _ = run_due()?
+                assert live_title("/news")? == "News, part two"
+                advance(10_000)
+                let _ = run_due()?
+                assert live_title("/news")? == "News, part two"
+            }
+        }
+    }
+}
+
+test "a revision scheduled inside the online period keeps the expiry" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("News", "/news")?
+                publish_page(boss(), p.id, 1, .None, .Some(T0 + 500))?
+                let next = load_page(boss(), p.id)?
+                next.title = "News, updated"
+                let saved = save_page(boss(), move next)?
+                publish_page(boss(), p.id, saved.revision, .Some(T0 + 100), .None)?
+                advance(600)
+                let _ = run_due()?
+                assert live_content("/news")? is .None
+            }
+        }
+    }
+}
+
+test "an approval publishes exactly what was submitted and refuses a page changed since" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let ed = editor(["/blog"])
+                let p = create_page(ed, "Post", "/blog/post", "standard")?
+                let refused = try { publish_page(ed, p.id, 1, .None, .None)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert refused
+                submit_page(ed, p.id, 1, .None, .None)?
+                let .Some(first) = review_of(p.id)? else { assert false; return }
+                let changed = load_page(ed, p.id)?
+                changed.title = "Post, changed after submitting"
+                let _ = save_page(ed, move changed)?
+                let stale = try { decide_review(reviewer(), p.id, first.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert stale
+                assert live_content("/blog/post")? is .None
+                submit_page(ed, p.id, 2, .None, .None)?
+                // The first submission was replaced.
+                let replaced = try { decide_review(reviewer(), p.id, first.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert replaced
+                let .Some(second) = review_of(p.id)? else { assert false; return }
+                decide_review(reviewer(), p.id, second.submission_id, true, "")?
+                assert live_title("/blog/post")? == "Post, changed after submitting"
+                let twice = try { decide_review(reviewer(), p.id, second.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert twice
+            }
+        }
+    }
+}
+
+test "an approved review with a passed time goes live at once" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let ed = editor(["/blog"])
+                let p = create_page(ed, "Post", "/blog/post", "standard")?
+                submit_page(ed, p.id, 1, .Some(T0 + 100), .None)?
+                let .Some(r) = review_of(p.id)? else { assert false; return }
+                advance(200)
+                decide_review(reviewer(), p.id, r.submission_id, true, "")?
+                assert live_title("/blog/post")? == "Post"
+            }
+        }
+    }
+}
+
+test "events name every path that changed, sorted" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let p = page_at("Team", "/team")?
+                let draft = load_page(boss(), p.id)?
+                draft.aliases = ["/people"]
+                let _ = save_page(boss(), move draft)?
+                publish_now(p)?
+                let moved = load_page(boss(), p.id)?
+                moved.slug = "/about-team"
+                moved.aliases = []
+                let _ = save_page(boss(), move moved)?
+                publish_now(p)?
+                unpublish_page(boss(), p.id, "")?
+                let sent = events()?
+                assert sent.len() == 3
+                let second = std.json.decode<Event>(sent[1])?
+                assert second.event == "page.published"
+                assert second.slug == .Some("/about-team")
+                assert second.paths == ["/about-team", "/people", "/team"]
+                let third = std.json.decode<Event>(sent[2])?
+                assert third.event == "page.unpublished"
+                assert third.paths == ["/about-team"]
+                assert third.revision is .None
+                assert third.slug is .None
+                // Without a webhook nothing is recorded.
+                assert sql"SELECT count(*) FROM deliveries WHERE event_id = ''".scalar<i64>()? == 0
+            }
+        }
+    }
+}
+
+test "a new alt text does not block approval, a changed image does" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let ed = editor(["/blog"])
+                let one = add_media(ed, "one.png", b"\x89PNG\r\n\x1a\none")?
+                let two = add_media(ed, "two.png", b"\x89PNG\r\n\x1a\ntwo")?
+                let p = create_page(ed, "Post", "/blog/post", "standard")?
+                p.seo.image = .Some(one.id.clone())
+                let p = save_page(ed, move p)?
+                submit_page(ed, p.id, p.revision, .None, .None)?
+                describe_media(one.id, "A new description", "Folder")?
+                let .Some(r) = review_of(p.id)? else { assert false; return }
+                decide_review(reviewer(), p.id, r.submission_id, true, "")?
+                let .Some(live) = live_content("/blog/post")? else { assert false; return }
+                // Approval publishes the current alt text, and folders stay out of content.
+                assert live.media[0].alt == "A new description"
+                assert !std.json.encode<Content>(live).contains("folder")
+                let q = load_page(ed, p.id)?
+                q.seo.image = .Some(two.id.clone())
+                let q = save_page(ed, move q)?
+                submit_page(ed, q.id, q.revision, .None, .None)?
+                let .Some(r2) = review_of(p.id)? else { assert false; return }
+                let swapped = load_page(boss(), p.id)?
+                swapped.seo.image = .Some(one.id.clone())
+                swapped.title = "Post"
+                let swapped = save_page(boss(), move swapped)?
+                let again = load_page(boss(), p.id)?
+                again.seo.image = .Some(two.id.clone())
+                let _ = save_page(boss(), move again)?
+                // Same content, but the revision moved on.
+                let stale = try { decide_review(reviewer(), p.id, r2.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert stale
+                assert swapped.revision > 0
+            }
+        }
+    }
+}
+
+test "schedules refuse paths live elsewhere and times too far ahead, and unpublishing cancels them" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("Sale", "/sale")?
+                let far = try { publish_page(boss(), p.id, 1, .Some(T0 + 11 * 366 * 24 * 3600), .None)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert far
+                publish_now(p)?
+                publish_page(boss(), p.id, 1, .Some(T0 + 100), .None)?
+                unpublish_page(boss(), p.id, "")?
+                assert schedule_of(p.id)? is .None
+                advance(200)
+                let _ = run_due()?
+                assert live_content("/sale")? is .None
+                // A page live at a path blocks another page's schedule for it.
+                publish_now(p)?
+                let other = page_at("Other", "/other")?
+                let moved = load_page(boss(), p.id)?
+                moved.slug = "/sale-2024"
+                let _ = save_page(boss(), move moved)?
+                let o = load_page(boss(), other.id)?
+                o.aliases = ["/sale"]
+                let blocked = try { let _ = save_page(boss(), move o)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert blocked
+            }
+        }
+    }
+}
+
+test "a schedule fails when another draft took its path after it was made" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let a = page_at("A", "/a")?
+                publish_page(boss(), a.id, 1, .Some(T0 + 100), .None)?
+                let moved = load_page(boss(), a.id)?
+                moved.slug = "/b"
+                let _ = save_page(boss(), move moved)?
+                let _ = page_at("Newcomer", "/a")?
+                advance(200)
+                let _ = run_due()?
+                assert live_content("/a")? is .None
+                let .Some(s) = schedule_of(a.id)? else { assert false; return }
+                assert s.error.contains("Newcomer")
+            }
+        }
+    }
+}

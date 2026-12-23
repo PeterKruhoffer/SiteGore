@@ -1,0 +1,217 @@
+/// Publishing, unpublishing, aliases, moves and path conflicts, against PostgreSQL.
+namespace sitegore
+
+test "a saved draft stays off the API until it is published" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("About", "/about")?
+                assert live_content("/about")? is .None
+                assert query_pages(Query {})?.total == 0
+                publish_now(p)?
+                let draft = load_page(boss(), p.id)?
+                draft.title = "About us, draft"
+                let saved = save_page(boss(), move draft)?
+                assert live_title("/about")? == "About"
+                let listed = query_pages(Query {})?
+                assert listed.total == 1
+                assert listed.pages[0].title == "About"
+                assert listed.pages[0].revision == 1
+                // The preview shows the draft, the API the publication.
+                assert draft_content(p.id, false)?.page.title == "About us, draft"
+                publish_page(boss(), p.id, saved.revision, .None, .None)?
+                assert live_title("/about")? == "About us, draft"
+            }
+        }
+    }
+}
+
+test "unpublishing takes the page and its aliases offline and keeps the draft" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("About", "/about")?
+                let draft = load_page(boss(), p.id)?
+                draft.aliases = ["/about-us"]
+                let _ = save_page(boss(), move draft)?
+                publish_now(p)?
+                assert alias_target("/about-us")? == .Some("/about")
+                unpublish_page(boss(), p.id, "")?
+                assert live_content("/about")? is .None
+                assert alias_target("/about-us")? is .None
+                let kept = load_page(boss(), p.id)?
+                assert kept.published_revision is .None
+                assert kept.aliases.len() == 1
+                let q = page_at("Other", "/other")?
+                let other = load_page(boss(), q.id)?
+                other.aliases = ["/about-us"]
+                // The first page's draft still claims it, so it is refused.
+                let refused = try { let _ = save_page(boss(), move other)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert refused
+            }
+        }
+    }
+}
+
+test "a live alias blocks other drafts until the page is published without it" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("About", "/about")?
+                let draft = load_page(boss(), p.id)?
+                draft.aliases = ["/old"]
+                let saved = save_page(boss(), move draft)?
+                publish_now(p)?
+                saved.aliases = []
+                let _ = save_page(boss(), move saved)?
+                // Only the draft dropped /old; it still answers live.
+                let refused = try { let _ = page_at("Old", "/old")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert refused
+                publish_now(p)?
+                assert alias_target("/old")? is .None
+                let _ = page_at("Old", "/old")?
+            }
+        }
+    }
+}
+
+test "moving a page takes the pages below it along, live paths stay until publication" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let a = page_at("A", "/a")?
+                let b = page_at("B", "/a/b")?
+                let c = page_at("C", "/a/b/c")?
+                let ab = page_at("AB", "/ab")?
+                publish_now(a)?
+                publish_now(b)?
+                let moving = load_page(boss(), a.id)?
+                moving.slug = "/x"
+                let _ = save_page(boss(), move moving)?
+                assert load_page(boss(), b.id)?.slug == "/x/b"
+                assert load_page(boss(), c.id)?.slug == "/x/b/c"
+                // A sibling that merely shares the prefix stays.
+                assert load_page(boss(), ab.id)?.slug == "/ab"
+                assert live_title("/a/b")? == "B"
+                assert live_title("/x/b")? == ""
+                // The child's draft moved without anyone saving it, so a stale editor is told.
+                let stale = try { publish_page(boss(), b.id, 1, .None, .None)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert stale
+                publish_now(b)?
+                assert live_title("/x/b")? == "B"
+                assert live_content("/a/b")? is .None
+            }
+        }
+    }
+}
+
+test "two draft pages can swap paths through a third" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let x = page_at("X", "/x")?
+                let y = page_at("Y", "/y")?
+                let _ = page_at("X child", "/x/kid")?
+                let step = load_page(boss(), x.id)?
+                step.slug = "/tmp"
+                let _ = save_page(boss(), move step)?
+                let step2 = load_page(boss(), y.id)?
+                step2.slug = "/x"
+                let _ = save_page(boss(), move step2)?
+                let step3 = load_page(boss(), x.id)?
+                step3.slug = "/y"
+                let _ = save_page(boss(), move step3)?
+                assert load_page(boss(), x.id)?.slug == "/y"
+                assert load_page(boss(), y.id)?.slug == "/x"
+                let paths = [r.slug.clone() for r in list_pages(boss())?]
+                assert paths.contains("/y/kid")
+                // A move onto a used path is refused and changes nothing.
+                let clash = load_page(boss(), x.id)?
+                clash.slug = "/x"
+                let refused = try { let _ = save_page(boss(), move clash)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert refused
+            }
+        }
+    }
+}
+
+test "a draft cannot take a path another page is still live at" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("P", "/p")?
+                publish_now(p)?
+                let moved = load_page(boss(), p.id)?
+                moved.slug = "/q"
+                let _ = save_page(boss(), move moved)?
+                let refused = try { let _ = page_at("New P", "/p")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert refused
+                publish_now(p)?
+                assert live_title("/q")? == "P"
+                let _ = page_at("New P", "/p")?
+            }
+        }
+    }
+}
+
+test "stale revisions are refused" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("P", "/p")?
+                let mine = load_page(boss(), p.id)?
+                let theirs = load_page(boss(), p.id)?
+                theirs.title = "Theirs"
+                let _ = save_page(boss(), move theirs)?
+                mine.title = "Mine"
+                let save_refused = try { let _ = save_page(boss(), move mine)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert save_refused
+                let publish_refused = try { publish_page(boss(), p.id, 1, .None, .None)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert publish_refused
+                assert live_content("/p")? is .None
+            }
+        }
+    }
+}

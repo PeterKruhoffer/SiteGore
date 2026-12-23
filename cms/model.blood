@@ -114,7 +114,7 @@ pub struct Media {
     content_type: str,
     size: i64,
     alt: str,
-    folder: str = "",
+    @std.Json(omit_empty: true) folder: str = "",
     uploaded_by: str,
     created_at: i64,
 }
@@ -152,7 +152,7 @@ pub struct PublishedItem {
     revision: i64,
     definitions: Vec<Field> = [],
     media: Vec<Media> = [],
-    unpublished: bool = false,
+    @std.Json(omit_empty: true) unpublished: Option<bool> = .None,
 }
 
 /// What a site renders: a snapshot plus the links and items that are live right now.
