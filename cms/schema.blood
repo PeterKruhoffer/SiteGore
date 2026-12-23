@@ -66,7 +66,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 7, name: "trash", up: TRASH },
         sql.Migration { version: 8, name: "media hash", up: MEDIA_HASH },
         sql.Migration { version: 9, name: "openid", up: OPENID },
-        sql.Migration { version: 10, name: "devices", up: DEVICES }])?
+        sql.Migration { version: 10, name: "devices", up: DEVICES },
+        sql.Migration { version: 11, name: "groups", up: GROUPS }])?
 }
 
 const UNDO: str = """
@@ -152,4 +153,19 @@ const DEVICES: str = """
         digest TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, expires_at BIGINT NOT NULL);
     CREATE INDEX devices_member ON devices(member_id);
     ALTER TABLE login_failures ADD COLUMN device TEXT NOT NULL DEFAULT '';
+    """
+
+/// Groups of members, and `member_paths`: a member's own paths and their groups', as JSON. See
+/// groups.blood.
+const GROUPS: str = """
+    CREATE TABLE groups(id TEXT PRIMARY KEY, name TEXT NOT NULL, paths TEXT NOT NULL DEFAULT '[]');
+    CREATE TABLE member_groups(
+        member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE, PRIMARY KEY (member_id, group_id));
+    CREATE INDEX member_groups_group ON member_groups(group_id);
+    CREATE FUNCTION member_paths(member TEXT) RETURNS TEXT LANGUAGE sql STABLE AS
+        'SELECT coalesce(json_agg(p ORDER BY p), ''[]'')::text FROM (
+            SELECT jsonb_array_elements_text(paths::jsonb) AS p FROM members WHERE id = member
+            UNION
+            SELECT jsonb_array_elements_text(g.paths::jsonb) FROM member_groups mg JOIN groups g ON g.id = mg.group_id WHERE mg.member_id = member) x';
     """

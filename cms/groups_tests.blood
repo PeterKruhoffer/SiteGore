@@ -1,0 +1,93 @@
+/// Groups of members, through the real routes: an editor reaches a group's paths in the admin,
+/// through agents and OAuth apps, and in search, and loses them when the group changes.
+namespace sitegore
+
+/// Opens `path` in the admin with a session cookie and returns the status.
+fn admin_get(path: str, cookie: str) -> u16 needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    http.Call.execute(http.ClientRequest.get("$CMS$path").with_header("Cookie", cookie)?)?.status
+}
+
+/// Whether each way in reaches `page`: the admin editor, an agent token, an OAuth token and search.
+fn reaches(page: Page, cookie: str, agent: str, oauth: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let admin = admin_get("/admin/pages/${page.id}", cookie)? == 200
+    let (_, agent_refused) = tool(agent, "get_page", "{\"id\":\"${page.id}\"}")?
+    let (_, oauth_refused) = tool(oauth, "get_page", "{\"id\":\"${page.id}\"}")?
+    let (found, _) = tool(agent, "search", "{\"query\":\"${page.title}\"}")?
+    "admin=$admin agent=${!agent_refused} oauth=${!oauth_refused} search=${found.contains(page.id)}"
+}
+
+test "an editor reaches a group's paths everywhere, until the group changes" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                create_member(boss(), "eddie", "Eddie", "editor", ["/blog"], "a long password")?
+                let eddie = Actor { id: "eddie", name: "Eddie", role: .Editor, paths: ["/blog"] }
+                let news = page_at("Launchnews", "/news/launch")?
+                let blog = page_at("Blogpost", "/blog/first")?
+                let agent = create_agent_token(eddie, "Claude", true, 30)?
+                let oauth = store_agent_token("eddie", "ChatGPT", "oauth", true, 30)?
+                let session = sign_in("eddie", "a long password")?
+                let cookie = "sitegore_session=$session"
+                let none = "admin=false agent=false oauth=false search=false"
+                let all = "admin=true agent=true oauth=true search=true"
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    assert reaches(blog, cookie, agent, oauth)? == all
+                    assert reaches(news, cookie, agent, oauth)? == none
+
+                    // Only an administrator manages groups.
+                    assert try { let _ = save_group(eddie, "", "Mine", ["/"])?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                    let group = save_group(boss(), "", "Newsroom", ["/news"])?
+                    let other = save_group(boss(), "", "Shop", ["/shop"])?
+                    assert try { let _ = save_group(boss(), "", " newsroom ", [])?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                    assert try { let _ = save_group(boss(), "", "Bad", ["news"])?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                    // A group reaches nobody until its member is in it.
+                    assert reaches(news, cookie, agent, oauth)? == none
+
+                    // Joining on the member's page counts from the next request, in every way in.
+                    let (admin_cookie, csrf) = browser_of("admin", "the admin's password")?
+                    let joined = post_form("/admin/members/eddie", [("csrf", csrf.clone()), ("do", "save"), ("name", "Eddie"), ("role", "editor"),
+                        ("paths", "/blog"), ("in-groups", "1"), ("groups", group.clone()), ("groups", other.clone())], admin_cookie)?
+                    assert joined.status == 303
+                    assert groups_of("eddie")?.len() == 2
+                    assert reaches(news, cookie, agent, oauth)? == all
+                    assert reaches(blog, cookie, agent, oauth)? == all
+                    let (site, _) = tool(agent, "get_site", "{}")?
+                    assert site.contains("/news/launch")
+
+                    // The group's paths change: Eddie loses /news at once.
+                    let _ = save_group(boss(), group, "Newsroom", ["/press"])?
+                    assert reaches(news, cookie, agent, oauth)? == none
+                    let _ = save_group(boss(), group, "Newsroom", ["/news"])?
+                    assert reaches(news, cookie, agent, oauth)? == all
+
+                    // Leaving the group: the form without its box.
+                    let left = post_form("/admin/members/eddie", [("csrf", csrf.clone()), ("do", "save"), ("name", "Eddie"), ("role", "editor"),
+                        ("paths", "/blog"), ("in-groups", "1"), ("groups", other.clone())], admin_cookie)?
+                    assert left.status == 303
+                    assert reaches(news, cookie, agent, oauth)? == none
+                    // A form without the groups part leaves them as they are.
+                    let _ = post_form("/admin/members/eddie", [("csrf", csrf.clone()), ("do", "save"), ("name", "Eddie"), ("role", "editor"), ("paths", "/blog")], admin_cookie)?
+                    assert groups_of("eddie")? == [other.clone()]
+
+                    // Deleting a group takes its paths away.
+                    set_member_groups(boss(), "eddie", [group.clone(), other.clone()])?
+                    assert reaches(news, cookie, agent, oauth)? == all
+                    let deleted = post_form("/admin/members", [("csrf", csrf.clone()), ("do", "delete-group"), ("group", group.clone())], admin_cookie)?
+                    assert deleted.status == 303
+                    assert reaches(news, cookie, agent, oauth)? == none
+                    assert groups_of("eddie")? == [other.clone()]
+                    // Their own paths never depended on it.
+                    assert reaches(blog, cookie, agent, oauth)? == all
+                    assert try { set_member_groups(boss(), "eddie", ["nope"])?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                }
+            }
+        }
+    }
+}
