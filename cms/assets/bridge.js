@@ -205,7 +205,17 @@
   const startText = (element, kind) => {
     stopText();
     const id = idOf(element);
-    if (element.hasAttribute("data-sg-empty")) { element.replaceChildren(); element.removeAttribute("data-sg-empty"); element.classList.remove("gap"); }
+    if (element.hasAttribute("data-sg-empty")) {
+      element.replaceChildren();
+      element.removeAttribute("data-sg-empty");
+      element.classList.remove("gap");
+      // The emptied gap shrinks, so the press may now land beside it; it takes the caret anyway.
+      setTimeout(() => {
+        if (editing?.element !== element || element.contains(getSelection().anchorNode)) return;
+        element.focus();
+        getSelection().collapse(element, 0);
+      });
+    }
     element.contentEditable = kind === "rich" ? "true" : "plaintext-only";
     const typing = { element, id, field: element.dataset.sgField, kind };
     typing.onInput = () => send({ type: "edit", component: id, field: typing.field, value: read(typing) });
