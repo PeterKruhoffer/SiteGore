@@ -52,7 +52,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 - **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field. A save made from an outdated copy is refused, so nobody overwrites a colleague. A rich-text field can limit which formats editors may use.
 - **Agents** over MCP, with a personal token or by signing in from Claude or ChatGPT. They read content and, when allowed, write drafts and send them for review. Rich text can be sent as Markdown or HTML. No tool publishes, approves or deletes.
 - **Moving content** between installations as one JSON file, with a list of what would change before anything does.
-- **Structure in Git**: `sitegore pull` and `push` keep templates, component types and kinds of shared content as one JSON file each, and stop when both sides changed the same one. See [Keep structure in Git](docs/structure-in-git.md).
+- **Structure in Git**: `sitegore pull` and `push` keep templates, component types and kinds of shared content as one JSON file each, from any computer through the CMS's address and a structure key, and stop when both sides changed the same one. See [Keep structure in Git](docs/structure-in-git.md).
 - **Webhooks**, signed and retried, when something goes live or offline.
 
 ## The headless API
