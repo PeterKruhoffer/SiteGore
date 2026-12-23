@@ -395,8 +395,14 @@
     if (range.collapsed && !current) return toast("Select the text to link first.");
     const input = el("input", { value: current?.getAttribute("href") ?? "", placeholder: "/about or https://…" });
     input.setAttribute("list", "site-paths");
-    const form = el("form", { method: "dialog" }, el("label", { className: "field" }, el("span", { textContent: "Link to" }), input),
-      el("div", { className: "row" }, el("button", { value: "set", className: "primary", textContent: "Link" }), el("button", { value: "remove", className: "quiet", textContent: "Remove link" })));
+    const pdf = el("button", { type: "button", className: "quiet", textContent: "Choose a PDF…" });
+    pdf.addEventListener("click", async () => {
+      const chosen = await pickFile("pdf");
+      if (chosen) input.value = `/media/${chosen.id}/${encodeURIComponent(chosen.filename)}`;
+    });
+    const form = el("form", { method: "dialog" },
+      el("label", { className: "field" }, el("span", { textContent: "Link to" }), input, el("small", { textContent: "A page, a web address, or a PDF from the library." })),
+      el("div", { className: "row" }, el("button", { value: "set", className: "primary", textContent: "Link" }), pdf, el("button", { value: "remove", className: "quiet", textContent: "Remove link" })));
     const choice = await modal(form, "ask");
     if (!choice) return;
     if (current && range.collapsed) range.selectNodeContents(current);
@@ -439,26 +445,35 @@
     touched($("input", box));
   };
 
-  const chooseMedia = async (box) => {
-    const res = await fetch(`/admin/media-picker?kind=${box.dataset.media}`);
-    if (!res.ok) return toast(errorIn(parse(await res.text())), true);
+  /** Opens the library to choose an image, a file or a PDF (`kind`); resolves to the choice or null. */
+  const pickFile = async (kind) => {
+    const res = await fetch(`/admin/media-picker?kind=${kind}`);
+    if (!res.ok) { toast(errorIn(parse(await res.text())), true); return null; }
     const content = el("div");
     content.append(...parse(await res.text()).body.childNodes);
-    const pick = (id, thumb) => { setMedia(box, id, thumb); content.closest("dialog").close(); };
+    let chosen = null;
+    const pick = (choice) => { chosen = choice; content.closest("dialog").close(); };
     content.addEventListener("click", (event) => {
       const button = event.target.closest("[data-pick]");
-      if (button) pick(button.dataset.pick, $(".thumb", button).firstElementChild.cloneNode(true));
+      if (button) pick({ id: button.dataset.pick, filename: $("b", button).textContent, thumb: $(".thumb", button).firstElementChild.cloneNode(true) });
     });
     content.addEventListener("change", async (event) => {
       if (!event.target.matches("[data-upload]")) return;
       event.stopPropagation();
       const media = await upload(event.target.files);
       if (!media) return;
-      const pdf = media.content_type === "application/pdf";
-      if (pdf && box.dataset.media !== "file") return toast("Choose an image here, not a PDF.", true);
-      pick(media.id, pdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}`, alt: "" }));
+      const isPdf = media.content_type === "application/pdf";
+      if (isPdf && kind === "image") return toast("Choose an image here, not a PDF.", true);
+      if (!isPdf && kind === "pdf") return toast("Choose a PDF here, not an image.", true);
+      pick({ id: media.id, filename: media.filename, thumb: isPdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}`, alt: "" }) });
     });
-    modal(content, "library");
+    await modal(content, "library");
+    return chosen;
+  };
+
+  const chooseMedia = async (box) => {
+    const chosen = await pickFile(box.dataset.media);
+    if (chosen) setMedia(box, chosen.id, chosen.thumb);
   };
 
   for (const type of ["dragover", "dragleave", "drop"]) {
@@ -551,9 +566,10 @@
     const root = input.closest("dialog") ?? $("#main");
     const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
     const folder = $("[data-folders]", root)?.value ?? "";
+    const kind = $("[data-kinds]", root)?.value ?? "";
     for (const row of $$(input.dataset.filter, root)) {
       const text = (row.dataset.find ?? row.textContent).toLowerCase();
-      row.hidden = !words.every((w) => text.includes(w)) || (folder !== "" && row.dataset.folder !== folder);
+      row.hidden = !words.every((w) => text.includes(w)) || (folder !== "" && row.dataset.folder !== folder) || (kind !== "" && row.dataset.kind !== kind);
     }
   };
 
@@ -591,7 +607,7 @@
   document.addEventListener("change", async (event) => {
     const { target } = event;
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
-    if (target.matches("[data-folders]")) return filter($("[data-filter]", $("#main")));
+    if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
     if (target.matches("[data-refresh]")) return submit(target.form, el("button", { name: "do", value: "refresh" }));
     if (target.matches("[data-upload]") && !target.closest("dialog")) { if (await upload(target.files)) refreshLibrary(); return; }
     if (target.matches("[data-time]")) {

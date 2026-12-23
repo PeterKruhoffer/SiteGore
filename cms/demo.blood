@@ -219,6 +219,46 @@ pub fn install_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fail
     done = true
 }
 
+/// A one-page price list as a PDF, written out here like the demo's pictures: text in the PDF
+/// base fonts, with the byte offsets a reader needs at the end.
+priv fn demo_price_list_pdf() -> Vec<u8> {
+    let rows: [(str, str)] = [
+        ("No. 1  Arterial", "GBP 18"), ("No. 3  Venous", "GBP 18"), ("No. 7  Old Wound", "GBP 24"),
+        ("No. 9  Mouth-Safe", "GBP 27"), ("No. 13  Ectoplasm", "GBP 31"), ("Drum of 20 litres, any shade", "GBP 310"),
+    ]
+    let text = "0.55 0.06 0.13 rg BT /F2 30 Tf 56 760 Td (Claret & Co.) Tj ET\n0.2 0.17 0.16 rg BT /F1 12 Tf 56 734 Td (Trade prices for 2027, per litre, before VAT) Tj ET\n"
+    text.push("0.55 0.06 0.13 RG 1 w 56 712 m 539 712 l S\n")
+    let y: u64 = 682
+    for r in rows {
+        text.push("BT /F1 13 Tf 56 $y Td (${r.0}) Tj ET BT /F1 13 Tf 470 $y Td (${r.1}) Tj ET\n")
+        y -= 28
+    }
+    text.push("0.4 0.37 0.36 rg BT /F1 10 Tf 56 ${y - 12} Td (Delivery is free above 40 litres. Spills on the premises are on the house.) Tj ET\n")
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>",
+        "<< /Length ${text.len()} >>\nstream\n${text}endstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-BoldItalic >>",
+    ]
+    let out = "%PDF-1.4\n"
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let xref = out.len()
+    out.push("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for at in offsets {
+        let digits = "$at"
+        for _ in digits.len()..10 { out.push("0") }
+        out.push("$digits 00000 n \n")
+    }
+    out.push("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
 priv fn demo_image(actor: Actor, name: str, alt: str, bytes: Vec<u8>) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let m = add_media(actor, name, bytes)?
     describe_media(actor, m.id, alt, "Demo")?
@@ -279,6 +319,8 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
     set_setting("site_name", "Claret & Co.")?
 
     // Pictures, drawn here so the demo needs no files.
+    let price_list = add_media(actor, "claret-trade-prices-2027.pdf", demo_price_list_pdf())?
+    describe_media(actor, price_list.id, "", "Demo")?
     let img_hero = demo_image(actor, "a-single-drop.png", "A single drop of red falling onto cream paper", art_drop(720, 900, 7))?
     let img_shades = demo_image(actor, "the-shades.png", "Five overlapping circles in the five house shades", art_swatches(720, 900))?
     let img_bottles = demo_image(actor, "apothecary-bottles.png", "Three apothecary bottles of red on a dark shelf", art_bottles(960, 720))?
@@ -389,7 +431,7 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
             demo_jobj([("title", demo_js("Repertory")), ("body", demo_js("Up to 200 litres a month, a named mixer, and colour-matching to your lighting plot."))]),
             demo_jobj([("title", demo_js("Feature film")), ("body", demo_js("Tankers, on-set technicians and a non-disclosure agreement we will sign without reading the script."))]),
         ]))]),
-        demo_text_block("How to apply", "Write to **trade@claret.example** with the name of your production, roughly how much you expect to spill, and the date of your first night. We answer within a working day.\n\nAccounts are open to theatres, schools, film and television productions, haunted attractions and, after a short interview, the occasional enthusiastic amateur."),
+        demo_text_block("How to apply", "Write to **trade@claret.example** with the name of your production, roughly how much you expect to spill, and the date of your first night. We answer within a working day. Prices are in [the 2027 trade price list](/media/${price_list.id}/${price_list.filename}).\n\nAccounts are open to theatres, schools, film and television productions, haunted attractions and, after a short interview, the occasional enthusiastic amateur."),
     ], Seo { description: "Trade accounts for theatres, studios and haunted attractions: drums, delivery and mixing advice." }, true)?
 
     let _ = demo_page(actor, "The Shades", "/shades", "standard", [("nav_title", demo_js("Shades")), ("order", demo_jn(1))], [

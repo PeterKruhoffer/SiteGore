@@ -129,6 +129,8 @@ p { margin: 0 0 1em; text-wrap: pretty; }
 .prose li p { margin: 0; }
 .prose blockquote { margin: 1.4em 0; padding-left: 1.2em; border-left: 3px solid var(--arterial); font-family: var(--display); font-style: italic; font-size: 1.3rem; }
 .prose a { color: var(--claret); text-decoration-color: rgba(179, 18, 31, 0.4); }
+/* A link to a PDF in the library says so: it downloads rather than opening a page. */
+.prose a[href*="/media/"][href$=".pdf"]::after { content: "PDF"; display: inline-block; margin-left: 0.4em; padding: 0.15em 0.4em 0.1em; border: 1px solid currentColor; border-radius: 3px; font: 650 0.62em/1 var(--text); letter-spacing: 0.08em; vertical-align: 0.2em; text-decoration: none; }
 .prose strong { font-weight: 650; }
 .text h2 { margin-bottom: 0.6em; }
 .text__image img { border-radius: var(--radius); margin-top: 1.5rem; }

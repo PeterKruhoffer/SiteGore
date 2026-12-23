@@ -100,3 +100,38 @@ test "a component type that another type's region allows cannot be deleted" {
         }
     }
 }
+
+/// The fields of a text component whose body is one link to `href`.
+fn link_text(href: str) -> std.json.Value {
+    demo_jobj([("body", demo_js("{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Prices\",\"marks\":[{\"type\":\"link\",\"attrs\":{\"href\":\"$href\"}}]}]}]}"))])
+}
+
+test "a PDF linked from rich text cannot be deleted, and a link to a missing file is refused" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let pdf = add_media(boss(), "price-list.pdf", b"%PDF-1.7 prices")?
+                let p = page_at("Prices", "/prices")?
+                p.components = [Component { id: "c1", type_id: "text", slot: "main", fields: link_text("/media/${pdf.id}/price-list.pdf") }]
+                let saved = save_page(boss(), move p)?
+                let refused = try { delete_media(boss(), pdf.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert refused
+
+                // A link to a file that is not in the library is refused on save.
+                saved.components = [Component { id: "c1", type_id: "text", slot: "main", fields: link_text("/media/nothing-here/x.pdf") }]
+                let missing = try { let _ = save_page(boss(), saved.clone())?; false } catch { Fault.Bad { message } => message.ends_with("links to a file that is no longer in the library"), _ => ? }
+                assert missing
+                // Once no draft links to it, the file can go.
+                saved.components = [Component { id: "c1", type_id: "text", slot: "main", fields: link_text("/about") }]
+                let _ = save_page(boss(), move saved)?
+                delete_media(boss(), pdf.id)?
+            }
+        }
+    }
+}
