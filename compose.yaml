@@ -16,6 +16,11 @@ services:
       SITEGORE_API_KEY: ${SITEGORE_API_KEY:-local-development-api-key-change-me}
       SITEGORE_PREVIEW_URL: ${SITEGORE_SITE_URL:-http://localhost:3001}/preview
       SITEGORE_DEMO: ${SITEGORE_DEMO:-true}
+      # Optional: sign in through an OpenID Connect provider; see docs/deployment.md.
+      SITEGORE_OIDC_ISSUER: ${SITEGORE_OIDC_ISSUER:-}
+      SITEGORE_OIDC_CLIENT_ID: ${SITEGORE_OIDC_CLIENT_ID:-}
+      SITEGORE_OIDC_CLIENT_SECRET: ${SITEGORE_OIDC_CLIENT_SECRET:-}
+      SITEGORE_OIDC_LABEL: ${SITEGORE_OIDC_LABEL:-}
       # Optional: keep uploaded files in an S3-compatible bucket; see docs/deployment.md.
       SITEGORE_MEDIA_STORE: ${SITEGORE_MEDIA_STORE:-}
       AWS_ENDPOINT: ${AWS_ENDPOINT:-}

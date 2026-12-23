@@ -95,6 +95,18 @@ Only members can sign in this way. An administrator gives a member an email addr
 
 The sign-in uses the authorization code flow with PKCE, `state` and `nonce`. The state is also kept in a cookie, so a sign-in started in one browser cannot be finished in another, and each one can be finished once, within ten minutes. The ID token comes straight from the provider over TLS, and the CMS still checks its RS256 or ES256 signature against the provider's published keys, its issuer, audience, expiry and nonce. The CMS reads the provider's settings and keys at each sign-in, so a provider that changes its keys needs no restart. A sign-in waits for the provider on the threads that store files, not on the thread that answers other requests.
 
+## Recover administrator access
+
+When no administrator can sign in, run the CMS program against the same database:
+
+```sh
+docker compose exec cms sitegore reset-admin <username>
+```
+
+Elsewhere, run `sitegore reset-admin <username>` where the CMS runs, with `DATABASE_URL` set as the CMS has it.
+
+It asks for the new password twice without showing it, or reads the first line of stdin when stdin is not a terminal, as in `printf '%s\n' "$PASSWORD" | sitegore reset-admin admin`. It never takes the password as an argument, because other users of the machine can see arguments. It makes `<username>` an administrator, adding the member if there is none, sets the password, ends their sessions, disconnects their agents, forgets the browsers they signed in from and clears their failed sign-ins. The running CMS needs no restart. Anyone who can run it already has the database, so it asks for nothing else.
+
 ## Deploy to Railway
 
 `.railway/railway.ts` declares three things in a Railway project: a `Postgres` database (Railway's `postgres-ssl:18`), the `sitegore` CMS service and the `site` service. Both services build the root `Dockerfile`; the site's start command is `site`. Both listen on port 8080 and use `/health` as Railway's health check.

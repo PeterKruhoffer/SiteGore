@@ -48,7 +48,9 @@ fn account_action(ctx: Ctx, req: http.Request, f: Form) -> http.Response needs {
         return redirect("/admin/account?done=deleted")
     }
     let session = change_password(ctx.actor, f.get("current"), f.get("password"))?
+    // The new password forgets every browser but this one.
     redirect("/admin/account?done=password").with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
+        .with_added_header("Set-Cookie", device_cookie(trust_device(ctx.actor.id)?, is_secure(req)))
 }
 
 priv fn role_inputs(role: str) -> kit.html.Html {

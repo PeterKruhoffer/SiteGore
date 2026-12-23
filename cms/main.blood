@@ -194,6 +194,7 @@ priv fn run(config: Config, worker: Option<u64>, pool: sql.pg.Pool, bucket: Opti
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let config = read_config()
+        if (std.sys.Env.arg(0) ?? "") == "reset-admin" { return reset_admin_command(config.database_url, std.sys.Env.arg(1) ?? "") }
         // `sitegore --worker N` is a worker the first process started. A worker never starts
         // workers of its own, even when its number is missing.
         let is_worker = (std.sys.Env.arg(0) ?? "") == "--worker"
@@ -229,4 +230,65 @@ pub fn main() -> u8 {
         if worker is .Some(_) { return 0 }
         supervise(config.workers)
     }
+}
+
+/// `sitegore reset-admin <username>`, for when no administrator can sign in. The password comes
+/// from a prompt that does not echo, or from the first line of stdin when it is not a terminal,
+/// never from an argument, which other users of the machine can see. A running CMS needs no
+/// restart: it reads members and sessions from the database on every request.
+priv fn reset_admin_command(database_url: str, username: str) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
+    if username.len() == 0 {
+        std.sys.Stdio.eprintln("Usage: sitegore reset-admin <username>. The password is asked for, or read from the first line of stdin")
+        return 2
+    }
+    if database_url.len() == 0 {
+        std.sys.Stdio.eprintln("Set DATABASE_URL to the CMS's PostgreSQL address")
+        return 1
+    }
+    let password = try {
+        if std.sys.Stdio.is_tty(0) {
+            let first = std.text.from_utf8_lossy(std.sys.Tty.prompt_no_echo("New password for $username: ", 1024)?)
+            let again = std.text.from_utf8_lossy(std.sys.Tty.prompt_no_echo("Type it again: ", 1024)?)
+            if first != again {
+                std.sys.Stdio.eprintln("The two passwords differ. Nothing changed")
+                return 1
+            }
+            first
+        } else {
+            let all = std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(4096)?))
+            let cut = all.find("\n") ?? all.len()
+            let line = all[0..cut].clone()
+            if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line }
+        }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Could not read the password")
+            return 1
+        }
+    }
+    let why = try {
+        let pool = open_pool(database_url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            migrate()?
+            let id = sql.Db.begin(.Immediate)?
+            let done = false
+            defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
+            provide { sql.InTx(id) } { reset_admin(username, password)? }
+            sql.Db.commit(id)?
+            done = true
+        }
+        ""
+    } catch {
+        sql.Error.Connection => "Cannot connect to PostgreSQL. Check DATABASE_URL",
+        pg.Error.Config(message) => "DATABASE_URL is wrong: $message",
+        Fault.Bad { message } => message,
+        _ => "The database refused the change",
+    }
+    if why.len() > 0 {
+        std.sys.Stdio.eprintln("Nothing changed. $why")
+        return 1
+    }
+    std.sys.Stdio.eprintln("$username is an administrator with the new password. Their sessions, agents and known browsers are gone")
+    0
 }

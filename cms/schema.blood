@@ -65,7 +65,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 6, name: "search", up: SEARCH },
         sql.Migration { version: 7, name: "trash", up: TRASH },
         sql.Migration { version: 8, name: "media hash", up: MEDIA_HASH },
-        sql.Migration { version: 9, name: "openid", up: OPENID }])?
+        sql.Migration { version: 9, name: "openid", up: OPENID },
+        sql.Migration { version: 10, name: "devices", up: DEVICES }])?
 }
 
 const UNDO: str = """
@@ -142,4 +143,13 @@ const OPENID: str = """
 const MEDIA_HASH: str = """
     ALTER TABLE media ADD COLUMN sha256 TEXT NOT NULL DEFAULT '';
     UPDATE media SET sha256 = encode(sha256(b.bytes), 'hex') FROM media_bytes b WHERE b.media_id = media.id;
+    """
+
+/// Browsers members signed in from, by the digest of their device cookie, and which of them a
+/// failed sign-in came from ('' for any other). See [[sign_in_on]].
+const DEVICES: str = """
+    CREATE TABLE devices(
+        digest TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, expires_at BIGINT NOT NULL);
+    CREATE INDEX devices_member ON devices(member_id);
+    ALTER TABLE login_failures ADD COLUMN device TEXT NOT NULL DEFAULT '';
     """

@@ -81,7 +81,32 @@ test "deliveries are signed over the timestamp and body, and retried with growin
     }
 }
 
-test "repeated wrong passwords lock the username for ten minutes" {
+/// Posts the sign-in form as a browser holding `cookie` would.
+fn sign_in_post(username: str, password: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post("$CMS/admin/login").with_text_body(form_query([("username", username.clone()), ("password", password.clone())]))
+        .with_header("Content-Type", "application/x-www-form-urlencoded")?
+    if cookie.len() > 0 { req = req.with_header("Cookie", cookie)? }
+    http.Call.execute(req)?
+}
+
+/// The `name=value` a response sets for cookie `name`, or "".
+fn cookie_set(res: http.ClientResponse, name: str) -> str {
+    for h in res.headers.get_all("set-cookie") {
+        if h.starts_with("$name=") { return std.text.split(h, ";")[0].clone() }
+    }
+    ""
+}
+
+/// What the sign-in page says after a post: "in", "wrong", "locked" or the status.
+fn outcome(res: http.ClientResponse) -> str {
+    if res.status == 303 { return "in" }
+    let page = std.text.from_utf8_lossy(res.body)
+    if page.contains("Too many failed attempts") { return "locked" }
+    if page.contains("The username or password is wrong") { return "wrong" }
+    "${res.status}"
+}
+
+test "wrong passwords lock a username for ten minutes, except in browsers its member signed in from" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
@@ -91,18 +116,112 @@ test "repeated wrong passwords lock the username for ten minutes" {
             provide { std.sys.Clock.Test } {
                 start_clock()
                 create_member(boss(), "maria", "Maria", "editor", ["/blog"], "correct horse battery")?
-                for i in 0..8 {
-                    let who = if i % 2 == 0 { "maria" } else { " maria " }
-                    let wrong = try { let _ = sign_in(who, "wrong password")?; false } catch { Fault.Bad { .. } => true, _ => ? }
-                    assert wrong
-                }
-                let locked = try { let _ = sign_in("maria", "correct horse battery")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
-                assert locked
-                // Another username is not locked by maria's failures.
                 create_member(boss(), "nils", "Nils", "editor", [], "another password!")?
-                let _ = sign_in("nils", "another password!")?
-                advance(601)
-                let _ = sign_in("maria", "correct horse battery")?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    let first = sign_in_post("maria", "correct horse battery", "")?
+                    assert outcome(first) == "in"
+                    let maria_device = cookie_set(first, "sitegore_device")
+                    assert maria_device.len() > 70
+                    let nils_device = cookie_set(sign_in_post("nils", "another password!", "")?, "sitegore_device")
+                    // Only a digest is stored.
+                    assert sql"SELECT count(*) FROM devices WHERE digest = ${sha256_hex(maria_device[16..])}".scalar<i64>()? == 1
+                    assert sql"SELECT count(*) FROM devices WHERE digest = ${maria_device[16..]}".scalar<i64>()? == 0
+
+                    // A guesser, and the same for a username nobody has.
+                    for i in 0..8 {
+                        let who = if i % 2 == 0 { "maria" } else { " maria " }
+                        assert outcome(sign_in_post(who, "wrong password", "")?) == "wrong"
+                        assert outcome(sign_in_post("ghost", "wrong password", "")?) == "wrong"
+                    }
+                    assert outcome(sign_in_post("maria", "correct horse battery", "")?) == "locked"
+                    assert outcome(sign_in_post("ghost", "correct horse battery", "")?) == "locked"
+                    // Another member's cookie, or a made-up one, counts as none.
+                    assert outcome(sign_in_post("maria", "correct horse battery", nils_device)?) == "locked"
+                    assert outcome(sign_in_post("maria", "correct horse battery", "sitegore_device=${random_hex(32)}")?) == "locked"
+                    // Nils is not locked by maria's failures.
+                    assert outcome(sign_in_post("nils", "another password!", "")?) == "in"
+
+                    // Maria's own browser still gets in, and gets a new cookie for next time.
+                    let again = sign_in_post("maria", "correct horse battery", maria_device)?
+                    assert outcome(again) == "in"
+                    let device = cookie_set(again, "sitegore_device")
+                    assert device != maria_device
+                    assert outcome(sign_in_post("maria", "correct horse battery", maria_device)?) == "locked"
+                    // Her browser has a limit of its own.
+                    for _ in 0..8 { assert outcome(sign_in_post("maria", "wrong password", device)?) == "wrong" }
+                    assert outcome(sign_in_post("maria", "correct horse battery", device)?) == "locked"
+                    advance(601)
+                    assert outcome(sign_in_post("maria", "correct horse battery", "")?) == "in"
+                }
+            }
+        }
+    }
+}
+
+test "a new password forgets every browser but the one that changed it" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                create_member(boss(), "maria", "Maria", "editor", ["/blog"], "correct horse battery")?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    let laptop = sign_in_post("maria", "correct horse battery", "")?
+                    let phone = cookie_set(sign_in_post("maria", "correct horse battery", "")?, "sitegore_device")
+                    for _ in 0..8 { let _ = sign_in_post("maria", "wrong password", "")? }
+                    // Maria changes her password on her laptop.
+                    let session = cookie_set(laptop, "sitegore_session")
+                    let csrf = sql"SELECT csrf FROM sessions WHERE token = ${sha256_hex(session[17..])}".scalar<str>()?
+                    let req = http.ClientRequest.post("$CMS/admin/account").with_text_body(form_query([("csrf", csrf), ("current", "correct horse battery"), ("password", "a brand new secret")]))
+                        .with_header("Content-Type", "application/x-www-form-urlencoded")?.with_header("Cookie", "$session; ${cookie_set(laptop, "sitegore_device")}")?
+                    let changed = http.Call.execute(req)?
+                    assert changed.status == 303
+                    let kept = cookie_set(changed, "sitegore_device")
+                    assert kept.len() > 0
+                    assert outcome(sign_in_post("maria", "a brand new secret", phone)?) == "locked"
+                    assert outcome(sign_in_post("maria", "a brand new secret", kept)?) == "in"
+                    // An administrator's reset forgets that one too.
+                    reset_password(boss(), "maria", "set by the admin!")?
+                    assert outcome(sign_in_post("maria", "set by the admin!", kept)?) == "locked"
+                }
+            }
+        }
+    }
+}
+
+test "reset-admin makes a member an administrator again and clears what kept them out" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                create_member(boss(), "maria", "Maria", "editor", ["/blog"], "correct horse battery")?
+                let _ = sign_in_on("maria", "correct horse battery", "")?
+                let maria = editor(["/blog"])
+                maria.id = "maria"
+                let _ = create_agent_token(maria, "Claude", false, 30)?
+                for _ in 0..8 { let _ = (try sign_in("maria", "wrong password")).ok() }
+                assert try { reset_admin("maria", "short")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert try { reset_admin("two words", "a long enough password")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert sql"SELECT role FROM members WHERE id = 'maria'".scalar<str>()? == "editor"
+                reset_admin(" maria ", "a long enough password")?
+                assert sql"SELECT role FROM members WHERE id = 'maria'".scalar<str>()? == "admin"
+                assert sql"SELECT name FROM members WHERE id = 'maria'".scalar<str>()? == "Maria"
+                assert sql"SELECT count(*) FROM sessions WHERE member_id = 'maria'".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM agent_tokens WHERE member_id = 'maria'".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM devices WHERE member_id = 'maria'".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM login_failures WHERE username = 'maria'".scalar<i64>()? == 0
+                let _ = sign_in("maria", "a long enough password")?
+                // A username nobody has becomes a new administrator.
+                reset_admin("rescue", "another long password")?
+                assert sql"SELECT role FROM members WHERE id = 'rescue'".scalar<str>()? == "admin"
+                let _ = sign_in("rescue", "another long password")?
             }
         }
     }

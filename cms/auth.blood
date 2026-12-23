@@ -6,6 +6,9 @@ const SESSION_COOKIE: str = "sitegore_session"
 /// Failed sign-ins one username may have in [[LOGIN_WINDOW]] seconds.
 const LOGIN_FAILURES: i64 = 8
 const LOGIN_WINDOW: i64 = 600
+const DEVICE_COOKIE: str = "sitegore_device"
+/// How long a browser stays known after a sign-in: 180 days, as in BaddieCore.
+const DEVICE_SECONDS: i64 = 180 * 24 * 60 * 60
 
 /// What an unknown username's password is compared with, so that it takes as long as a known one's.
 const NOBODY: str = "argon2id$$00000000000000000000000000000000$$0000000000000000000000000000000000000000000000000000000000000000"
@@ -43,21 +46,54 @@ priv fn password_matches(stored: str, password: str) -> bool {
 /// Signs in and returns the session token for the cookie. Unknown usernames take as long as wrong
 /// passwords and give the same answer.
 pub fn sign_in(username: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    sign_in_on(username, password, "")?.session
+}
+
+/// A sign-in's session token, and the device cookie to leave in the browser.
+pub struct SignedIn { session: str, device: str }
+
+/// Signs in from a browser that sent `device`, its device cookie or "". Failures count per
+/// username in two groups: those from a browser that has signed in as this member before, by its
+/// cookie, and those from anywhere else. A guesser elsewhere then cannot lock the member out of a
+/// browser they already use, and a cookie from another member's sign-in counts as none.
+pub fn sign_in_on(username: str, password: str, device: str) -> SignedIn needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let id = username.trim()
-    let since = now() - LOGIN_WINDOW
+    let t = now()
+    let since = t - LOGIN_WINDOW
     let _ = sql"DELETE FROM login_failures WHERE at < $since".exec()?
-    if sql"SELECT count(*) FROM login_failures WHERE username = $id".scalar<i64>()? >= LOGIN_FAILURES {
+    let digest = if device.len() == 0 { "" } else { sha256_hex(device) }
+    // The same query for every username, known or not, so that both take as long.
+    let trusted = sql"SELECT count(*) FROM devices WHERE digest = $digest AND member_id = $id AND expires_at > $t".scalar<i64>()? > 0
+    let group = if trusted { digest } else { "" }
+    if sql"SELECT count(*) FROM login_failures WHERE username = $id AND device = $group".scalar<i64>()? >= LOGIN_FAILURES {
         fail .Forbidden { message: "Too many failed attempts for this username. Wait ten minutes and try again" }
     }
     let stored = sql"SELECT password FROM members WHERE id = $id".scalar_opt<str>()?
     let ok = password.len() <= 1024 && password_matches(stored ?? NOBODY, password) && stored is .Some(_)
     if !ok {
-        let at = now()
-        let _ = sql"INSERT INTO login_failures(username, at) VALUES($id, $at)".exec()?
+        let _ = sql"INSERT INTO login_failures(username, at, device) VALUES($id, $t, $group)".exec()?
         fail .Bad { message: "The username or password is wrong" }
     }
-    let _ = sql"DELETE FROM login_failures WHERE username = $id".exec()?
-    start_session(id)?
+    let _ = sql"DELETE FROM login_failures WHERE username = $id AND device = $group".exec()?
+    let _ = sql"DELETE FROM devices WHERE expires_at < $t OR (digest = $digest AND member_id = $id)".exec()?
+    SignedIn { session: start_session(id)?, device: trust_device(id)? }
+}
+
+/// A new device cookie for a browser `member_id` signed in from, for [[DEVICE_SECONDS]]. Only its
+/// digest is stored.
+pub fn trust_device(member_id: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let token = random_hex(32)
+    let _ = sql"INSERT INTO devices(digest, member_id, expires_at) VALUES(${sha256_hex(token)}, $member_id, ${now() + DEVICE_SECONDS})".exec()?
+    token
+}
+
+pub fn device_token(req: http.Request) -> str {
+    let .Some(header) = req.header("cookie") else { return "" }
+    http.Cookie.get(header, DEVICE_COOKIE) ?? ""
+}
+
+pub fn device_cookie(token: str, secure: bool) -> str {
+    http.Cookie.format(DEVICE_COOKIE, token, http.CookieOptions { secure, path: "/admin/login", max_age: .Some(DEVICE_SECONDS.to_u64()) }) ?? ""
 }
 
 fn start_session(member_id: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
@@ -145,17 +181,20 @@ priv fn keep_an_admin() -> () needs { sql.Db } fails { sql.Error, Fault } {
     if sql"SELECT count(*) FROM members WHERE role = 'admin'".scalar<i64>()? == 0 { fail .Conflict { message: "At least one administrator must remain" } }
 }
 
-/// Sets a member's password, ends all their sessions and disconnects their agents.
+/// Sets a member's password, ends all their sessions, disconnects their agents and forgets the
+/// browsers they signed in from.
 pub fn reset_password(actor: Actor, id: str, password: str) -> () needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
     need_admin(actor)?
     let hashed = new_password(password)?
     if sql"UPDATE members SET password = $hashed WHERE id = $id".exec()? == 0 { fail .Missing }
     let _ = sql"DELETE FROM sessions WHERE member_id = $id".exec()?
     let _ = sql"DELETE FROM agent_tokens WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM devices WHERE member_id = $id".exec()?
 }
 
-/// Changes the actor's own password, ends their other sessions, disconnects their agents and
-/// returns a new session token.
+/// Changes the actor's own password, ends their other sessions, disconnects their agents, forgets
+/// the browsers they signed in from and returns a new session token. Give this browser a new
+/// device cookie with [[trust_device]].
 pub fn change_password(actor: Actor, current: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let stored = sql"SELECT password FROM members WHERE id = ${actor.id}".scalar<str>()?
     if !password_matches(stored, current) { fail .Bad { message: "Your current password is wrong" } }
@@ -163,5 +202,26 @@ pub fn change_password(actor: Actor, current: str, password: str) -> str needs {
     let _ = sql"UPDATE members SET password = $hashed WHERE id = ${actor.id}".exec()?
     let _ = sql"DELETE FROM sessions WHERE member_id = ${actor.id}".exec()?
     let _ = sql"DELETE FROM agent_tokens WHERE member_id = ${actor.id}".exec()?
+    let _ = sql"DELETE FROM devices WHERE member_id = ${actor.id}".exec()?
     start_session(actor.id)?
+}
+
+/// `sitegore reset-admin <username>`: makes `username` an administrator, adding them if needed,
+/// sets their password, ends their sessions, disconnects their agents, forgets their browsers and
+/// clears their failed sign-ins. For an operator with the database, when nobody can sign in.
+pub fn reset_admin(username: str, password: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let id = username.trim()
+    let ok = id.len() > 0 && id.len() <= 100
+    for i in 0..id.len() { if id.byte(i) <= 32 { ok = false } }
+    if !ok { fail .Bad { message: "A username has no spaces and up to 100 characters" } }
+    let hashed = new_password(password)?
+    let t = now()
+    let _ = sql"""
+        INSERT INTO members(id, name, role, paths, password, created_at) VALUES($id, $id, 'admin', '[]', $hashed, $t)
+        ON CONFLICT (id) DO UPDATE SET role = 'admin', password = excluded.password
+        """.exec()?
+    let _ = sql"DELETE FROM sessions WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM agent_tokens WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM devices WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM login_failures WHERE username = $id".exec()?
 }
