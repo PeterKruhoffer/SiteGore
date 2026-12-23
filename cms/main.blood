@@ -7,6 +7,7 @@ struct Config {
     port: u16,
     admin_password: str,
     api_key: str,
+    structure_key: str,
     preview_url: str,
     assets: str,
     demo: bool,
@@ -35,6 +36,7 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         port: (std.num.parse_u64(env("PORT", "3000")) ?? 3000).to_u16(),
         admin_password: env("SITEGORE_ADMIN_PASSWORD", ""),
         api_key: env("SITEGORE_API_KEY", ""),
+        structure_key: env("SITEGORE_STRUCTURE_KEY", ""),
         preview_url: env("SITEGORE_PREVIEW_URL", ""),
         assets: env("SITEGORE_ASSETS", "cms/assets"),
         demo: env("SITEGORE_DEMO", "") == "true",
@@ -77,6 +79,9 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
         if config.api_key.len() < 24 { return "SITEGORE_API_KEY needs at least 24 characters" }
         store_key("environment", "SITEGORE_API_KEY", config.api_key, "environment")?
     }
+    // Unset, the key it gave before stops working: the environment decides whether it exists.
+    if config.structure_key.len() > 0 && config.structure_key.len() < 24 { return "SITEGORE_STRUCTURE_KEY needs at least 24 characters" }
+    environment_key("environment-structure", "SITEGORE_STRUCTURE_KEY", config.structure_key, "structure")?
     if config.preview_url.len() > 0 { set_setting("preview_url", config.preview_url)? }
     configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
 }
