@@ -1,0 +1,321 @@
+/// The page around the content: head tags for search engines and sharing, the menu, breadcrumbs
+/// and the footer, and a body for each template.
+namespace site
+
+const BRAND: str = "Claret & Co."
+/// Bump when site.css changes, so browsers fetch the new one.
+const ASSET_VERSION: str = "1"
+
+/// Everything one page render needs.
+pub struct View {
+    config: Config,
+    content: sitegore.kit.Content,
+    pages: Vec<sitegore.kit.PageSummary>,
+    marks: sitegore.kit.Marks,
+    /// The request's query string, for listings.
+    query: str,
+    /// This site's address.
+    base: str,
+}
+
+pub fn View.refs(v: View) -> sitegore.kit.Refs { v.content.refs() }
+
+pub fn View.media_url(v: View, id: str) -> str {
+    match v.content.refs().media_of(id) {
+        .Some(m) => sitegore.kit.media_url(v.config.public_url, m),
+        .None => "",
+    }
+}
+
+struct Head {
+    title: str,
+    description: str,
+    canonical: str,
+    image: str,
+    kind: str,
+    robots: str = "",
+}
+
+pub fn brand_mark() -> sitegore.kit.html.Html {
+    html"<svg class=\"brand__drop\" viewBox=\"0 0 24 32\" aria-hidden=\"true\"><path d=\"M12 1C12 1 2 14.5 2 21a10 10 0 0 0 20 0C22 14.5 12 1 12 1z\"/></svg>"
+}
+
+/// The menu title of a page summary: its menu title field, else its title.
+priv fn nav_title(p: sitegore.kit.PageSummary) -> str {
+    let t = sitegore.kit.text(p.fields, "nav_title")
+    if t.trim().len() > 0 { t.trim() } else { p.title.clone() }
+}
+
+/// The pages directly below `/` that ask to be in the menu, by their order and then title.
+priv fn menu_pages(pages: Vec<sitegore.kit.PageSummary>) -> Vec<sitegore.kit.PageSummary> {
+    let out: Vec<sitegore.kit.PageSummary> = []
+    for p in pages {
+        if p.slug == "/" || p.slug[1..].contains("/") { continue }
+        if sitegore.kit.flag(p.fields, "hide_in_menu") { continue }
+        out.push(p.clone())
+    }
+    out.sort_by { a, b =>
+        let x = sitegore.kit.number(a.fields, "order") ?? 1000.0
+        let y = sitegore.kit.number(b.fields, "order") ?? 1000.0
+        if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { nav_title(a).cmp(nav_title(b)) }
+    }
+    out
+}
+
+priv fn is_within(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
+
+priv fn menu_links(pages: Vec<sitegore.kit.PageSummary>, current: str) -> Vec<sitegore.kit.html.Html> {
+    let out: Vec<sitegore.kit.html.Html> = []
+    for p in menu_pages(pages) {
+        let here = sitegore.kit.html.when(is_within(current, p.slug), html" aria-current=\"page\"")
+        out.push(html"<li><a href=\"${p.slug}\"$here>${nav_title(p)}</a></li>")
+    }
+    out
+}
+
+/// Home, then each live page above this one, then this page.
+priv fn breadcrumbs(pages: Vec<sitegore.kit.PageSummary>, slug: str, title: str) -> sitegore.kit.html.Html {
+    if slug == "/" { return sitegore.kit.html.none() }
+    let crumbs: Vec<sitegore.kit.html.Html> = [html"<li><a href=\"/\">Home</a></li>"]
+    let parts = std.text.split(slug[1..].clone(), "/")
+    let at = ""
+    for i in 0..parts.len() {
+        at.push("/${parts[i]}")
+        if i + 1 == parts.len() { break }
+        if pages.find({ p => p.slug == at }) is .Some(p) { crumbs.push(html"<li><a href=\"$at\">${nav_title(p)}</a></li>") }
+    }
+    crumbs.push(html"<li><span aria-current=\"page\">$title</span></li>")
+    html"<nav class=\"crumbs wrap\" aria-label=\"Breadcrumb\"><ol>$crumbs</ol></nav>"
+}
+
+/// The whole document. `body` goes inside `<main>`.
+fn shell(config: Config, pages: Vec<sitegore.kit.PageSummary>, slug: str, head: Head, kind: str, body: sitegore.kit.html.Html, extra_head: sitegore.kit.html.Html, preview: bool) -> sitegore.kit.html.Html {
+    let links = menu_links(pages, slug)
+    let description = sitegore.kit.html.when(head.description.len() > 0, html"<meta name=\"description\" content=\"${head.description}\">\n<meta property=\"og:description\" content=\"${head.description}\">\n")
+    let canonical = sitegore.kit.html.when(head.canonical.len() > 0, html"<link rel=\"canonical\" href=\"${head.canonical}\">\n<meta property=\"og:url\" content=\"${head.canonical}\">\n")
+    let image = if head.image.len() > 0 {
+        html"<meta property=\"og:image\" content=\"${head.image}\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n"
+    } else { html"<meta name=\"twitter:card\" content=\"summary\">\n" }
+    let robots = sitegore.kit.html.when(head.robots.len() > 0, html"<meta name=\"robots\" content=\"${head.robots}\">\n")
+    let bridge = sitegore.kit.html.when(preview, sitegore.kit.bridge_script(config.public_url))
+    let footer_links: Vec<sitegore.kit.html.Html> = [html"<li><a href=\"${p.slug}\">${nav_title(p)}</a></li>" for p in menu_pages(pages)]
+    if pages.find({ p => p.slug == "/trade" }) is .Some(p) { footer_links.push(html"<li><a href=\"/trade\">${p.title}</a></li>") }
+    html"""
+        <!doctype html>
+        <html lang="en-GB">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>${head.title}</title>
+        $description$canonical$image$robots<meta property="og:type" content="${head.kind}">
+        <meta property="og:title" content="${head.title}">
+        <meta property="og:site_name" content="$BRAND">
+        <meta name="theme-color" content="#7a0e1c">
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+        <link rel="preload" href="/assets/fonts/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+        <link rel="stylesheet" href="/assets/site.css?v=$ASSET_VERSION">
+        $extra_head$bridge
+        </head>
+        <body class="page page--$kind">
+        <a class="skip" href="#main">Skip to the content</a>
+        <header class="masthead">
+          <div class="masthead__inner wrap">
+            <a class="brand" href="/" aria-label="$BRAND, home">${brand_mark()}<span class="brand__name">Claret <i>&amp;</i> Co.</span><span class="brand__est">Est. 1891</span></a>
+            <nav class="menu" aria-label="Main"><ul>$links</ul></nav>
+            <details class="menu-small">
+              <summary><span class="menu-small__icon" aria-hidden="true"></span>Menu</summary>
+              <nav aria-label="Main"><ul>${menu_links(pages, slug)}</ul></nav>
+            </details>
+          </div>
+        </header>
+        <main id="main">
+        $body
+        </main>
+        <footer class="footer">
+          <div class="footer__inner wrap">
+            <div class="footer__brand">
+              <a class="brand brand--light" href="/">${brand_mark()}<span class="brand__name">Claret <i>&amp;</i> Co.</span></a>
+              <p>Purveyors of fine theatrical blood since 1891.<br>13 Cowcross Street, Smithfield, London EC1.</p>
+            </div>
+            <nav class="footer__links" aria-label="Footer"><ul>$footer_links</ul></nav>
+            <p class="footer__small">No actual blood was used in the making of this website. Content managed with SiteGore.</p>
+          </div>
+        </footer>
+        </body>
+        </html>
+        """
+}
+
+/// "2026-11-28" as "28 November 2026"; anything else as it is.
+pub fn long_date(raw: str) -> str {
+    if raw.len() != 10 { return raw.clone() }
+    let months: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let m = std.num.parse_u64(raw[5..7].clone()) ?? 0
+    let d = std.num.parse_u64(raw[8..10].clone()) ?? 0
+    if m < 1 || m > 12 || d < 1 { return raw.clone() }
+    "$d ${months[m - 1]} ${raw[0..4]}"
+}
+
+/// The page as HTML, by its template.
+fn page(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let p = v.content.page.clone()
+    let fields = p.fields.clone()
+    let template = p.template_id.clone()
+    let preview = v.marks.on
+    let description = if p.seo.description.len() > 0 { p.seo.description.clone() }
+        else if sitegore.kit.text(fields, "teaser").len() > 0 { sitegore.kit.text(fields, "teaser") }
+        else { sitegore.kit.text(fields, "intro") }
+    let image_id = match p.seo.image { .Some(id) => id.clone(), .None => sitegore.kit.text(fields, "image") }
+    let image = v.media_url(image_id)
+    let title = if p.seo.title.len() > 0 { p.seo.title.clone() } else if p.slug == "/" { "$BRAND · Fine theatrical blood since 1891" } else if p.title.len() > 0 { "${p.title} · $BRAND" } else { BRAND }
+    let head = Head {
+        title, description, canonical: if preview { "" } else { "${v.base}${p.slug}" }, image,
+        kind: if template == "article" { "article" } else { "website" }, robots: if preview { "noindex" } else { "" },
+    }
+    let crumbs = breadcrumbs(v.pages, p.slug, if p.title.len() > 0 { p.title.clone() } else { "Untitled" })
+    let extra = sitegore.kit.html.none()
+    let body = if template == "article" {
+        extra = article_json_ld(v)
+        html"$crumbs${article(v, cms)?}"
+    } else if template == "section" {
+        html"$crumbs${section(v, cms)?}"
+    } else {
+        let first_is_hero = match v.content.page.components.get_view(0) { .Some(c) => c.type_id == "hero", .None => false }
+        let heading = sitegore.kit.html.when(!first_is_hero, html"<header class=\"page-head wrap\"><h1>${p.title}</h1></header>")
+        html"$crumbs$heading${components(v, cms, first_is_hero)?}"
+    }
+    shell(v.config, v.pages, p.slug, head, if p.slug == "/" { "home" } else { template }, body, extra, preview)
+}
+
+/// Every component on the page, in order. The first gets the page's `h1` when `first_is_title`.
+fn components(v: View, cms: sitegore.kit.Cms, first_is_title: bool) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let out: Vec<sitegore.kit.html.Html> = []
+    for i in 0..v.content.page.components.len() {
+        out.push(component(v, cms, v.content.page.components[i], first_is_title && i == 0)?)
+    }
+    html"$out"
+}
+
+priv fn section(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let p = v.content.page
+    let intro = sitegore.kit.text(p.fields, "intro")
+    html"""
+        <header class="section-head wrap">
+          <h1>${p.title}</h1>
+          ${sitegore.kit.html.when(intro.len() > 0, html"<p class=\"lede\">$intro</p>")}
+        </header>
+        ${components(v, cms, false)?}
+        """
+}
+
+/// A rough reading time from the text components.
+priv fn minutes_to_read(v: View) -> u64 {
+    let words: u64 = 0
+    for c in v.content.page.components {
+        for name in ["body", "quote"] {
+            let plain = sitegore.kit.rich_text_plain(sitegore.kit.text(c.fields, name))
+            words += std.text.split(plain, " ").len()
+        }
+    }
+    std.num.max(1, (words + 199) / 200)
+}
+
+priv fn article(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let p = v.content.page
+    let f = p.fields
+    let refs = v.refs()
+    let parent = parent_of(p.slug)
+    let category = match refs.item_of(sitegore.kit.text(f, "category")) {
+        .Some(c) => html"<a class=\"tag\" href=\"$parent?category=${sitegore.kit.encode(c.id)}\">${c.name}</a>",
+        .None => missing(v.marks, "Category"),
+    }
+    let teaser = sitegore.kit.text(f, "teaser")
+    let lede = if teaser.len() > 0 { html"<p class=\"lede\">$teaser</p>" } else { missing(v.marks, "Teaser") }
+    let date = sitegore.kit.text(f, "date")
+    let when = if date.len() > 0 { html"<time datetime=\"$date\">${long_date(date)}</time>" } else { missing(v.marks, "Date") }
+    let author = refs.item_of(sitegore.kit.text(f, "author"))
+    let byline = match author {
+        .Some(a) => {
+            let portrait = v.media_url(sitegore.kit.text(a.fields, "portrait"))
+            let face = sitegore.kit.html.when(portrait.len() > 0, html"<img class=\"byline__face\" src=\"$portrait\" alt=\"\" width=\"44\" height=\"44\">")
+            html"<span class=\"byline\">$face<span><span class=\"byline__name\">${a.name}</span><span class=\"byline__role\">${sitegore.kit.text(a.fields, "role")}</span></span></span>"
+        },
+        .None => sitegore.kit.html.none(),
+    }
+    let image = v.media_url(sitegore.kit.text(f, "image"))
+    let alt = match refs.media_of(sitegore.kit.text(f, "image")) { .Some(m) => m.alt.clone(), .None => "" }
+    let picture = sitegore.kit.html.when(image.len() > 0, html"<figure class=\"article__image\"><img src=\"$image\" alt=\"$alt\" width=\"960\" height=\"600\"></figure>")
+    let bio = match author {
+        .Some(a) => {
+            let portrait = v.media_url(sitegore.kit.text(a.fields, "portrait"))
+            let face = sitegore.kit.html.when(portrait.len() > 0, html"<img src=\"$portrait\" alt=\"\" width=\"96\" height=\"96\">")
+            html"<aside class=\"author-card\">$face<div><p class=\"eyebrow\">Written by</p><h2>${a.name}</h2><p>${sitegore.kit.text(a.fields, "bio")}</p></div></aside>"
+        },
+        .None => sitegore.kit.html.none(),
+    }
+    let more = more_articles(v, cms, parent)?
+    html"""
+        <article class="article">
+          <header class="article__head wrap">
+            <p class="article__meta">$category<span class="dot" aria-hidden="true"></span>$when<span class="dot" aria-hidden="true"></span><span>${minutes_to_read(v)} min read</span></p>
+            <h1>${if p.title.len() > 0 { p.title.clone() } else { "Untitled" }}</h1>
+            $lede
+            $byline
+          </header>
+          $picture
+          <div class="article__body">${components(v, cms, false)?}</div>
+          <div class="wrap wrap--narrow">$bio</div>
+        </article>
+        $more
+        """
+}
+
+/// The parent path of a page, "/" for top-level pages.
+pub fn parent_of(slug: str) -> str {
+    let end: u64 = 0
+    for i in 0..slug.len() { if slug.byte(i) == '/' { end = i } }
+    if end == 0 { "/" } else { slug[0..end].clone() }
+}
+
+priv fn more_articles(v: View, cms: sitegore.kit.Cms, parent: str) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let listing = cms.query("parent=${sitegore.kit.encode(parent)}&template=article&sort=-field.date,title&limit=4")?
+    let refs = listing.refs()
+    let cards: Vec<sitegore.kit.html.Html> = []
+    for p in listing.pages {
+        if p.id == v.content.page.id || cards.len() == 3 { continue }
+        cards.push(teaser_card(v, refs, p, false))
+    }
+    if cards.len() == 0 { return sitegore.kit.html.none() }
+    html"""
+        <section class="block more wrap">
+          <div class="block__head"><h2>More from the Journal</h2><a class="more__all" href="$parent">All articles</a></div>
+          <ul class="teasers">$cards</ul>
+        </section>
+        """
+}
+
+/// Structured data for search engines: the article's headline, date, author and image.
+priv fn article_json_ld(v: View) -> sitegore.kit.html.Html {
+    let f = v.content.page.fields
+    let o = std.json.object()
+    o.push("@context", std.json.Value.Str("https://schema.org"))
+    o.push("@type", std.json.Value.Str("Article"))
+    o.push("headline", std.json.Value.Str(v.content.page.title.clone()))
+    let date = sitegore.kit.text(f, "date")
+    if date.len() > 0 { o.push("datePublished", std.json.Value.Str(date)) }
+    let image = v.media_url(sitegore.kit.text(f, "image"))
+    if image.len() > 0 { o.push("image", std.json.Value.Str(image)) }
+    if v.refs().item_of(sitegore.kit.text(f, "author")) is .Some(a) {
+        let person = std.json.object()
+        person.push("@type", std.json.Value.Str("Person"))
+        person.push("name", std.json.Value.Str(a.name.clone()))
+        o.push("author", person.finish())
+    }
+    let publisher = std.json.object()
+    publisher.push("@type", std.json.Value.Str("Organization"))
+    publisher.push("name", std.json.Value.Str(BRAND))
+    o.push("publisher", publisher.finish())
+    // `<` cannot end the script early once escaped.
+    let json = o.finish().encode().replace("<", "\\u003c")
+    sitegore.kit.html.Html.trusted("<script type=\"application/ld+json\">$json</script>\n")
+}
