@@ -5,7 +5,8 @@
 import http from "node:http";
 
 const CMS = 3100;
-const SITE = 3200;
+// SITE_PORT points it at another site, such as one of the examples in js/examples.
+const SITE = Number(process.env.SITE_PORT) || 3200;
 const isCms = (path) => /^\/(admin|api|media|health|mcp|\.well-known)(\/|$)|^\/assets\/(admin\.css|admin\.js|bridge\.js|find\.js)$/.test(path);
 
 http.createServer((req, res) => {
