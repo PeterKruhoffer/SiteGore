@@ -30,9 +30,9 @@ test("hostile links and HTML stay harmless", () => {
   assert.equal(richTextHtml(nasty), '<p><a href="/a&quot;onmouseover=&quot;alert(1)">&quot;&gt;&lt;img src=x onerror=alert(1)&gt;</a></p><p><strong>&#39;quoted&#39;</strong></p>');
   assert.equal(richTextHtml("{not json"), "");
   // Deep nesting stops instead of overflowing the stack.
-  let deep = p(text("x"));
-  for (let i = 0; i < 10_000; i++) deep = { type: "blockquote", content: [deep] };
-  assert.ok(richTextHtml(doc(deep)).length < 1000);
+  const open = '{"type":"blockquote","content":['.repeat(10_000);
+  const deep = `{"type":"doc","content":[${open}${JSON.stringify(p(text("x")))}${"]}".repeat(10_000)}]}`;
+  assert.ok(richTextHtml(deep).length < 1000);
 });
 
 const content = (preview) => ({
