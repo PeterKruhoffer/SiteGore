@@ -2,6 +2,7 @@
   "name": "@sitegore/kit",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Show SiteGore content in a JavaScript site, and let editors change it on the page",
   "type": "module",
   "exports": {

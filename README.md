@@ -151,3 +151,7 @@ SITEGORE_TEST_DATABASE_URL='postgres://user:password@127.0.0.1/sitegore_test?ssl
 ```
 
 Each database test makes a schema of its own and drops it.
+
+## License
+
+SiteGore is under the [MIT license](LICENSE). Blood's HTTP package in `vendor/http` and the example site's fonts in `site/assets/fonts` keep their own licenses, which are beside them.
