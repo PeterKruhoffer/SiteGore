@@ -777,21 +777,24 @@
   // ---- Once per page ----
 
   const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+  // Made once: a list of thousands of pages formats two dates for each.
+  const short = { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" };
+  const thisYear = new Intl.DateTimeFormat("en-GB", short), anyYear = new Intl.DateTimeFormat("en-GB", { ...short, year: "numeric" });
+  const inFull = new Intl.DateTimeFormat("en-GB", { dateStyle: "full", timeStyle: "short" });
   const timeText = (date) => {
     const minutes = (date - Date.now()) / 60000;
     const far = Math.abs(minutes);
     if (far < 1) return "just now";
     if (far < 60) return relative.format(Math.round(minutes), "minute");
     if (far < 60 * 12) return relative.format(Math.round(minutes / 60), "hour");
-    const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
-    return date.toLocaleString("en-GB", { day: "numeric", month: "short", year, hour: "2-digit", minute: "2-digit" });
+    return (date.getFullYear() === new Date().getFullYear() ? thisYear : anyYear).format(date);
   };
 
   const start = (root) => {
     for (const time of $$("time[datetime]", root)) {
       const date = new Date(time.getAttribute("datetime"));
       time.textContent = timeText(date);
-      time.title = date.toLocaleString("en-GB", { dateStyle: "full", timeStyle: "short" });
+      time.title = inFull.format(date);
     }
     for (const input of $$("[data-time]", root)) {
       const seconds = Number(input.nextElementSibling.value);

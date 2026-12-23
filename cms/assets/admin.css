@@ -99,7 +99,7 @@ main > section { margin-bottom: 32px; } main > section > .head { margin-bottom: 
 .line > a, .line > div { flex: 1 1 240px; display: grid; text-decoration: none; min-width: 0; } .line > .wrap { flex: 1; overflow-wrap: anywhere; font-weight: 500; }
 .line b, .page-row b { font-weight: 550; } .line > a:hover b, .page-row > a:hover b { text-decoration: underline; text-underline-offset: 3px; }
 .line > p { flex-basis: 100%; }
-.page-row { display: grid; grid-template-columns: minmax(220px, 1fr) auto 120px 130px 32px; }
+.page-row { display: grid; grid-template-columns: minmax(220px, 1fr) auto 120px 130px 32px; content-visibility: auto; contain-intrinsic-size: auto 62px; }
 .page-row > a:first-child { display: grid; text-decoration: none; padding-left: calc(var(--depth) * 22px); min-width: 0; }
 .event { justify-content: space-between; } .event p { color: var(--soft); font-size: .9rem; white-space: pre-line; }
 .chips { display: inline-flex; flex-wrap: wrap; gap: 5px; }
