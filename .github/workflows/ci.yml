@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# Checks only read the code; a compromised step gets a token that cannot write to the repository.
+permissions:
+  contents: read
+
+# Actions are pinned to commits, because a tag can be moved to other code.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # A wedged step should fail the run, not hold a runner for GitHub's 6-hour default.
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: sitegore
+          POSTGRES_PASSWORD: sitegore
+          POSTGRES_DB: sitegore
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sitegore -d sitegore"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get install -y -qq --no-install-recommends clang lld
+      # The same pinned, checksum-verified toolchain the Dockerfile and orbs install.
+      - run: scripts/install-blood && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      # The CMS still has lint warnings, so they show as annotations on the commit and do not
+      # fail the run. Lint names this repository's packages; the whole workspace would also
+      # report Blood's own libraries.
+      - name: blood lint
+        run: |
+          blood lint --format=compact sitegore sitegore.kit site 2>&1 | tee lint.txt || true
+          sed -nE 's/^([^:]+\.blood):([0-9]+):([0-9]+): (warning|advice) (.*)$/::warning file=\1,line=\2,col=\3::\5/p' lint.txt
+      - run: blood test
+      - run: blood build sitegore.main -o build/sitegore
+      - run: blood build site.main -o build/site
+      # Starts the CMS just built against the Postgres service and checks it from outside.
+      - name: smoke test
+        env:
+          SITEGORE_ADMIN_PASSWORD: ci-admin-password
+          SITEGORE_API_KEY: ci-api-key-0123456789abcdef
+          PORT: "3000"
+        run: |
+          build/sitegore > cms.log 2>&1 &
+          scripts/smoke http://127.0.0.1:3000 "$SITEGORE_API_KEY" || { cat cms.log; exit 1; }
+
+  # Railway and `docker compose up` build this image, so a Dockerfile that stops building, or a
+  # stack that stops starting, fails here first.
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Waits for the CMS only, because the example site is still a stub that exits at once.
+      - run: docker compose up --build --detach --wait cms
+      - run: scripts/smoke http://127.0.0.1:3000 local-development-api-key-change-me
+      - if: failure()
+        run: docker compose logs
