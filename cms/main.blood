@@ -11,6 +11,10 @@ struct Config {
     assets: str,
     demo: bool,
     workers: u64,
+    oidc_issuer: str,
+    oidc_client_id: str,
+    oidc_client_secret: str,
+    oidc_label: str,
     /// `SITEGORE_MEDIA_STORE` and the `AWS_*` settings it uses; see [[Bucket.from_settings]].
     media_store: str,
     aws_endpoint: str,
@@ -35,6 +39,10 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         assets: env("SITEGORE_ASSETS", "cms/assets"),
         demo: env("SITEGORE_DEMO", "") == "true",
         workers: std.num.max<u64>(1, std.num.parse_u64(env("SITEGORE_WORKERS", "4")) ?? 4),
+        oidc_issuer: env("SITEGORE_OIDC_ISSUER", ""),
+        oidc_client_id: env("SITEGORE_OIDC_CLIENT_ID", ""),
+        oidc_client_secret: env("SITEGORE_OIDC_CLIENT_SECRET", ""),
+        oidc_label: env("SITEGORE_OIDC_LABEL", ""),
         media_store: env("SITEGORE_MEDIA_STORE", ""),
         aws_endpoint: env("AWS_ENDPOINT", env("AWS_ENDPOINT_URL", "")),
         aws_region: env("AWS_REGION", env("AWS_DEFAULT_REGION", "")),
@@ -70,7 +78,7 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
         store_key("environment", "SITEGORE_API_KEY", config.api_key, "environment")?
     }
     if config.preview_url.len() > 0 { set_setting("preview_url", config.preview_url)? }
-    ""
+    configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
 }
 
 /// Publishes scheduled pages, expires others and sends webhooks, every few seconds, on its own

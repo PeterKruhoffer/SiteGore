@@ -1,0 +1,311 @@
+/// Signing in through an OpenID Connect provider such as Google Workspace, Microsoft Entra or
+/// Keycloak, for members an administrator has already added. Off unless SITEGORE_OIDC_ISSUER and
+/// SITEGORE_OIDC_CLIENT_ID are set; the password stays the way back in.
+///
+/// The authorization code flow with PKCE (S256), `state` and `nonce`. The state is also kept in a
+/// cookie, so a sign-in started in one browser cannot finish in another. The ID token comes
+/// straight from the provider's token endpoint over TLS, and its signature (RS256 or ES256) is
+/// still checked against the provider's published keys, with its issuer, audience, expiry and nonce.
+///
+/// A member is found by the provider's account (`iss` and `sub`) once linked. The first sign-in
+/// links them when the provider says it has verified the email address the administrator gave
+/// the member. An unverified address links nobody, and an account never replaces another one
+/// already linked to the member.
+namespace sitegore
+
+const OIDC_COOKIE: str = "sitegore_oidc"
+const OIDC_PATH: str = "/admin/sign-in/oidc"
+/// How long a sign-in may take at the provider.
+const OIDC_SECONDS: i64 = 600
+/// Clock difference between us and the provider that an ID token's times allow.
+const OIDC_SKEW: i64 = 120
+
+@derive(std.Json)
+pub struct OidcSettings { issuer: str, client_id: str, client_secret: str = "", label: str = "" }
+
+@derive(std.Json)
+struct Discovery { issuer: str = "", authorization_endpoint: str = "", token_endpoint: str = "", jwks_uri: str = "" }
+
+@derive(std.Json)
+struct Jwk { kid: str = "", kty: str = "", alg: str = "", use: str = "", n: str = "", e: str = "", crv: str = "", x: str = "", y: str = "" }
+
+@derive(std.Json)
+struct Jwks { keys: Vec<Jwk> = [] }
+
+@derive(std.Json)
+struct TokenAnswer { id_token: str = "" }
+
+/// What a checked ID token says about the person.
+pub struct Identity { issuer: str, subject: str, email: str, email_verified: bool, name: str }
+
+@derive(sql.Row)
+struct OidcLogin { verifier: str, nonce: str, redirect_uri: str, expires_at: i64 }
+
+/// Stores the provider settings from the environment, or removes them when none are given.
+/// Returns why they cannot be used, or "".
+pub fn configure_oidc(issuer: str, client_id: str, client_secret: str, label: str) -> str needs { sql.Db } fails { sql.Error } {
+    if issuer.len() == 0 && client_id.len() == 0 && client_secret.len() == 0 {
+        let _ = sql"DELETE FROM settings WHERE key = 'oidc'".exec()?
+        return ""
+    }
+    if issuer.len() == 0 || client_id.len() == 0 { return "Set both SITEGORE_OIDC_ISSUER and SITEGORE_OIDC_CLIENT_ID to sign in through a provider" }
+    if !issuer.starts_with("https://") { return "SITEGORE_OIDC_ISSUER must be an https:// address" }
+    let shown = if label.len() == 0 { "single sign-on" } else { label.clone() }
+    set_setting("oidc", std.json.encode<OidcSettings>(OidcSettings { issuer: issuer.clone(), client_id: client_id.clone(), client_secret: client_secret.clone(), label: shown }))?
+    ""
+}
+
+pub fn oidc_settings() -> Option<OidcSettings> needs { sql.Db } fails { sql.Error } {
+    let raw = setting("oidc")?
+    if raw.len() == 0 { return .None }
+    (try std.json.decode<OidcSettings>(raw)).ok()
+}
+
+/// What the sign-in page's button says, or None when there is no provider.
+pub fn oidc_label() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(s) = oidc_settings()? else { return .None }
+    .Some(s.label.clone())
+}
+
+/// `GET /admin/sign-in/oidc` and `GET /admin/sign-in/oidc/callback`.
+pub fn oidc_route(req: http.Request, pattern: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } fails { sql.Error, Fault }
+{
+    let secure = is_secure(req)
+    let redirect_uri = "${origin_of(req)}$OIDC_PATH/callback"
+    if pattern == OIDC_PATH {
+        let (location, state) = oidc_start(redirect_uri)?
+        return redirect(location).with_header("Cache-Control", "no-store").with_added_header("Set-Cookie", oidc_cookie(state, secure, OIDC_SECONDS.to_u64()))
+    }
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let cookie = http.Cookie.get(req.header("cookie") ?? "", OIDC_COOKIE) ?? ""
+    let session = oidc_finish(query, cookie)?
+    redirect("/admin").with_header("Cache-Control", "no-store")
+        .with_added_header("Set-Cookie", oidc_cookie("", secure, 0))
+        .with_added_header("Set-Cookie", session_cookie(session, secure, SESSION_SECONDS.to_u64()))
+}
+
+priv fn oidc_cookie(state: str, secure: bool, seconds: u64) -> str {
+    http.Cookie.format(OIDC_COOKIE, state, http.CookieOptions { secure, path: OIDC_PATH, max_age: .Some(seconds) }) ?? ""
+}
+
+/// Starts a sign-in: remembers its verifier and nonce under a new state, and returns where to send
+/// the browser and the state for its cookie.
+pub fn oidc_start(redirect_uri: str) -> (str, str) needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } fails { sql.Error, Fault } {
+    let .Some(s) = oidc_settings()? else { fail .Missing }
+    let d = discover(s)?
+    let state = random_hex(32)
+    let nonce = random_hex(32)
+    let verifier = random_hex(32)
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    let t = now()
+    let _ = sql"DELETE FROM oidc_logins WHERE expires_at < $t".exec()?
+    let _ = sql"""
+        INSERT INTO oidc_logins(state, verifier, nonce, redirect_uri, expires_at)
+        VALUES(${sha256_hex(state)}, $verifier, $nonce, $redirect_uri, ${t + OIDC_SECONDS})
+        """.exec()?
+    let query = form_query([
+        ("response_type", "code"), ("client_id", s.client_id.clone()), ("redirect_uri", redirect_uri.clone()),
+        ("scope", "openid email profile"), ("state", state.clone()), ("nonce", nonce),
+        ("code_challenge", challenge), ("code_challenge_method", "S256"),
+    ])
+    let sep = if d.authorization_endpoint.contains("?") { "&" } else { "?" }
+    ("${d.authorization_endpoint}$sep$query", state)
+}
+
+/// Finishes a sign-in from the provider's answer in `query`, with the state from the browser's
+/// cookie, and returns a session token for the member it belongs to.
+pub fn oidc_finish(query: str, cookie_state: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } fails { sql.Error, Fault } {
+    let .Some(s) = oidc_settings()? else { fail .Missing }
+    let state = std.url.query_param(query, "state") ?? ""
+    if state.len() == 0 || !std.crypto.ct_eq(state, cookie_state) {
+        fail .Forbidden { message: "This sign-in was started in another browser or has already been used. Start again from the sign-in page" }
+    }
+    let t = now()
+    let .Some(login) = sql"""
+        DELETE FROM oidc_logins WHERE state = ${sha256_hex(state)} RETURNING verifier, nonce, redirect_uri, expires_at
+        """.query_opt<OidcLogin>()? else {
+        fail .Forbidden { message: "This sign-in has already been used. Start again from the sign-in page" }
+    }
+    if login.expires_at < t { fail .Forbidden { message: "This sign-in took too long. Start again from the sign-in page" } }
+    let error = std.url.query_param(query, "error") ?? ""
+    if error.len() > 0 {
+        let described = std.url.query_param(query, "error_description") ?? ""
+        let why = if described.len() > 0 { described } else { error }
+        fail .Forbidden { message: "${s.label} did not sign you in: $why" }
+    }
+    let code = std.url.query_param(query, "code") ?? ""
+    if code.len() == 0 { fail .Bad { message: "${s.label} sent no code" } }
+    let d = discover(s)?
+    let form: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"), ("code", code), ("redirect_uri", login.redirect_uri.clone()),
+        ("client_id", s.client_id.clone()), ("code_verifier", login.verifier.clone()),
+    ]
+    if s.client_secret.len() > 0 { form.push(("client_secret", s.client_secret.clone())) }
+    let answer = provider_call(http.ClientRequest.post(d.token_endpoint).with_text_body(form_query(form)), "application/x-www-form-urlencoded")?
+    let id_token = ((try std.json.decode<TokenAnswer>(answer)).ok() ?? TokenAnswer {}).id_token.clone()
+    if id_token.len() == 0 { fail .Bad { message: "${s.label} did not send an ID token" } }
+    let keys = provider_call(http.ClientRequest.get(d.jwks_uri), "")?
+    let who = check_id_token(id_token, keys, s.issuer, s.client_id, login.nonce, t)?
+    start_session(member_for(who)?)?
+}
+
+/// The member `who` signs in as, linking them on their first sign-in.
+pub fn member_for(who: Identity) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    if sql"SELECT id FROM members WHERE oidc_issuer = ${who.issuer} AND oidc_subject = ${who.subject}".scalar_opt<str>()? is .Some(id) { return id }
+    let email = who.email.trim().lower()
+    let nobody = "No member uses this account. Ask an administrator to add you with your email address, then sign in with your password or try again"
+    if email.len() == 0 { fail .Forbidden { message: nobody } }
+    // Checked before looking for the member, so an unverified address tells nobody who is one.
+    if !who.email_verified {
+        fail .Forbidden { message: "Your provider has not verified your email address $email, so it cannot sign you in with it. Verify it there, or sign in with your password" }
+    }
+    let .Some(id) = sql"SELECT id FROM members WHERE email <> '' AND lower(email) = $email".scalar_opt<str>()? else { fail .Forbidden { message: nobody } }
+    // The issuer check lets an administrator change provider: a link to another one counts as none.
+    let linked = sql"UPDATE members SET oidc_issuer = ${who.issuer}, oidc_subject = ${who.subject} WHERE id = $id AND (oidc_subject IS NULL OR oidc_issuer <> ${who.issuer})".exec()?
+    if linked == 0 { fail .Forbidden { message: "Another account at your provider already signs in as this member. Ask an administrator to change the member's email address to unlink it" } }
+    id
+}
+
+/// Sets or clears the email address a member signs in with through the provider. A new address
+/// unlinks the account that signed in with the old one.
+pub fn set_member_email(actor: Actor, id: str, email: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let e = email.trim()
+    if e.len() > 0 && (e.len() > 254 || !e.contains("@") || e.starts_with("@") || e.ends_with("@") || e.contains(" ")) {
+        fail .Bad { message: "$e is not an email address" }
+    }
+    let .Some(old) = sql"SELECT email FROM members WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
+    if old.lower() == e.lower() {
+        let _ = sql"UPDATE members SET email = $e WHERE id = $id".exec()?
+        return
+    }
+    if e.len() > 0 && sql"SELECT id FROM members WHERE lower(email) = ${e.lower()} AND id <> $id".scalar_opt<str>()? is .Some(other) {
+        fail .Conflict { message: "$other already uses $e" }
+    }
+    let _ = sql"UPDATE members SET email = $e, oidc_issuer = NULL, oidc_subject = NULL WHERE id = $id".exec()?
+}
+
+priv fn discover(s: OidcSettings) -> Discovery needs { http.Client } fails { Fault } {
+    let base = if s.issuer.ends_with("/") { s.issuer[0..s.issuer.len() - 1].clone() } else { s.issuer.clone() }
+    let raw = provider_call(http.ClientRequest.get("$base/.well-known/openid-configuration"), "")?
+    let .Some(d) = (try std.json.decode<Discovery>(raw)).ok() else { fail .Bad { message: "${s.label} sent configuration that is not JSON" } }
+    if d.issuer != s.issuer { fail .Bad { message: "${s.label} calls itself ${d.issuer}, not ${s.issuer}. Correct SITEGORE_OIDC_ISSUER" } }
+    for url in [d.authorization_endpoint.clone(), d.token_endpoint.clone(), d.jwks_uri.clone()] {
+        if !url.starts_with("https://") { fail .Bad { message: "${s.label} gave an address that is not https://: $url" } }
+    }
+    d
+}
+
+/// The body of a 2xx answer from the provider.
+priv fn provider_call(move req: http.ClientRequest, content_type: str) -> str needs { http.Client } fails { Fault } {
+    let r = req.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 10_000 }).with_max_response_bytes(256 * 1024)
+    let ready = try {
+        let typed = if content_type.len() > 0 { r.with_header("Content-Type", content_type)? } else { r }
+        typed.with_header("Accept", "application/json")?
+    } catch { _ => fail .Bad { message: "The request to the provider could not be built" } }
+    let res = http.Client.execute(ready) catch {
+        http.ClientError.Response { status, body, .. } => {
+            let said = std.text.from_utf8_lossy(body)
+            fail .Bad { message: "The provider answered $status: ${if said.len() > 300 { "(a long page)" } else { said }}" }
+        }
+        err => fail .Unavailable { message: "The provider could not be reached: ${err.describe()}" },
+    }
+    let said = std.text.from_utf8_lossy(res.bytes())
+    if !res.is_ok() { fail .Bad { message: "The provider answered ${res.status}: ${if said.len() > 300 { "(a long page)" } else { said }}" } }
+    said
+}
+
+/// Checks an ID token and returns who it names. `keys` is the provider's JWKS document.
+pub fn check_id_token(token: str, keys: str, issuer: str, client_id: str, nonce: str, at: i64) -> Identity fails { Fault } {
+    if token.len() > 16 * 1024 { fail bad_token() }
+    let parts = std.text.split(token, ".")
+    if parts.len() != 3 { fail bad_token() }
+    let .Some(header) = json_part(parts[0]) else { fail bad_token() }
+    let .Some(claims) = json_part(parts[1]) else { fail bad_token() }
+    let .Some(sig) = (try std.enc.base64_decode_vec(parts[2], .UrlNoPad)).ok() else { fail bad_token() }
+    let alg = text_claim(header, "alg")
+    let kid = text_claim(header, "kid")
+    if header.get_view("crit") is .Some(_) { fail bad_token() }
+    let kty = if alg == "RS256" { "RSA" } else if alg == "ES256" { "EC" } else { fail bad_token() }
+    let .Some(set) = (try std.json.decode<Jwks>(keys)).ok() else { fail bad_token() }
+    let signed = "${parts[0]}.${parts[1]}"
+    let digest = std.crypto.sha256(signed)
+    let valid = false
+    for k in set.keys {
+        let fits = k.kty == kty && (k.use.len() == 0 || k.use == "sig") && (k.alg.len() == 0 || k.alg == alg) && (kid.len() == 0 || k.kid == kid)
+        if fits && signature_ok(k, digest, sig) { valid = true }
+    }
+    if !valid { fail bad_token() }
+    if text_claim(claims, "iss") != issuer { fail bad_token() }
+    let audience = claims.get_view("aud") ?? std.json.Value.Null
+    let azp = text_claim(claims, "azp")
+    let for_us = if audience.as_str() is .Some(one) { one == client_id } else {
+        let found = false
+        for i in 0..audience.len() { if (audience.at_view(i) ?? std.json.Value.Null).as_str() == .Some(client_id.clone()) { found = true } }
+        // A token for several audiences must say it was issued to us.
+        found && (audience.len() == 1 || azp == client_id)
+    }
+    if !for_us || (azp.len() > 0 && azp != client_id) { fail bad_token() }
+    let .Some(exp) = (claims.get_view("exp") ?? std.json.Value.Null).as_i64() else { fail bad_token() }
+    if exp + OIDC_SKEW < at { fail Fault.Forbidden { message: "The provider's ID token has expired. Check this server's clock, then try again" } }
+    if (claims.get_view("nbf") ?? std.json.Value.Null).as_i64() is .Some(nbf) && nbf - OIDC_SKEW > at { fail bad_token() }
+    if !std.crypto.ct_eq(text_claim(claims, "nonce"), nonce) || nonce.len() == 0 { fail bad_token() }
+    let subject = text_claim(claims, "sub")
+    if subject.len() == 0 || subject.len() > 255 { fail bad_token() }
+    let verified = claims.get_view("email_verified") ?? std.json.Value.Null
+    // Entra sends no email_verified; `xms_edov` says the domain's owner verified the address.
+    let edov = claims.get_view("xms_edov") ?? std.json.Value.Null
+    Identity {
+        issuer: issuer.clone(), subject,
+        email: text_claim(claims, "email"),
+        email_verified: verified.as_bool() == .Some(true) || verified.as_str() == .Some("true") || edov.as_bool() == .Some(true) || edov.as_str() == .Some("true") || edov.as_str() == .Some("1"),
+        name: text_claim(claims, "name"),
+    }
+}
+
+priv fn bad_token() -> Fault { .Forbidden { message: "The provider's ID token is not valid" } }
+
+priv fn json_part(part: str) -> Option<std.json.Value> {
+    let .Some(bytes) = (try std.enc.base64_decode_vec(part, .UrlNoPad)).ok() else { return .None }
+    let .Some(v) = (try std.json.Value.parse_bytes(bytes)).ok() else { return .None }
+    if !v.is_object() { return .None }
+    .Some(v)
+}
+
+priv fn text_claim(v: std.json.Value, name: str) -> str { (v.get_view(name) ?? std.json.Value.Null).as_str() ?? "" }
+
+priv fn signature_ok(k: Jwk, digest: [u8; 32], sig: Vec<u8>) -> bool {
+    if k.kty == "RSA" {
+        let .Some(n) = (try std.enc.base64_decode_vec(k.n, .UrlNoPad)).ok() else { return false }
+        let .Some(e) = (try std.enc.base64_decode_vec(k.e, .UrlNoPad)).ok() else { return false }
+        // The tls package refuses keys under 2048 bits and exponents under 65537.
+        return (try { tls.rsa_pkcs1_verify(n, e, .Sha256, digest, sig)?; true }).ok() ?? false
+    }
+    if k.crv != "P-256" || sig.len() != 64 { return false }
+    let .Some(x) = (try std.enc.base64_decode_vec(k.x, .UrlNoPad)).ok() else { return false }
+    let .Some(y) = (try std.enc.base64_decode_vec(k.y, .UrlNoPad)).ok() else { return false }
+    if x.len() != 32 || y.len() != 32 { return false }
+    let point: Vec<u8> = [4u8]
+    point.append_copy(x)
+    point.append_copy(y)
+    (try { tls.ecdsa_verify(.P256, point, digest, der_signature(sig))?; true }).ok() ?? false
+}
+
+/// A JWS ECDSA signature, r then s in 32 bytes each, as the DER SEQUENCE the tls package reads.
+fn der_signature(sig: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for half in 0..2u64 {
+        let from = half * 32
+        let at = from
+        while at < from + 31 && sig[at] == 0 { at += 1 }
+        let pad = sig[at] >= 0x80
+        body.push(2u8)
+        body.push((from + 32 - at + if pad { 1 } else { 0 }).to_u8())
+        if pad { body.push(0u8) }
+        for i in at..from + 32 { body.push(sig[i]) }
+    }
+    let out: Vec<u8> = [0x30u8, body.len().to_u8()]
+    out.append_copy(body)
+    out
+}

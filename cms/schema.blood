@@ -64,7 +64,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 5, name: "agents", up: AGENTS },
         sql.Migration { version: 6, name: "search", up: SEARCH },
         sql.Migration { version: 7, name: "trash", up: TRASH },
-        sql.Migration { version: 8, name: "media hash", up: MEDIA_HASH }])?
+        sql.Migration { version: 8, name: "media hash", up: MEDIA_HASH },
+        sql.Migration { version: 9, name: "openid", up: OPENID }])?
 }
 
 const UNDO: str = """
@@ -125,6 +126,16 @@ const TRASH: str = """
     CREATE TABLE trash(
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, slug TEXT NOT NULL, doc TEXT NOT NULL, deleted_by TEXT NOT NULL,
         deleted_at BIGINT NOT NULL);
+    """
+
+/// Signing in through an OpenID Connect provider: the address a member is linked by, the account
+/// that links them, and sign-ins under way. See oidc.blood.
+const OPENID: str = """
+    ALTER TABLE members ADD COLUMN email TEXT NOT NULL DEFAULT '', ADD COLUMN oidc_issuer TEXT, ADD COLUMN oidc_subject TEXT;
+    CREATE UNIQUE INDEX members_email ON members(lower(email)) WHERE email <> '';
+    CREATE UNIQUE INDEX members_oidc ON members(oidc_issuer, oidc_subject);
+    CREATE TABLE oidc_logins(
+        state TEXT PRIMARY KEY, verifier TEXT NOT NULL, nonce TEXT NOT NULL, redirect_uri TEXT NOT NULL, expires_at BIGINT NOT NULL);
     """
 
 /// Each file's SHA-256, so checks and exports need not read its bytes, which may be in a bucket.

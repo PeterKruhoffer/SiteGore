@@ -140,7 +140,8 @@ pub fn forget_file(id: str) needs { sql.Db, Files } fails { sql.Error, Fault } {
 
 /// Answers file downloads and uploads on threads of their own. A process answers every other
 /// request on one thread, so a 10 MB file read in 160 queries, or written in one, held up everything
-/// else it was answering. An upload runs the same transaction as any other change.
+/// else it was answering. An upload runs the same transaction as any other change. Signing in
+/// through a provider runs here too, as it waits for the provider.
 pub layer FileRequests(pool: sql.pg.Pool, bucket: Option<Bucket>): http.WorkerHandler
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client }
 {
@@ -173,7 +174,10 @@ pub layer FileRequests(pool: sql.pg.Pool, bucket: Option<Bucket>): http.WorkerHa
     }
 }
 
-priv fn file_request(req: http.Request, pattern: str) -> http.Response needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Fault } {
+priv fn file_request(req: http.Request, pattern: str) -> http.Response
+    needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } fails { sql.Error, Fault }
+{
+    if pattern.starts_with(OIDC_PATH) { return oidc_route(req, pattern)? }
     if pattern.starts_with("/api/") { return api(req, pattern)? }
     if pattern.starts_with("/media/") { return serve_media(req.param(0) ?? "")? }
     if req.method() != .Post { return admin(req, pattern)? }
