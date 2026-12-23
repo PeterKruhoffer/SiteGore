@@ -20,6 +20,12 @@ pub fn Marks.field(m: Marks, name: str) -> html.Html {
     html.when(m.on, html" data-sg-field=\"$name\"")
 }
 
+/// ` data-sg-item="<id>" data-sg-item-name="<name>"`, for an element that shows a shared item, so
+/// the editor learns that changing it changes every page that shows it.
+pub fn Marks.item(m: Marks, item: Item) -> html.Html {
+    html.when(m.on, html" data-sg-item=\"${item.id}\" data-sg-item-name=\"${item.name}\"")
+}
+
 /// ` data-sg-region="<name>"`, for the element that holds the components of a region inside a
 /// component.
 pub fn Marks.region(m: Marks, name: str) -> html.Html {

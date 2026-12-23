@@ -21,7 +21,7 @@ test "listings filter, sort and page published pages only" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {

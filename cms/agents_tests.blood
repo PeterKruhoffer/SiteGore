@@ -37,7 +37,7 @@ test "an agent acts as its member, within their paths, and never publishes" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -152,7 +152,7 @@ test "an administrator's agent may change structure, and a refused change rolls 
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -188,7 +188,7 @@ test "a site registers its component types with a key that can do nothing else" 
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {

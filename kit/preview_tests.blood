@@ -10,4 +10,7 @@ test "marks appear only in previews and escape their values" {
     assert Marks.live().component("hero-1").as_str() == ""
     assert Marks.preview().component("a\"b").as_str() == " data-sg-component=\"a&quot;b\""
     assert Marks.preview().entry_field("cards", 2, "title").as_str() == " data-sg-field=\"cards/2/title\""
+    let item = Item { id: "barnaby-1", type_id: "person", name: "Barnaby \"Ladle\" Clott" }
+    assert Marks.live().item(item).as_str() == ""
+    assert Marks.preview().item(item).as_str() == " data-sg-item=\"barnaby-1\" data-sg-item-name=\"Barnaby &quot;Ladle&quot; Clott\""
 }

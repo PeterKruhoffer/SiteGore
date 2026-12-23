@@ -6,11 +6,14 @@
 // components work the same) and each element that shows one field with data-sg-field="<name>",
 // or "<group>/<index>/<field>" inside a group. An element marked data-sg-empty shows a gap for
 // an empty field; typing replaces it. Only fields the CMS names as text, long text or rich text
-// are typed in place; the rest open in the form.
+// are typed in place; a picture the CMS names as media offers its picker, and the rest open in
+// the form. An element marked data-sg-item="<id>" (and data-sg-item-name) shows a shared item:
+// it says so and offers to open the item.
 //
 // Messages are {sitegore: true, type, …}, and go only to and from the CMS this script came from:
 //   to the CMS    ready | scrolled {y} | select {component, field, inPage} | editing {on}
 //                 edit {component, field, value} | paste {html, text, component, field} | act {action, component}
+//                 act {action: "media", component, field} | act {action: "item", item}
 //   from the CMS  model {fields, parts, formats} | highlight {component, scroll} | scroll {y} | insert {html}
 (() => {
   const cms = new URL(document.currentScript.src).origin;
@@ -19,7 +22,7 @@
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const safe = (href) => /^(https?:\/\/|mailto:|tel:|#|\/(?!\/))\S*$/i.test(href);
 
-  /** "<component> <field>" → "text" | "textarea" | "rich"; and per component {name, up, down, parent, add}. */
+  /** "<component> <field>" → "text" | "textarea" | "rich" | "media"; and per component {name, up, down, parent, add}. */
   let fields = {};
   let parts = {};
   /** "<component> <field>" → the formats a rich-text field allows, space-separated. */
@@ -54,14 +57,16 @@
     button:disabled { opacity: .35; pointer-events: none; }
     input { width: 220px; height: 26px; margin: 4px; border: 0; border-radius: 4px; padding: 0 8px; font: 13px system-ui, sans-serif; }
     input[aria-invalid="true"] { outline: 2px solid #ff9a62; }
-  </style><div class="bar" role="toolbar" aria-label="Component" hidden></div><div class="bar" role="toolbar" aria-label="Text" hidden></div>`;
-  const [componentBar, textBar] = $$(".bar", shadow);
+  </style><div class="bar" role="toolbar" aria-label="Component" hidden></div><div class="bar" role="toolbar" aria-label="Text" hidden></div>
+    <div class="bar" role="toolbar" aria-label="Picture or shared item" hidden></div>`;
+  const [componentBar, textBar, offerBar] = $$(".bar", shadow);
   document.body.append(host);
 
   const componentOf = (element) => element?.closest("[data-sg-component]");
   const idOf = (element) => componentOf(element)?.dataset.sgComponent ?? "";
   const find = (id) => $$("[data-sg-component]").find((e) => e.dataset.sgComponent === id && e.checkVisibility()) ?? document.querySelector(`[data-sg-component="${CSS.escape(id)}"]`);
   const kindOf = (element) => fields[`${idOf(element)} ${element.dataset.sgField}`];
+  const typed = (element) => ["text", "textarea", "rich"].includes(kindOf(element));
 
   const button = (label, text, press) => {
     const b = document.createElement("button");
@@ -111,18 +116,44 @@
     showComponentBar();
   };
 
+  // ---- A picture or a shared item, clicked ----
+
+  /** The element the offer bar sits on. */
+  let offered = null;
+
+  const offer = (target) => {
+    const item = target?.closest("[data-sg-item]");
+    const picture = !item && target?.closest("[data-sg-field]");
+    offered = item ?? (picture && kindOf(picture) === "media" ? picture : null);
+    offerBar.hidden = !offered || !!editing;
+    if (offerBar.hidden) return;
+    const name = document.createElement("b");
+    name.style.maxWidth = "22em";
+    if (item) {
+      name.textContent = `Shared · ${item.dataset.sgItemName}`;
+      name.title = "Shared content: a change shows on every page that uses it.";
+      offerBar.replaceChildren(name, button(`Open ${item.dataset.sgItemName} in a new tab`, "Open item ↗", () => send({ type: "act", action: "item", item: item.dataset.sgItem })));
+    } else {
+      name.textContent = "Picture";
+      offerBar.replaceChildren(name, button("Choose another picture", "Change picture", () => send({ type: "act", action: "media", component: idOf(picture), field: picture.dataset.sgField })));
+    }
+    place();
+  };
+
   /** Keeps the toolbars at their component and text while the page scrolls or grows. */
   const place = () => {
-    const at = (bar, element, right) => {
+    const at = (bar, element, right, inside) => {
       if (bar.hidden || !element) return;
       const box = element.getBoundingClientRect();
-      const x = right ? box.right - bar.offsetWidth : box.left;
-      const above = box.top - bar.offsetHeight - 6;
+      const x = right ? box.right - bar.offsetWidth : box.left + (inside ? 8 : 0);
+      // Inside a large element, such as a picture; above a small one, such as a byline.
+      const above = inside && box.height > 3 * bar.offsetHeight ? -1 : box.top - bar.offsetHeight - 6;
       bar.style.left = `${Math.max(4, Math.min(x, innerWidth - bar.offsetWidth - 4))}px`;
       bar.style.top = `${above >= 4 ? above : Math.min(Math.max(4, box.top + 4), innerHeight - bar.offsetHeight - 4)}px`;
     };
     at(componentBar, active && find(active), true);
     at(textBar, editing?.element, false);
+    at(offerBar, offered, false, true);
   };
 
   // ---- Typing ----
@@ -178,12 +209,23 @@
   const startText = (element, kind) => {
     stopText();
     const id = idOf(element);
-    if (element.hasAttribute("data-sg-empty")) { element.replaceChildren(); element.removeAttribute("data-sg-empty"); element.classList.remove("gap"); }
+    if (element.hasAttribute("data-sg-empty")) {
+      element.replaceChildren();
+      element.removeAttribute("data-sg-empty");
+      element.classList.remove("gap");
+      // The emptied gap shrinks, so the press may now land beside it; it takes the caret anyway.
+      setTimeout(() => {
+        if (editing?.element !== element || element.contains(getSelection().anchorNode)) return;
+        element.focus();
+        getSelection().collapse(element, 0);
+      });
+    }
     element.contentEditable = kind === "rich" ? "true" : "plaintext-only";
     const typing = { element, id, field: element.dataset.sgField, kind };
     typing.onInput = () => send({ type: "edit", component: id, field: typing.field, value: read(typing) });
     element.addEventListener("input", typing.onInput);
     editing = typing;
+    offer(null);
     if (active !== id) activate(id);
     else showComponentBar();
     send({ type: "editing", on: true });
@@ -208,8 +250,7 @@
   document.addEventListener("pointerdown", (event) => {
     if (event.composedPath().includes(host) || editing?.element.contains(event.target)) return;
     const field = event.button === 0 && event.target.closest?.("[data-sg-field]");
-    const kind = field && kindOf(field);
-    if (kind) startText(field, kind);
+    if (field && typed(field)) startText(field, kindOf(field));
     else stopText();
   }, true);
 
@@ -219,12 +260,17 @@
     // A summary still opens and closes its details, unless the editor is typing in it.
     if (inText || !event.target.closest("summary")) event.preventDefault();
     if (inText) return;
+    offer(event.target);
     const component = componentOf(event.target);
+    const pageField = !component && event.target.closest("[data-sg-field]");
+    // With a picture's or an item's offer on the page, the form keeps out of the way, as for typing.
+    const inPage = !!offered;
+    if (pageField) send({ type: "select", component: "", field: pageField.dataset.sgField, inPage });
     if (!component) return;
     activate(component.dataset.sgComponent);
     const field = event.target.closest("[data-sg-field]");
     const own = field && componentOf(field) === component ? field.dataset.sgField : "";
-    send({ type: "select", component: component.dataset.sgComponent, field: own });
+    send({ type: "select", component: component.dataset.sgComponent, field: own, inPage });
   }, true);
 
   document.addEventListener("keydown", (event) => {
@@ -267,7 +313,7 @@
     const { data } = event;
     if (data.type === "model") {
       ({ fields, parts, formats = {} } = data);
-      for (const element of $$("[data-sg-field]")) element.classList.toggle("sg-text", !!kindOf(element));
+      for (const element of $$("[data-sg-field]")) element.classList.toggle("sg-text", typed(element));
       showComponentBar();
     }
     // The editor's own click already selected it; scrolling now would move the page under them.

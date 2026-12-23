@@ -41,14 +41,14 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 
 - **Pages** in a tree of paths, with templates, regions and components. Components can hold other components, up to five levels deep. Drafts save while you type, with undo. Moving a page moves the pages below it, and old addresses can redirect.
 - **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site. One component can go offline at once without publishing the rest of the draft.
-- **Editing on the page**: the draft shows in your own site inside the editor. Click a text and type, format rich text, and move, add, duplicate, hide or remove components there. The form beside it stays in step.
+- **Editing on the page**: the draft shows in your own site inside the editor. Click a text and type, format rich text, and move, add, duplicate, hide or remove components there. Click a picture to change it, or shared content to open it. The form beside it stays in step.
 - **Single sign-on**, optional, through an OpenID Connect provider such as Google Workspace, Microsoft Entra or Keycloak, for members an administrator has added. See [Sign in through a provider](docs/deployment.md#sign-in-through-a-provider).
 - **Review**: editors work under the paths they are given and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
 - **Deleted** pages and shared content can be restored for 30 days.
 - **History** of every published version, compared with the draft, and restored into it.
 - **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
 - **Shared content**, such as an author or product, written once and shown on many pages.
-- **Media** in the database: images and PDFs up to 10 MB, recognised by content, not by name.
+- **Media** in the database, or in an S3-compatible bucket such as AWS S3, Cloudflare R2 or Railway Buckets: images and PDFs up to 10 MB, recognised by content, not by name. See [media storage](docs/deployment.md#media-storage).
 - **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field. A rich-text field can limit which formats editors may use.
 - **Agents** over MCP, with a personal token or by signing in from Claude or ChatGPT. They read content and, when allowed, write drafts and send them for review. Rich text can be sent as Markdown or HTML. No tool publishes, approves or deletes.
 - **Moving content** between installations as one JSON file, with a list of what would change before anything does.

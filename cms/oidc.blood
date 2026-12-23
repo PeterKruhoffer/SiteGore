@@ -209,7 +209,7 @@ priv fn provider_call(move req: http.ClientRequest, content_type: str) -> str ne
             let said = std.text.from_utf8_lossy(body)
             fail .Bad { message: "The provider answered $status: ${if said.len() > 300 { "(a long page)" } else { said }}" }
         }
-        err => fail .Bad { message: "The provider could not be reached: ${err.describe()}" },
+        err => fail .Unavailable { message: "The provider could not be reached: ${err.describe()}" },
     }
     let said = std.text.from_utf8_lossy(res.bytes())
     if !res.is_ok() { fail .Bad { message: "The provider answered ${res.status}: ${if said.len() > 300 { "(a long page)" } else { said }}" } }

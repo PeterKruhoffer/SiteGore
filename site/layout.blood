@@ -226,7 +226,7 @@ priv fn article(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs 
     let refs = v.refs()
     let parent = parent_of(p.slug)
     let category = match refs.item_of(sitegore.kit.text(f, "category")) {
-        .Some(c) => html"<a class=\"tag\" href=\"$parent?category=${sitegore.kit.encode(c.id)}\">${c.name}</a>",
+        .Some(c) => html"<a class=\"tag\" href=\"$parent?category=${sitegore.kit.encode(c.id)}\"${v.marks.field("category")}${v.marks.item(c)}>${c.name}</a>",
         .None => missing(v.marks, "Category"),
     }
     let teaser = sitegore.kit.text(f, "teaser")
@@ -238,18 +238,18 @@ priv fn article(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs 
         .Some(a) => {
             let portrait = v.media_url(sitegore.kit.text(a.fields, "portrait"))
             let face = sitegore.kit.html.when(portrait.len() > 0, html"<img class=\"byline__face\" src=\"$portrait\" alt=\"\" width=\"44\" height=\"44\">")
-            html"<span class=\"byline\">$face<span><span class=\"byline__name\">${a.name}</span><span class=\"byline__role\">${sitegore.kit.text(a.fields, "role")}</span></span></span>"
+            html"<span class=\"byline\"${v.marks.field("author")}${v.marks.item(a)}>$face<span><span class=\"byline__name\">${a.name}</span><span class=\"byline__role\">${sitegore.kit.text(a.fields, "role")}</span></span></span>"
         },
         .None => sitegore.kit.html.none(),
     }
     let image = v.media_url(sitegore.kit.text(f, "image"))
     let alt = match refs.media_of(sitegore.kit.text(f, "image")) { .Some(m) => m.alt.clone(), .None => "" }
-    let picture = sitegore.kit.html.when(image.len() > 0, html"<figure class=\"article__image\"><img src=\"$image\" alt=\"$alt\" width=\"960\" height=\"600\"></figure>")
+    let picture = sitegore.kit.html.when(image.len() > 0, html"<figure class=\"article__image\"><img src=\"$image\" alt=\"$alt\" width=\"960\" height=\"600\"${v.marks.field("image")}></figure>")
     let bio = match author {
         .Some(a) => {
             let portrait = v.media_url(sitegore.kit.text(a.fields, "portrait"))
             let face = sitegore.kit.html.when(portrait.len() > 0, html"<img src=\"$portrait\" alt=\"\" width=\"96\" height=\"96\">")
-            html"<aside class=\"author-card\">$face<div><p class=\"eyebrow\">Written by</p><h2>${a.name}</h2><p>${sitegore.kit.text(a.fields, "bio")}</p></div></aside>"
+            html"<aside class=\"author-card\"${v.marks.field("author")}${v.marks.item(a)}>$face<div><p class=\"eyebrow\">Written by</p><h2>${a.name}</h2><p>${sitegore.kit.text(a.fields, "bio")}</p></div></aside>"
         },
         .None => sitegore.kit.html.none(),
     }

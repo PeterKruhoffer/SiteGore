@@ -6,17 +6,24 @@ const PATHS: [str; 12] = [
     "/api/headless/items", "/api/headless/items/{id}", "/api/headless/preview", "/", "/assets/{file}",
 ]
 
-pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cache.Error } {
+/// Requests that read or write files, which may be in a bucket, run on threads of their own; see
+/// [[FileRequests]].
+priv fn plan_of(path: str, post: bool) -> http.BodyPlan {
+    let files = path.starts_with("/media/") || path == "/admin/transfer" || path == "/api/export" || path == "/api/import"
+        || path == "/api/import/media/{id}" || (post && (path == "/admin/media" || path == "/admin/media/{id}"))
+    if files { .Worker {} } else { .Buffer {} }
+}
+
+pub layer Cms(assets: Assets): http.App needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cache.Error } {
     let kept: std.sync.Mutex<Answers> = no_answers()?
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..PATHS.len() {
-            // Files are read and written on threads of their own; see [[FileRequests]].
-            if PATHS[i].starts_with("/media/") { b.add_with_plan(.Get, PATHS[i], i.to_u32(), .Worker {})? } else { b.add(.Get, PATHS[i], i.to_u32())? }
+            b.add_with_plan(.Get, PATHS[i], i.to_u32(), plan_of(PATHS[i], false))?
         }
         for i in 0..API_PATHS.len() {
-            if API_PATHS[i] == "/api/import/media/{id}" { b.add_with_plan(.Post, API_PATHS[i], 40 + 2 * i.to_u32(), .Worker {})? } else { b.add(.Post, API_PATHS[i], 40 + 2 * i.to_u32())? }
-            b.add(.Get, API_PATHS[i], 41 + 2 * i.to_u32())?
+            b.add_with_plan(.Post, API_PATHS[i], 40 + 2 * i.to_u32(), plan_of(API_PATHS[i], true))?
+            b.add_with_plan(.Get, API_PATHS[i], 41 + 2 * i.to_u32(), plan_of(API_PATHS[i], false))?
         }
         b.add(.Put, "/api/headless/component-types/{id}", 30)?
         // Signing in through a provider waits for it, so it runs where files do.
@@ -24,8 +31,8 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.R
         b.add_with_plan(.Get, "$OIDC_PATH/callback", 32, .Worker {})?
         let id: u32 = 100
         for path in ADMIN_PATHS {
-            b.add(.Get, path, id)?
-            if path == "/admin/media" { b.add_with_plan(.Post, path, id + 1, .Worker {})? } else { b.add(.Post, path, id + 1)? }
+            b.add_with_plan(.Get, path, id, plan_of(path, false))?
+            b.add_with_plan(.Post, path, id + 1, plan_of(path, true))?
             id += 2
         }
     }
@@ -38,6 +45,10 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.R
             Fault.Bad { message } => failure_page(pattern, 400, "That did not work", message),
             Fault.Forbidden { message } => failure_page(pattern, 403, "You cannot do this", message),
             Fault.Conflict { message } => failure_page(pattern, 409, "That did not work", message),
+            Fault.Unavailable { message } => {
+                std.sys.Stdio.eprintln("error: ${req.method()} $pattern: $message")
+                failure_page(pattern, 503, "Something went wrong", message)
+            }
             sql.Error.Decode if has_nul(req) => failure_page(pattern, 400, "That did not work", "Text cannot contain a NUL character"),
             err => {
                 std.sys.Stdio.eprintln("error: ${req.method()} $pattern: ${std.text.show(err)}")
@@ -60,7 +71,7 @@ priv fn failure_page(pattern: str, status: u16, title: str, message: str) -> htt
 }
 
 fn respond(assets: Assets, kept: std.sync.Mutex<Answers>, req: http.Request, pattern: str) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+    needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
     if pattern == "/api/headless/component-types/{id}" { return register_component_type(req)?.with_header("Cache-Control", "no-store") }
     if pattern.starts_with("/api/headless/") { return headless(req, pattern[14..], kept)? }
@@ -80,12 +91,13 @@ pub fn redirect(to: str) -> http.Response { http.Response.empty(303).with_header
 
 /// Answers a request that changes something, in one transaction under the lock. A failure rolls
 /// everything back.
-fn change(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+fn change(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let id = sql.Db.begin(.Immediate)?
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
     let out = provide { sql.InTx(id) } {
-        lock()?
+        // An upload touches nothing else, and storing it can take as long as a bucket does.
+        if pattern != "/admin/media" { lock()? }
         admin(req, pattern)?
     }
     sql.Db.commit(id)?

@@ -5,7 +5,7 @@ test "a saved draft stays off the API until it is published" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -36,7 +36,7 @@ test "unpublishing takes the page and its aliases offline and keeps the draft" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -69,7 +69,7 @@ test "a live alias blocks other drafts until the page is published without it" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -97,7 +97,7 @@ test "moving a page takes the pages below it along, live paths stay until public
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -133,7 +133,7 @@ test "two draft pages can swap paths through a third" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -169,7 +169,7 @@ test "a draft cannot take a path another page is still live at" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
@@ -194,7 +194,7 @@ test "stale revisions are refused" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {

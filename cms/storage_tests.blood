@@ -1,0 +1,74 @@
+namespace sitegore
+
+// Expected signatures come from botocore 1.45.7's S3SigV4Auth for the same requests at the
+// same time (.amp/in/orb-backup/sigv4_ref.py in the thread that wrote this), not from this code.
+
+test "a path-style request on a custom endpoint is signed as botocore signs it" {
+    let b = Bucket.from_settings("s3://media/site", "http://127.0.0.1:9000", "", "sitegoretest", "sitegoretest-secret-123", false)?
+    assert b.path == "/media/site/"
+    assert authorization(b, "PUT", "/media/site/abc123", "20261223T175916Z", std.enc.hex_str(std.crypto.sha256(b"hello")))
+        == "AWS4-HMAC-SHA256 Credential=sitegoretest/20261223/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=a6d5c0df8736bd6a696e4dd529ed94072722bb2a3a400fc835dd6f2ab76d2838"
+}
+
+test "a virtual-hosted request, as Railway Buckets need, is signed as botocore signs it" {
+    let b = Bucket.from_settings("s3://my-bucket-x1", "https://my-bucket-x1.t3.storageapi.dev/", "auto", "tid_EXAMPLE", "tsec_EXAMPLE/abc+def", true)?
+    assert b.path == "/"
+    assert authorization(b, "GET", "/abc123", "20261223T175916Z", std.enc.hex_str(std.crypto.sha256(b"")))
+        == "AWS4-HMAC-SHA256 Credential=tid_EXAMPLE/20261223/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=92b2448019bb0e0947ec10d69cce3be77e7202ac86f49930da18c98d76ed76fe"
+}
+
+test "a bucket without an endpoint is on AWS, path-style unless asked otherwise" {
+    let plain = Bucket.from_settings("s3://files", "", "eu-west-1", "k", "s", false)?
+    assert plain.origin == "https://s3.eu-west-1.amazonaws.com" && plain.host == "s3.eu-west-1.amazonaws.com" && plain.path == "/files/"
+    let hosted = Bucket.from_settings("s3://files/a/b/", "", "", "k", "s", true)?
+    assert hosted.host == "files.s3.us-east-1.amazonaws.com" && hosted.path == "/a/b/"
+    let refused = try { let _ = Bucket.from_settings("files", "", "", "k", "s", false)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+    assert refused
+    let keyless = try { let _ = Bucket.from_settings("s3://files", "", "", "", "", false)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+    assert keyless
+}
+
+test "a bucket that refuses is an error, never the file, and a missing file is not found" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let s = fresh_schema()?
+            defer drop_schema(s)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let b = Bucket.from_settings("s3://media", "https://files.example", "", "key", "secret", false)?
+                let denied = "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match</Message></Error>"
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                    http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/media/" }, 403, denied)
+                    let why = try { let _ = add_media(boss(), "a.png", b"\x89PNG\r\n\x1a\nA")?; "" } catch { Fault.Unavailable { message } => message, _ => ? }
+                    assert why.contains("403") && why.contains("does not match")
+                }
+                let m = provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                    http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/media/" }, 200, "")
+                    let m = add_media(boss(), "b.png", b"\x89PNG\r\n\x1a\nB")?
+                    let sent = http.ClientStubCtrl.requests()
+                    assert sent.len() == 1 && sent[0].url == "https://files.example/media/${m.id}"
+                    assert (sent[0].headers.get("Authorization") ?? "").starts_with("AWS4-HMAC-SHA256 Credential=key/")
+                    m
+                }
+                assert sql"SELECT count(*) FROM media_bytes".scalar<i64>()? == 0
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                    http.ClientStubCtrl.on_get("/media/${m.id}", 403, denied)
+                    let refused = try { let _ = serve_media(m.id)?; false } catch { Fault.Unavailable { .. } => true, _ => ? }
+                    assert refused
+                }
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                    http.ClientStubCtrl.on_get("/media/${m.id}", 404, "")
+                    assert serve_media(m.id)?.status == 404
+                }
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                    http.ClientStubCtrl.on_get("/media/${m.id}", 200, "\u{89}PNG")
+                    let res = serve_media(m.id)?
+                    assert res.status == 200
+                }
+            }
+        }
+    }
+}
