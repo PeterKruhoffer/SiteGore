@@ -40,6 +40,29 @@ const T0: i64 = 1_798_070_400
 
 fn start_clock() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(T0)) }
 
+fn boss() -> Actor { Actor { id: "admin", name: "Admin", role: .Admin, paths: [] } }
+fn reviewer() -> Actor { Actor { id: "rita", name: "Rita", role: .Reviewer, paths: [] } }
+fn editor(move paths: Vec<str>) -> Actor { Actor { id: "eddie", name: "Eddie", role: .Editor, paths } }
+
+/// A page on the starter template, saved and ready to publish.
+fn page_at(title: str, slug: str) -> Page needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    create_page(boss(), title, slug, "standard")?
+}
+
+fn publish_now(p: Page) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let current = load_page(boss(), p.id)?
+    publish_page(boss(), p.id, current.revision, .None, .None)?
+}
+
+fn live_title(slug: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    match live_content(slug)? { .Some(c) => c.page.title.clone(), .None => "" }
+}
+
+fn advance(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(seconds)) }
+
+fn is_conflict(f: Fault) -> bool { f is .Conflict { .. } }
+fn is_forbidden(f: Fault) -> bool { f is .Forbidden { .. } }
+
 test "probe" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
