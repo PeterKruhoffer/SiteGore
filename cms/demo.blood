@@ -234,8 +234,11 @@ priv fn demo_page(actor: Actor, title: str, slug: str, template_id: str, fields:
     saved
 }
 
-priv fn demo_article_fields(teaser: str, date: str, category: str, author: str, image: str) -> Vec<(str, std.json.Value)> {
-    [("teaser", demo_js(teaser)), ("date", demo_js(date)), ("category", demo_js(category)), ("author", demo_js(author)), ("image", demo_js(image)), ("hide_in_menu", demo_jb(true))]
+/// The page fields of a journal article.
+priv struct DemoArticle { teaser: str, date: str, category: str, author: str, image: str }
+
+priv fn demo_article_fields(a: DemoArticle) -> Vec<(str, std.json.Value)> {
+    [("teaser", demo_js(a.teaser)), ("date", demo_js(a.date)), ("category", demo_js(a.category)), ("author", demo_js(a.author)), ("image", demo_js(a.image)), ("hide_in_menu", demo_jb(true))]
 }
 
 priv fn demo_text_block(title: str, body: str) -> Component needs { std.sys.Random } {
@@ -428,13 +431,13 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
 
     // Journal articles.
     let _ = demo_page(actor, "The viscosity question", "/journal/the-viscosity-question", "article",
-        demo_article_fields("Why corn syrup still beats everything a laboratory has sent us, and the one time it didn't.", "2026-11-28", craft, barnaby, img_viscosity), [
+        demo_article_fields(DemoArticle { teaser: "Why corn syrup still beats everything a laboratory has sent us, and the one time it didn't.", date: "2026-11-28", category: craft.clone(), author: barnaby.clone(), image: img_viscosity.clone() }), [
         demo_text_block("", "Every few years a laboratory writes to us with a new thickener. It is always cheaper, always more stable, and always behaves on stage like cold gravy. We test every one, because Ottilie insists, and we go back to syrup, because it works.\n\n## Thin is a lie\n\nReal blood is only a little thicker than water, but on stage it has to *read* as thick. Under hot lights, from thirty rows back, a truthful blood looks like a spilled drink. So we cheat:\n\n- **Arterial** pours at about the speed of single cream.\n- **Venous** is closer to warm honey.\n- **Old Wound** does not pour at all, and should not be asked to.\n\n## The one time it didn't\n\nIn 2011 a heatwave took the rehearsal room to 34 degrees and No. 3 ran like water. We added a pinch of something we will not name, and it has been in the recipe ever since."),
         demo_quote_block("If you can see it move from the back of the circle, it is too thin. If you can't, it is too thick. There is a week of rehearsals between the two.", "Barnaby Clott", "Master Mixer"),
     ], Seo {}, true)?
 
     let _ = demo_page(actor, "A field guide to arterial spray", "/journal/a-field-guide-to-arterial-spray", "article",
-        demo_article_fields("Pressure, distance and angle: three numbers that decide whether the front row gets a good show or a dry-cleaning bill.", "2026-11-12", on_set, ottilie, img_spray), [
+        demo_article_fields(DemoArticle { teaser: "Pressure, distance and angle: three numbers that decide whether the front row gets a good show or a dry-cleaning bill.", date: "2026-11-12", category: on_set.clone(), author: ottilie.clone(), image: img_spray.clone() }), [
         demo_text_block("", "An arterial spray is the most expensive second on stage. It needs a pump, a hidden line, an actor who can hit a mark and a front row that has signed something. Get the numbers right and the audience gasps. Get them wrong and the audience leaves wetter than the actor.\n\n## Pressure\n\nWe recommend one bar for a theatre, two for a film set, and never more than the hose was built for. Three bar is how you redecorate a lighting rig.\n\n## Distance and angle\n\nA spray carries roughly a metre for every half-bar, rising at about fifteen degrees. Point it up, not out: gravity is a better choreographer than you are."),
         demo_component("figure", [("image", demo_js(img_wall)), ("caption", demo_js("Two bar, fifteen degrees, one very patient wall."))]),
         demo_component("faq", [("title", demo_js("Questions from rigging departments")), ("entries", demo_jlist([
@@ -444,23 +447,23 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
     ], Seo {}, true)?
 
     let _ = demo_page(actor, "Getting it out of a wedding dress", "/journal/getting-it-out-of-a-wedding-dress", "article",
-        demo_article_fields("Cold water, patience and absolutely no hot iron. A step-by-step for wardrobe departments with a horror film and a deposit to get back.", "2026-10-30", aftercare, ines, img_dress), [
+        demo_article_fields(DemoArticle { teaser: "Cold water, patience and absolutely no hot iron. A step-by-step for wardrobe departments with a horror film and a deposit to get back.", date: "2026-10-30", category: aftercare.clone(), author: ines.clone(), image: img_dress.clone() }), [
         demo_text_block("", "Every horror film has a wedding dress, and every wedding dress is hired. Here is how we get our shades out of silk, satin and the patience of a costume house.\n\n## The method\n\n- Blot, never rub. Rubbing pushes it into the weave.\n- Rinse from the back with **cold** water. Hot water sets the dye.\n- Soak for an hour in cool water with a little washing-up liquid.\n- Rinse, blot and dry flat, away from radiators.\n\n## What not to do\n\nDo not iron it, bleach it or let an assistant director near it with a hairdryer. If a mark survives all of this, bring it to [the shop](/visit) and Ines will have a look."),
         demo_quote_block("I have returned forty-one wedding dresses to costume houses. Forty of them got the full deposit back. We do not talk about the forty-first.", "Ines Ferreira", "Aftercare & Wardrobe"),
     ], Seo {}, true)?
 
     let _ = demo_page(actor, "The great Fringe shortage of 1987", "/journal/the-great-fringe-shortage-of-1987", "article",
-        demo_article_fields("Eleven productions, one van, and the August we ran out of red.", "2026-10-02", history, hector, img_fringe), [
+        demo_article_fields(DemoArticle { teaser: "Eleven productions, one van, and the August we ran out of red.", date: "2026-10-02", category: history.clone(), author: hector.clone(), image: img_fringe.clone() }), [
         demo_text_block("", "In August 1987 eleven productions at the Edinburgh Fringe were running on Claret & Co. blood, and all of it travelled north in a single Bedford van driven by my uncle Rupert.\n\nThe van broke down outside Carlisle. For three days Edinburgh ran short of red, and the Fringe discovered what people will do for a convincing wound. One company used beetroot. Another used ketchup, and was reviewed accordingly.\n\n## What we learned\n\nWe now keep a depot in Edinburgh every August, and Rupert is no longer allowed to drive. The ketchup company went on to win an award, which we have never fully understood."),
     ], Seo {}, true)?
 
     let _ = demo_page(actor, "Mouth-safe is not a flavour", "/journal/mouth-safe-is-not-a-flavour", "article",
-        demo_article_fields("What goes into No. 9, what we left out after the trials, and why actors keep asking for seconds.", "2026-09-18", craft, barnaby, img_mouth), [
+        demo_article_fields(DemoArticle { teaser: "What goes into No. 9, what we left out after the trials, and why actors keep asking for seconds.", date: "2026-09-18", category: craft.clone(), author: barnaby.clone(), image: img_mouth.clone() }), [
         demo_text_block("", "No. 9 is the only shade we make that you may safely put in your mouth. It is made from food ingredients, coloured with beetroot and a touch of cochineal, and thickened so that it runs down a chin rather than off it.\n\n## The trials\n\nWe tried peppermint, which made every death scene look refreshing. We tried chocolate, which made actors linger. We settled on raspberry, faint enough that nobody notices and pleasant enough that nobody complains.\n\nIt still stains teeth for about ten minutes, which is roughly the length of a curtain call."),
     ], Seo {}, true)?
 
     let _ = demo_page(actor, "Notes from the dried-wound department", "/journal/notes-from-the-dried-wound-department", "article",
-        demo_article_fields("Blood stops being red after about forty minutes. Old Wound exists for every scene set after the first act.", "2026-08-27", on_set, ottilie, img_wound), [
+        demo_article_fields(DemoArticle { teaser: "Blood stops being red after about forty minutes. Old Wound exists for every scene set after the first act.", date: "2026-08-27", category: on_set.clone(), author: ottilie.clone(), image: img_wound.clone() }), [
         demo_text_block("", "Continuity is the enemy of fresh blood. A wound from scene two should look older in scene nine, and audiences notice, even when they cannot say why.\n\n## Ageing a wound\n\nStart with a thin line of No. 1, let it set for five minutes, then press Old Wound into the edges with a sponge. The centre stays bright; the edges go brown and crusted, as they would after an hour.\n\nFor anything older than a day, skip the red entirely. **Nothing says Tuesday like a scab.**"),
     ], Seo {}, true)?
 
