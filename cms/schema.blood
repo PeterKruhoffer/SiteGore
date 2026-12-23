@@ -66,7 +66,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 7, name: "trash", up: TRASH },
         sql.Migration { version: 8, name: "media hash", up: MEDIA_HASH },
         sql.Migration { version: 9, name: "openid", up: OPENID },
-        sql.Migration { version: 10, name: "devices", up: DEVICES }])?
+        sql.Migration { version: 10, name: "devices", up: DEVICES },
+        sql.Migration { version: 11, name: "draft aliases", up: DRAFT_ALIASES }])?
 }
 
 const UNDO: str = """
@@ -152,4 +153,10 @@ const DEVICES: str = """
         digest TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, expires_at BIGINT NOT NULL);
     CREATE INDEX devices_member ON devices(member_id);
     ALTER TABLE login_failures ADD COLUMN device TEXT NOT NULL DEFAULT '';
+    """
+
+/// The aliases of each draft on their own, so that finding who uses a path reads no page's content.
+const DRAFT_ALIASES: str = """
+    ALTER TABLE pages ADD COLUMN aliases JSONB GENERATED ALWAYS AS (doc::jsonb -> 'aliases') STORED;
+    CREATE INDEX pages_aliases ON pages USING gin(aliases);
     """

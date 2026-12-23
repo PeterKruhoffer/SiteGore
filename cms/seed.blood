@@ -60,5 +60,5 @@ pub fn seed() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.
             ]) },
         ],
     }
-    store_page(Actor { id: "sitegore", name: "SiteGore", role: .Admin, paths: [] }, home)?
+    store_page(Actor { id: "sitegore", name: "SiteGore", role: .Admin, paths: [] }, home, known()?)?
 }

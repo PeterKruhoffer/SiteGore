@@ -50,13 +50,13 @@ pub fn load_page(actor: Actor, id: str) -> Page needs { sql.Db } fails { sql.Err
     page
 }
 
-/// Writes a draft as it is. Callers have checked it.
-fn store_page(actor: Actor, page: Page) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+/// Writes a draft as it is. Callers have checked it. `k` tells which of its text can be searched.
+fn store_page(actor: Actor, page: Page, k: Known) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let doc = std.json.encode<Page>(page)
     let at = now()
     let _ = sql"""
         INSERT INTO pages(id, slug, title, template_id, doc, revision, published_revision, updated_at, updated_by, search_text)
-        VALUES(${page.id}, ${page.slug}, ${page.title}, ${page.template_id}, $doc, ${page.revision}, ${page.published_revision}, $at, ${actor.id}, ${draft_text(page, known()?)})
+        VALUES(${page.id}, ${page.slug}, ${page.title}, ${page.template_id}, $doc, ${page.revision}, ${page.published_revision}, $at, ${actor.id}, ${draft_text(page, k)})
         ON CONFLICT (id) DO UPDATE SET slug = excluded.slug, title = excluded.title, template_id = excluded.template_id,
             doc = excluded.doc, revision = excluded.revision, published_revision = excluded.published_revision,
             updated_at = excluded.updated_at, updated_by = excluded.updated_by, search_text = excluded.search_text
@@ -80,9 +80,10 @@ pub fn create_page(actor: Actor, title: str, slug: str, template_id: str) -> Pag
         title: title.trim(), slug: slug.clone(), template_id: template_id.clone(), fields: empty_fields(), revision: 1,
     }
     if page.title.len() == 0 { fail .Bad { message: "Give the page a title" } }
-    if known()?.template(template_id) is .None { fail .Bad { message: "Choose a template" } }
+    let k = known()?
+    if k.template(template_id) is .None { fail .Bad { message: "Choose a template" } }
     claim_paths(actor, page, .None)?
-    store_page(actor, page)?
+    store_page(actor, page, k)?
     page
 }
 
@@ -107,7 +108,7 @@ priv fn claim_paths(actor: Actor, page: Page, before: Option<Page>) -> () needs 
 
 /// The title of another page whose draft uses `path` as its path or an alias.
 fn draft_holding(id: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT title FROM pages WHERE id <> $id AND (slug = $path OR jsonb_exists(doc::jsonb -> 'aliases', $path)) LIMIT 1".scalar_opt<str>()?
+    sql"SELECT title FROM pages WHERE id <> $id AND (slug = $path OR aliases @> to_jsonb($path::text)) LIMIT 1".scalar_opt<str>()?
 }
 
 /// Saves an edited draft. `page.revision` is the revision the edit started from. A changed path
@@ -120,15 +121,15 @@ pub fn save_page(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.
     for p in check_page(page, k) {
         if !p.missing { fail .Bad { message: p.message.clone() } }
     }
-    if page.slug != old.slug { move_below(actor, old.slug, page.slug)? }
+    if page.slug != old.slug { move_below(actor, old.slug, page.slug, k)? }
     claim_paths(actor, page, .Some(old.clone()))?
     page.revision = old.revision + 1
     page.published_revision = old.published_revision
-    store_page(actor, page)?
+    store_page(actor, page, k)?
     page
 }
 
-priv fn move_below(actor: Actor, from: str, to: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+priv fn move_below(actor: Actor, from: str, to: str, k: Known) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     if from == "/" { fail .Bad { message: "The start page cannot move" } }
     if is_within(to, from) { fail .Bad { message: "A page cannot move below itself" } }
     check_path(to)?
@@ -140,7 +141,7 @@ priv fn move_below(actor: Actor, from: str, to: str) -> () needs { sql.Db, std.s
         child.slug = next
         child.revision += 1
         claim_paths(actor, child, .Some(child.clone()))?
-        store_page(actor, child)?
+        store_page(actor, child, k)?
     }
 }
 
@@ -161,7 +162,7 @@ pub fn duplicate_page(actor: Actor, id: str) -> Page needs { sql.Db, std.sys.Clo
     page.published_revision = .None
     for c in mut page.components { c.id = random_hex(6) }
     claim_paths(actor, page, .None)?
-    store_page(actor, page)?
+    store_page(actor, page, known()?)?
     page
 }
 

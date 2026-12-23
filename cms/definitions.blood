@@ -11,25 +11,29 @@ struct DocRow { doc: str }
 @derive(sql.Row)
 struct IdPair { id: str, value: str }
 
-fn definitions<T: std.Json>(kind: str) -> Vec<T> needs { sql.Db } fails { sql.Error, Fault } {
-    let out: Vec<T> = []
-    let rows = sql"SELECT doc FROM definitions WHERE kind = $kind ORDER BY id".query_as<DocRow>()?
-    for row in rows { out.push(from_doc<T>(row.doc)?) }
-    out
-}
+@derive(sql.Row)
+struct KindRow { kind: str, id: str, value: str }
 
+/// Every save and most screens need this, so it takes two queries, however many kinds there are.
 pub fn known() -> Known needs { sql.Db } fails { sql.Error, Fault } {
-    let k = Known {
-        component_types: definitions<ComponentType>(COMPONENT_TYPE)?,
-        templates: definitions<Template>(TEMPLATE)?,
-        item_types: definitions<ItemType>(ITEM_TYPE)?,
+    let k = Known { component_types: [], templates: [], item_types: [] }
+    for row in sql"SELECT kind, id, doc AS value FROM definitions ORDER BY id".query_as<KindRow>()? {
+        if row.kind == COMPONENT_TYPE { k.component_types.push(from_doc<ComponentType>(row.value)?) }
+        if row.kind == TEMPLATE { k.templates.push(from_doc<Template>(row.value)?) }
+        if row.kind == ITEM_TYPE { k.item_types.push(from_doc<ItemType>(row.value)?) }
     }
     k.component_types.sort_by { a, b => a.name.cmp(b.name) }
     k.templates.sort_by { a, b => a.name.cmp(b.name) }
     k.item_types.sort_by { a, b => a.name.cmp(b.name) }
-    for id in sql.column<str>(sql"SELECT id FROM pages")? { let _ = k.pages.insert(id.clone()) }
-    for row in sql"SELECT id, type_id AS value FROM items".query_as<IdPair>()? { k.items.insert(row.id.clone(), row.value.clone()) }
-    for row in sql"SELECT id, content_type AS value FROM media".query_as<IdPair>()? { k.media.insert(row.id.clone(), row.value.clone()) }
+    for row in sql"""
+        SELECT 'page' AS kind, id, '' AS value FROM pages UNION ALL SELECT 'item', id, type_id FROM items
+        UNION ALL SELECT 'media', id, content_type FROM media
+        """.query_as<KindRow>()?
+    {
+        if row.kind == "page" { let _ = k.pages.insert(row.id.clone()) }
+        if row.kind == "item" { k.items.insert(row.id.clone(), row.value.clone()) }
+        if row.kind == "media" { k.media.insert(row.id.clone(), row.value.clone()) }
+    }
     k
 }
 

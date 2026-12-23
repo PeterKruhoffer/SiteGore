@@ -34,7 +34,7 @@ pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.
         page.revision += 1
         page.published_revision = .None
         claim_paths(actor, page, .None)?
-        store_page(actor, page)?
+        store_page(actor, page, known()?)?
         "/admin/pages/$id"
     } else {
         let item = from_doc<Item>(doc)?
