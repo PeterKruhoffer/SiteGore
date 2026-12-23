@@ -57,7 +57,7 @@ pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
         let hashes = count_leading(line, '#')
         if hashes >= 1 && hashes <= 6 && (line.len() == hashes || line.byte(hashes) == ' ') {
             md_flush(mut blocks, mut pending, kind)
-            let text = std.text.trim_matches(line[hashes..].trim(), "#").trim()
+            let text = heading_text(line[hashes..].trim())
             blocks.push(Block { kind: if hashes <= 2 { "h2" } else { "h3" }, runs: md_runs(text) })
             kind = "paragraph"
             continue
@@ -77,14 +77,23 @@ pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
                 rest = line[digits + 2..].trim()
             }
         }
-        if next == "bullet" || next == "ordered" || (next == "quote" && kind != "quote") {
+        if next == "bullet" || next == "ordered" || (next == "quote" && !kind.starts_with("quote")) {
             md_flush(mut blocks, mut pending, kind)
             kind = next.clone()
         }
+        // A bare > ends a paragraph inside the quote.
+        if next == "quote" && rest.len() == 0 {
+            md_flush(mut blocks, mut pending, kind)
+            kind = "quote+"
+            continue
+        }
         let text = if next.len() > 0 { rest } else { line.clone() }
+        // One backslash at the end of a line is a line break, and only that one goes.
+        let hard = text.ends_with("\\") && !text.ends_with("\\\\")
+        if hard { text = text[0..text.len() - 1].clone() }
         if pending.len() > 0 { pending.push(if broke { "\n" } else { " " }) }
-        pending.push(std.text.trim_matches(text, "\\").trim_end())
-        broke = raw.ends_with("  ") || raw.trim_end().ends_with("\\")
+        pending.push(text.trim_end())
+        broke = raw.ends_with("  ") || hard
     }
     if fenced { blocks.push(Block { kind: "paragraph", runs: [Run { text: code.clone(), marks: [], href: "" }] }) }
     md_flush(mut blocks, mut pending, kind)
@@ -94,6 +103,15 @@ pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
 priv fn md_flush(mut blocks: Vec<Block>, mut pending: str, kind: str) {
     if pending.trim().len() > 0 { blocks.push(Block { kind: kind.clone(), runs: md_runs(pending) }) }
     pending = ""
+}
+
+/// A heading's text without its closing #s, which count only after a space: `# C#` is "C#".
+priv fn heading_text(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '#' { end -= 1 }
+    if end == 0 { return "" }
+    if end < text.len() && text.byte(end - 1) == ' ' { return text[0..end].trim() }
+    text.clone()
 }
 
 priv fn md_runs(text: str) -> Vec<Run> {
@@ -125,11 +143,19 @@ priv fn count_digits(s: str) -> u64 {
     n
 }
 
-/// Inline Markdown: emphasis, strike, code, links and backslash escapes.
-priv fn md_inline(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>) {
+/// How deep emphasis and links may nest in Markdown; deeper text stays plain.
+priv const MD_DEPTH: u64 = 4
+
+/// Inline Markdown: emphasis, strike, code, links and backslash escapes. Each kind of closing
+/// mark that a search did not find is not looked for again, so time grows with the text.
+priv fn md_inline(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>) { md_inline_at(s, marks, href, mut out, 0) }
+
+priv fn md_inline_at(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>, depth: u64) {
     let plain = ""
     let from: u64 = 0
     let i: u64 = 0
+    // Kinds of closing mark known to be absent from the rest: ` ](  )  ** __ ~~ * _
+    let gone: Vec<bool> = [false, false, false, false, false, false, false, false]
     while i < s.len() {
         let b = s.byte(i)
         if b == '\\' && i + 1 < s.len() && is_punct(s.byte(i + 1)) {
@@ -138,7 +164,7 @@ priv fn md_inline(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>) {
             i += 2
             continue
         }
-        if b == '`' {
+        if b == '`' && !gone[0] {
             let end = s.find_from("`", i + 1) ?? s.len()
             if end < s.len() {
                 plain.push(s[from..i])
@@ -148,34 +174,39 @@ priv fn md_inline(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>) {
                 from = i
                 continue
             }
+            gone[0] = true
         }
-        if b == '[' {
+        if b == '[' && !gone[1] && !gone[2] && depth < MD_DEPTH {
             let close = s.find_from("](", i + 1) ?? s.len()
+            if close >= s.len() { gone[1] = true }
             let paren = if close < s.len() { closing_paren(s, close + 2) } else { s.len() }
+            if close < s.len() && paren >= s.len() { gone[2] = true }
             if paren < s.len() {
                 plain.push(s[from..i])
                 push_run(mut out, mut plain, marks, href)
                 let target = s[close + 2..paren].trim()
                 let space = target.find(" ") ?? target.len()
                 let url = std.text.trim_matches(target[0..space].clone(), "<>")
-                md_inline(s[i + 1..close].clone(), marks, if kit.is_safe_url(url) { url } else { href.clone() }, mut out)
+                md_inline_at(s[i + 1..close].clone(), marks, if safe_href(url) { url } else { href.clone() }, mut out, depth + 1)
                 i = paren + 1
                 from = i
                 continue
             }
         }
-        let delim = if s[i..].starts_with("**") { "**" } else if s[i..].starts_with("__") { "__" } else if s[i..].starts_with("~~") { "~~" }
-            else if b == '*' { "*" } else if b == '_' && (i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))) { "_" } else { "" }
-        if delim.len() > 0 {
+        let d: u64 = if s[i..].starts_with("**") { 3 } else if s[i..].starts_with("__") { 4 } else if s[i..].starts_with("~~") { 5 }
+            else if b == '*' { 6 } else if b == '_' && (i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))) { 7 } else { 0 }
+        if d > 0 {
+            let delim = if d == 3 { "**" } else if d == 4 { "__" } else if d == 5 { "~~" } else if d == 6 { "*" } else { "_" }
             let start = i + delim.len()
-            let end = find_delim(s, delim, start)
-            if end < s.len() && end > start && s.byte(start) != ' ' {
+            let end = if gone[d] { s.len() } else { find_delim(s, delim, start) }
+            if end >= s.len() { gone[d] = true }
+            if end < s.len() && end > start && s.byte(start) != ' ' && depth < MD_DEPTH {
                 plain.push(s[from..i])
                 push_run(mut out, mut plain, marks, href)
                 let mark = if delim == "~~" { "strike" } else if delim.len() == 2 { "bold" } else { "italic" }
                 let more = marks.clone()
-                more.push(mark)
-                md_inline(s[start..end].clone(), more, href, mut out)
+                if !more.contains(mark) { more.push(mark) }
+                md_inline_at(s[start..end].clone(), more, href, mut out, depth + 1)
                 i = end + delim.len()
                 from = i
                 continue
@@ -229,9 +260,18 @@ priv struct Reader {
     items: u64,
     quotes: u64,
     pre: u64,
-    marks: Vec<str>,
+    /// How many of each of [[MARK_ORDER]] are open. Counts, so that a thousand open <b> cost nothing.
+    counts: Vec<u64>,
     hrefs: Vec<str>,
+    /// The next paragraph opens a quote rather than continuing one.
+    quote_fresh: bool,
+    /// Whether quotes in tags are honoured, until the first tag that never ends.
+    quotes_ok: bool,
+    /// The next `>` at or after where the reader is, or the end.
+    next_gt: u64,
 }
+
+priv const MARK_ORDER: [str; 4] = ["bold", "italic", "underline", "strike"]
 
 /// Elements whose content is never text a reader sees.
 const HIDDEN_TAGS: [str; 11] = ["script", "style", "template", "head", "title", "noscript", "iframe", "svg", "math", "object", "textarea"]
@@ -243,7 +283,8 @@ const BREAK_TAGS: [str; 17] = ["p", "div", "section", "article", "header", "foot
 pub fn html_to_rich(html: str, features: Vec<str>) -> str {
     let src = clean_text(html)
     let lower = ascii_lower(src)
-    let r = Reader { blocks: [], runs: [], kind: "paragraph", lists: [], items: 0, quotes: 0, pre: 0, marks: [], hrefs: [] }
+    let r = Reader { blocks: [], runs: [], kind: "paragraph", lists: [], items: 0, quotes: 0, pre: 0, counts: [0, 0, 0, 0], hrefs: [],
+        quote_fresh: false, quotes_ok: true, next_gt: 0 }
     let from: u64 = 0
     let i: u64 = 0
     while i < src.len() {
@@ -255,7 +296,12 @@ pub fn html_to_rich(html: str, features: Vec<str>) -> str {
             from = i
             continue
         }
-        let end = tag_end(src, i)
+        let end = r.tag_end(src, i)
+        // No > is left, so the rest is text.
+        if r.next_gt >= src.len() {
+            from = i
+            break
+        }
         if end >= src.len() {
             from = i
             i += 1
@@ -268,8 +314,9 @@ pub fn html_to_rich(html: str, features: Vec<str>) -> str {
         let name = lower[name_at..name_end].clone()
         i = end + 1
         if !closing && one_of(HIDDEN_TAGS, name) && !src[name_end..end].trim().ends_with("/") {
+            // Without an end, the rest is hidden, and the search ran once.
             let stop = lower.find_from("</$name", i) ?? src.len()
-            i = if stop < src.len() { tag_end(src, stop) + 1 } else { src.len() }
+            i = if stop < src.len() { (lower.find_from(">", stop) ?? src.len()) + 1 } else { src.len() }
             if i > src.len() { i = src.len() }
         } else if name.len() > 0 {
             r.tag(name, closing, src[name_end..end].clone())
@@ -281,8 +328,19 @@ pub fn html_to_rich(html: str, features: Vec<str>) -> str {
     rich_doc(r.blocks, features)
 }
 
-/// Where the tag starting at `at` ends, past quoted attribute values; `s.len()` when it does not.
-priv fn tag_end(s: str, at: u64) -> u64 {
+/// Where the tag starting at `at` ends, or `s.len()` when it is not a tag. Past quoted
+/// attribute values until one tag never ends; after that only the next `>` counts, so no
+/// stretch of text is searched twice.
+priv fn Reader.tag_end(mut r: Reader, s: str, at: u64) -> u64 {
+    if r.next_gt <= at { r.next_gt = s.find_from(">", at + 1) ?? s.len() }
+    if r.next_gt >= s.len() || (at + 1 < s.len() && s.byte(at + 1) == '<') { return s.len() }
+    if !r.quotes_ok { return r.next_gt }
+    let end = quoted_tag_end(s, at)
+    if end >= s.len() { r.quotes_ok = false }
+    end
+}
+
+priv fn quoted_tag_end(s: str, at: u64) -> u64 {
     let quote: u8 = 0
     let i = at + 1
     while i < s.len() {
@@ -314,7 +372,10 @@ priv fn Reader.flush(mut r: Reader) {
     if any {
         let last = r.runs.len() - 1
         r.runs[last].text = r.runs[last].text.trim_end()
-        r.blocks.push(Block { kind: r.kind.clone(), runs: r.runs.clone() })
+        // The first paragraph in a quote opens it; the ones after continue it.
+        let kind = if r.kind == "quote" && !r.quote_fresh { "quote+" } else { r.kind.clone() }
+        if r.kind == "quote" { r.quote_fresh = false }
+        r.blocks.push(Block { kind, runs: r.runs.clone() })
     }
     r.runs = []
 }
@@ -337,31 +398,26 @@ priv fn Reader.text(mut r: Reader, raw: str) {
         text = out
     }
     if text.len() == 0 { return }
-    r.runs.push(Run { text, marks: r.marks.clone(), href: top(r.hrefs, "") })
+    let marks: Vec<str> = []
+    for k in 0..4 { if r.counts[k] > 0 { marks.push(MARK_ORDER[k].clone()) } }
+    r.runs.push(Run { text, marks, href: top(r.hrefs, "") })
 }
 
 priv fn Reader.tag(mut r: Reader, name: str, closing: bool, attrs: str) {
     let mark = if name == "b" || name == "strong" { "bold" } else if name == "i" || name == "em" { "italic" }
         else if name == "u" || name == "ins" { "underline" } else if name == "s" || name == "strike" || name == "del" { "strike" } else { "" }
     if mark.len() > 0 {
-        if closing {
-            if r.marks.find_index({ m => m == mark }) is .Some(_) {
-                let kept: Vec<str> = []
-                let dropped = false
-                r.marks.reverse()
-                for m in r.marks { if !dropped && m == mark { dropped = true } else { kept.push(m.clone()) } }
-                kept.reverse()
-                r.marks = kept
+        for k in 0..4 {
+            if MARK_ORDER[k] == mark {
+                if closing { if r.counts[k] > 0 { r.counts[k] -= 1 } } else { r.counts[k] += 1 }
             }
-        } else {
-            r.marks.push(mark)
         }
         return
     }
     if name == "a" {
         if closing { let _ = r.hrefs.pop() ?? "" } else {
             let href = decode_entities(attr_value(attrs, "href")).trim()
-            r.hrefs.push(if kit.is_safe_url(href) { href } else { "" })
+            r.hrefs.push(if safe_href(href) { href } else { "" })
         }
         return
     }
@@ -393,6 +449,7 @@ priv fn Reader.tag(mut r: Reader, name: str, closing: bool, attrs: str) {
     if name == "blockquote" {
         r.flush()
         if closing { if r.quotes > 0 { r.quotes -= 1 } } else { r.quotes += 1 }
+        r.quote_fresh = !closing
         r.kind = r.base()
         return
     }
@@ -435,6 +492,25 @@ priv fn attr_value(attrs: str, name: str) -> str {
     }
 }
 
+/// The named entities from U+00A0 to U+00FF, in order.
+const LATIN1_ENTITIES: [str; 96] = ["nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest", "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN", "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil", "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde", "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc", "uuml", "yacute", "thorn", "yuml"]
+/// Common named entities outside Latin-1.
+const MORE_ENTITIES: [(str, u32); 30] = [("ndash", 8211), ("mdash", 8212), ("lsquo", 8216), ("rsquo", 8217), ("sbquo", 8218), ("ldquo", 8220),
+    ("rdquo", 8221), ("bdquo", 8222), ("hellip", 8230), ("euro", 8364), ("bull", 8226), ("trade", 8482), ("prime", 8242), ("Prime", 8243),
+    ("dagger", 8224), ("Dagger", 8225), ("permil", 8240), ("lsaquo", 8249), ("rsaquo", 8250), ("thinsp", 8201), ("ensp", 8194), ("emsp", 8195),
+    ("OElig", 338), ("oelig", 339), ("Scaron", 352), ("scaron", 353), ("Yuml", 376), ("fnof", 402), ("circ", 710), ("tilde", 732)]
+
+priv fn named_entity(name: view str) -> Option<u32> {
+    if name == "amp" { return .Some(38) }
+    if name == "lt" { return .Some(60) }
+    if name == "gt" { return .Some(62) }
+    if name == "quot" { return .Some(34) }
+    if name == "apos" { return .Some(39) }
+    for k in 0..96 { if LATIN1_ENTITIES[k] == name { return .Some(160 + k.to_u32()) } }
+    for e in MORE_ENTITIES { if e.0 == name { return .Some(e.1) } }
+    .None
+}
+
 priv fn decode_entities(s: str) -> str {
     if !s.contains("&") { return s.clone() }
     let out = ""
@@ -442,14 +518,14 @@ priv fn decode_entities(s: str) -> str {
     let i: u64 = 0
     while i < s.len() {
         if s.byte(i) != '&' { i += 1; continue }
-        let semi = s.find_from(";", i + 1) ?? s.len()
-        if semi >= s.len() || semi - i > 10 { i += 1; continue }
+        // An entity's name is short, so its ; is near: never look further.
+        let semi = i + 1
+        while semi < s.len() && semi - i <= 10 && s.byte(semi) != ';' { semi += 1 }
+        if semi >= s.len() || s.byte(semi) != ';' { i += 1; continue }
         let name: view str = s[i + 1..semi]
-        let value: Option<u32> = if name == "amp" { .Some(38) } else if name == "lt" { .Some(60) } else if name == "gt" { .Some(62) }
-            else if name == "quot" { .Some(34) } else if name == "apos" { .Some(39) } else if name == "nbsp" { .Some(160) }
-            else if name.starts_with("#x") || name.starts_with("#X") { (try std.num.parse_u64_radix(name[2..].clone(), 16)).ok().map({ move n => n.to_u32() }) }
+        let value: Option<u32> = if name.starts_with("#x") || name.starts_with("#X") { (try std.num.parse_u64_radix(name[2..].clone(), 16)).ok().map({ move n => n.to_u32() }) }
             else if name.starts_with("#") { (try std.num.parse_u64(name[1..].clone())).ok().map({ move n => n.to_u32() }) }
-            else { .None }
+            else { named_entity(name) }
         let .Some(c) = value else { i += 1; continue }
         out.push(s[from..i])
         if c >= 32 && c != 127 && c <= 0x10FFFF && !(c >= 0xD800 && c <= 0xDFFF) { out.push(std.text.from_scalar(c)) }
@@ -487,10 +563,12 @@ priv fn rich_doc(blocks: Vec<Block>, features: Vec<str>) -> str {
         let kind = blocks[i].kind.clone()
         let wrap = if kind == "bullet" && features.contains("bullet_list") { "bulletList" }
             else if kind == "ordered" && features.contains("ordered_list") { "orderedList" }
-            else if kind == "quote" && features.contains("blockquote") { "blockquote" } else { "" }
+            else if (kind == "quote" || kind == "quote+") && features.contains("blockquote") { "blockquote" } else { "" }
         if wrap.len() > 0 {
             let inner: Vec<str> = []
-            while i < blocks.len() && blocks[i].kind == kind {
+            // A quote takes its first paragraph and the ones that continue it.
+            let more = if wrap == "blockquote" { "quote+" } else { kind.clone() }
+            while i < blocks.len() && (inner.len() == 0 || blocks[i].kind == more) {
                 let para = paragraph(blocks[i].runs, features)
                 if para.len() > 0 { inner.push(if wrap == "blockquote" { para } else { "{\"type\":\"listItem\",\"content\":[$para]}" }) }
                 i += 1
@@ -522,22 +600,25 @@ priv fn inline_json(runs: Vec<Run>, features: Vec<str>) -> str {
     let order: [str; 4] = ["bold", "italic", "underline", "strike"]
     // Neighbours with the same formatting are one text.
     let merged: Vec<Run> = []
+    let last_breaks = false
     for given in runs {
         let run = Run {
             text: given.text.clone(), marks: [m.clone() for m in given.marks if features.contains(m)],
-            href: if features.contains("link") && kit.is_safe_url(given.href) { given.href.clone() } else { "" },
+            href: if features.contains("link") && safe_href(given.href) { given.href.clone() } else { "" },
         }
         let n = merged.len()
-        if n > 0 && merged[n - 1].href == run.href && merged[n - 1].marks == run.marks && !run.text.contains("\n") && !merged[n - 1].text.contains("\n") {
+        let breaks = run.text.contains("\n")
+        if n > 0 && !breaks && !last_breaks && merged[n - 1].href == run.href && merged[n - 1].marks == run.marks {
             merged[n - 1].text.push(run.text)
         } else {
             merged.push(run.clone())
         }
+        last_breaks = breaks
     }
     for run in merged {
         let marks: Vec<str> = []
         for m in order { if run.marks.contains(m) && features.contains(m) { marks.push("{\"type\":\"$m\"}") } }
-        if run.href.len() > 0 && features.contains("link") && kit.is_safe_url(run.href) {
+        if run.href.len() > 0 && features.contains("link") && safe_href(run.href) {
             marks.push("{\"type\":\"link\",\"attrs\":{\"href\":${std.json.Value.Str(run.href.clone()).encode()}}}")
         }
         let marked = if marks.len() > 0 { ",\"marks\":[${std.text.join(marks, ",")}]" } else { "" }
@@ -555,6 +636,9 @@ priv fn inline_json(runs: Vec<Run>, features: Vec<str>) -> str {
     while end > start && out[end - 1] == "{\"type\":\"hardBreak\"}" { end -= 1 }
     std.text.join([out[j].clone() for j in start..end], ",")
 }
+
+/// A link address the field may keep: safe, and short enough that copying it is cheap.
+priv fn safe_href(url: str) -> bool { url.len() <= 2048 && kit.is_safe_url(url) }
 
 // Where values come in
 

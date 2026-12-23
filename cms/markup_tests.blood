@@ -55,6 +55,45 @@ test "formats a field leaves out come through as plain text" {
             rt_para(std.text.join([rt_text("it "), rt_marked("b", "{\"type\":\"bold\"}"), rt_text(" l")], ","))], ","))
 }
 
+test "headings keep a # inside a word, escapes and entities stay what they say, and a quote holds paragraphs" {
+    assert markdown_to_rich("# C#", all_features()) == rt_doc("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("C#")}]}")
+    assert markdown_to_rich("# Title ##", all_features()) == rt_doc("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("Title")}]}")
+    assert markdown_to_rich("\\*a* b", all_features()) == rt_doc(rt_para(rt_text("*a* b")))
+    assert markdown_to_rich("one\\\ntwo", all_features()) == rt_doc(rt_para("${rt_text("one")},{\"type\":\"hardBreak\"},${rt_text("two")}"))
+    assert html_to_rich("S&oslash;ren &mdash; 5&euro; bl&aring;b&aelig;r &AElig;&Oslash;&Aring; &hellip;", all_features()) == rt_doc(rt_para(rt_text("Søren — 5€ blåbær ÆØÅ …")))
+    let two = "{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("a"))},${rt_para(rt_text("b"))}]}"
+    assert markdown_to_rich("> a\n>\n> b", all_features()) == rt_doc(two)
+    assert html_to_rich("<blockquote><p>a</p><p>b</p></blockquote>", all_features()) == rt_doc(two)
+    // Two quotes apart stay two quotes.
+    assert markdown_to_rich("> a\n\n> b", all_features()) == rt_doc("{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("a"))}]},{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("b"))}]}")
+}
+
+fn repeated(piece: str, bytes: u64) -> str {
+    let out = ""
+    while out.len() < bytes { out.push(piece) }
+    out
+}
+
+test "hostile input of 320 KB converts in time that grows with its length" {
+    provide { std.sys.Host } {
+        // Each took seconds, or all memory, when the work grew with the square of the length.
+        let html: [str; 7] = ["<b>x", "<a ", "<'>'", "&", "<script>", "<!--", "<a href=\"/x\"><b>x"]
+        let md: [str; 6] = ["[", "[a](", "`", "**", "*a _b ~~c [d", "\\*"]
+        for piece in html {
+            let at = std.sys.Clock.now()
+            let _ = html_to_rich(repeated(piece, 320 * 1024), all_features())
+            let ms = (std.sys.Clock.now() - at) / 1_000_000
+            assert ms < 1500
+        }
+        for piece in md {
+            let at = std.sys.Clock.now()
+            let _ = markdown_to_rich(repeated(piece, 320 * 1024), all_features())
+            let ms = (std.sys.Clock.now() - at) / 1_000_000
+            assert ms < 1500
+        }
+    }
+}
+
 test "an agent writes Markdown into a rich-text field and the page stores a document" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
