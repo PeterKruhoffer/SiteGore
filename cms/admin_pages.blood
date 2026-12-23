@@ -34,7 +34,7 @@ fn pages_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, F
     }
     let empty = kit.html.when(pages.len() == 0, kit.html"<p class=\"empty\">You have no pages yet. An administrator decides which paths you can edit.</p>")
     screen(ctx, "Pages", "/admin", false, kit.html"""
-        <header class="head"><h1>Pages</h1><input type="search" placeholder="Find a page" aria-label="Find a page" data-filter=".page-row"><a class="button primary" href="/admin/pages/new">New page</a></header>
+        <header class="head"><h1>Pages</h1><input type="search" placeholder="Find a page" aria-label="Find a page" data-filter=".page-row">${kit.html.when(ctx.actor.is_admin(), kit.html"<a class=\"button quiet\" href=\"/admin/trash\">Deleted</a>")}<a class="button primary" href="/admin/pages/new">New page</a></header>
         <ul class="pages">$rows</ul>$empty
         """)
 }
@@ -498,7 +498,7 @@ priv fn page_tools(ctx: Ctx, page: Page, is_live: bool, live: Option<LiveRow>) -
         <fieldset class="box"><legend>Live version</legend><label class="field"><span>Take offline at</span><input type="datetime-local" data-time="live_until"><input type="hidden" name="live_until" value="$until"></label>
         <div class="row"><button name="do" value="expiry" class="quiet">Save end date</button><button name="do" value="unpublish" class="quiet danger" data-confirm="Take ${page.title} offline now? The draft stays.">Take offline now</button></div></fieldset>
         """)
-    let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${page.title} and its history? This cannot be undone.\">${icon("trash")}Delete page</button>")
+    let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${page.title} ? You can restore the draft for $TRASH_DAYS days, but not its history.\">${icon("trash")}Delete page</button>")
     kit.html"$offline<div class=\"row tools\"><button name=\"do\" value=\"duplicate\" class=\"quiet\">${icon("copy")}Duplicate page</button>$remove</div>"
 }
 

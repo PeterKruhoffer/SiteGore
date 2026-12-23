@@ -2,12 +2,12 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 25] = [
+const ADMIN_PATHS: [str; 26] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
-    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/transfer", "/admin/find",
+    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/transfer", "/admin/find", "/admin/trash",
 ]
 
 /// Who is asking, and what every admin page needs to know.
@@ -65,6 +65,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/media-picker" { return media_picker(std.url.query_param(query, "kind") ?? "image")? }
     if pattern == "/admin/account" { return account_screen(ctx, origin_of(req), .None)? }
     need_admin(ctx.actor)?
+    if pattern == "/admin/trash" { return trash_screen(ctx)? }
     if pattern == "/admin/structure" { return structure_screen(ctx)? }
     if pattern == "/admin/structure/component/{id}" { return component_type_screen(ctx, id)? }
     if pattern == "/admin/structure/template/{id}" { return template_screen(ctx, id)? }
@@ -104,6 +105,7 @@ priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, 
     if pattern == "/admin/structure/component/{id}" { return component_type_action(ctx, id, f)? }
     if pattern == "/admin/structure/template/{id}" { return template_action(ctx, id, f)? }
     if pattern == "/admin/structure/item/{id}" { return item_type_action(ctx, id, f)? }
+    if pattern == "/admin/trash" { return redirect("${restore_from_trash(ctx.actor, f.get("id"))?}?done=returned") }
     if pattern == "/admin/members" { return create_member_action(ctx, f)? }
     if pattern == "/admin/members/{id}" { return member_action(ctx, id, f)? }
     if pattern == "/admin/connect" { return connect_action(ctx, f)? }
@@ -120,7 +122,8 @@ priv fn entry_id(req: http.Request) -> i64 fails { Fault } {
 fn is_secure(req: http.Request) -> bool { (req.header("x-forwarded-proto") ?? "").starts_with("https") }
 
 priv fn notice_text(done: str) -> str {
-    let known: [(str, str); 18] = [
+    let known: [(str, str); 19] = [
+        ("returned", "It is back as a draft. Publish it to put it live."),
         ("published", "Published. It is live now."), ("scheduled", "Scheduled."), ("unpublished", "Taken offline."), ("saved", "Saved."),
         ("submitted", "Sent for review."), ("approved", "Approved."), ("rejected", "Sent back with your feedback."), ("created", "Created."),
         ("deleted", "Deleted."), ("restored", "The earlier version is now the draft. Publish it to put it live."), ("copied", "This is the copy."),

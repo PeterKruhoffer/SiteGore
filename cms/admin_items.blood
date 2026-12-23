@@ -45,7 +45,7 @@ fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.
         else { kit.html"<button name=\"do\" value=\"submit\" class=\"primary\" data-publish>Send for review</button>" }
     let review = item_review_of(id)?
     let offline = kit.html.when(ctx.actor.can_publish() && item.published_revision is .Some(_), kit.html"<button name=\"do\" value=\"unpublish\" class=\"quiet danger\" data-confirm=\"Take ${item.name} offline? Pages that show it will leave it out.\">Take offline</button>")
-    let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${item.name}? This cannot be undone.\">${icon("trash")}Delete</button>")
+    let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${item.name}? You can restore the draft for $TRASH_DAYS days, but not its history.\">${icon("trash")}Delete</button>")
     screen(ctx, item.name, "/admin/items", false, kit.html"""
         <form class="item-form" method="post" action="/admin/items/$id" data-autosave>${token(ctx)}<button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${item.revision}">
         <header class="head"><a class="back" href="/admin/items" aria-label="All shared content">${icon("back")}</a><h1 data-title>${item.name}</h1><span class="chips">${live_chips(item.revision, item.published_revision)}</span><span class="save-state" data-save-state role="status">Saved</span>$publish</header>

@@ -43,6 +43,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 - **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site.
 - **Preview** of the draft in your own site, inside the editor. Clicking something in the page opens its field.
 - **Review**: editors work under the paths they are given and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
+- **Deleted** pages and shared content can be restored for 30 days.
 - **History** of every published version, compared with the draft, and restored into it.
 - **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
 - **Shared content**, such as an author or product, written once and shown on many pages.

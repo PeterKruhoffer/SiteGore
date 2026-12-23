@@ -178,6 +178,7 @@ pub fn delete_page(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, s
     for name in item_users(k, { refs => refs.pages.contains(id) })? { users.push(name.clone()) }
     if users.len() > 0 { fail .Conflict { message: "Still linked from ${std.text.join(users, ", ")}" } }
     if page.published_revision is .Some(_) { unpublish_page(actor, id, "")? }
+    put_in_trash(actor, "page", id, page.title, page.slug, std.json.encode<Page>(page))?
     let _ = sql"DELETE FROM pages WHERE id = $id".exec()?
 }
 

@@ -216,6 +216,14 @@ test "deletes refuse while something still uses the page, item or definition" {
                 publish_now(lone)?
                 delete_page(boss(), lone.id)?
                 assert live_content("/lone")? is .None
+                // It comes back as a draft, once nothing else is at its path.
+                let taker = page_at("Taker", "/lone")?
+                let taken = try { let _ = restore_from_trash(boss(), lone.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert taken
+                delete_page(boss(), taker.id)?
+                let _ = restore_from_trash(boss(), lone.id)?
+                assert load_page(boss(), lone.id)?.title == "Lone" && live_content("/lone")? is .None
+                assert [r.id.clone() for r in list_trash(boss())?] == [taker.id.clone()]
                 assert event_kinds()?.contains("page.unpublished")
             }
         }

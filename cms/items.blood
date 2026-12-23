@@ -148,11 +148,12 @@ pub fn restore_item(actor: Actor, id: str, entry: i64) -> Item needs { sql.Db, s
 
 pub fn delete_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if !actor.is_admin() { fail .Forbidden { message: "Only administrators can delete shared content" } }
-    let _ = load_item(id)?
+    let item = load_item(id)?
     let k = known()?
     let users = draft_users(k, { refs => refs.items.contains(id) })?
     if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
     unpublish_item(actor, id)?
+    put_in_trash(actor, "item", id, item.name, "", std.json.encode<Item>(item))?
     let _ = sql"DELETE FROM items WHERE id = $id".exec()?
     let _ = sql"DELETE FROM history WHERE item_id = $id".exec()?
 }
