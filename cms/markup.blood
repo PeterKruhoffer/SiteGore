@@ -1,0 +1,603 @@
+/// Rich text from elsewhere: Markdown or HTML, as agents and other systems write it, turned into
+/// the document JSON a rich-text field stores. Only what the field may hold comes through.
+/// Anything else becomes plain text or is dropped, and markup never survives as markup.
+///
+/// A rich-text value may be sent as `{"markdown": "..."}` or `{"html": "..."}` wherever a page or
+/// shared item is saved: the admin, MCP and imports. It is stored as the document, never as the
+/// object.
+namespace sitegore
+
+/// Everything a rich-text field may hold, named as BaddieCore names them.
+pub const RICH_FEATURES: [str; 9] = ["bold", "italic", "underline", "strike", "heading", "bullet_list", "ordered_list", "blockquote", "link"]
+
+/// Text with the same formatting. A `\n` in `text` is a line break.
+priv struct Run { text: str, marks: Vec<str>, href: str }
+
+/// A paragraph, `h2`, `h3`, `quote`, `bullet` or `ordered` (one list item).
+priv struct Block { kind: str, runs: Vec<Run> }
+
+// Markdown
+
+/// `md` as a rich-text document holding only `features`, or "" when nothing is left.
+pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
+    let blocks: Vec<Block> = []
+    let pending = ""
+    let kind = "paragraph"
+    let code = ""
+    let fenced = false
+    let broke = false
+    for raw in clean_text(md).lines() {
+        let line = raw.trim()
+        if line.starts_with("```") || line.starts_with("~~~") {
+            if fenced {
+                blocks.push(Block { kind: "paragraph", runs: [Run { text: code.clone(), marks: [], href: "" }] })
+                code = ""
+                fenced = false
+            } else {
+                md_flush(mut blocks, mut pending, kind)
+                fenced = true
+            }
+            continue
+        }
+        if fenced {
+            if code.len() > 0 { code.push("\n") }
+            code.push(raw.trim_end())
+            continue
+        }
+        if line.len() == 0 {
+            md_flush(mut blocks, mut pending, kind)
+            kind = "paragraph"
+            continue
+        }
+        if is_rule(line) {
+            md_flush(mut blocks, mut pending, kind)
+            kind = "paragraph"
+            continue
+        }
+        let hashes = count_leading(line, '#')
+        if hashes >= 1 && hashes <= 6 && (line.len() == hashes || line.byte(hashes) == ' ') {
+            md_flush(mut blocks, mut pending, kind)
+            let text = std.text.trim_matches(line[hashes..].trim(), "#").trim()
+            blocks.push(Block { kind: if hashes <= 2 { "h2" } else { "h3" }, runs: md_runs(text) })
+            kind = "paragraph"
+            continue
+        }
+        let rest = ""
+        let next = ""
+        if line.starts_with(">") {
+            next = "quote"
+            rest = line[1..].trim()
+        } else if line.len() >= 2 && (line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ")) {
+            next = "bullet"
+            rest = line[2..].trim()
+        } else {
+            let digits = count_digits(line)
+            if digits >= 1 && digits <= 9 && line.len() > digits + 1 && (line.byte(digits) == '.' || line.byte(digits) == ')') && line.byte(digits + 1) == ' ' {
+                next = "ordered"
+                rest = line[digits + 2..].trim()
+            }
+        }
+        if next == "bullet" || next == "ordered" || (next == "quote" && kind != "quote") {
+            md_flush(mut blocks, mut pending, kind)
+            kind = next.clone()
+        }
+        let text = if next.len() > 0 { rest } else { line.clone() }
+        if pending.len() > 0 { pending.push(if broke { "\n" } else { " " }) }
+        pending.push(std.text.trim_matches(text, "\\").trim_end())
+        broke = raw.ends_with("  ") || raw.trim_end().ends_with("\\")
+    }
+    if fenced { blocks.push(Block { kind: "paragraph", runs: [Run { text: code.clone(), marks: [], href: "" }] }) }
+    md_flush(mut blocks, mut pending, kind)
+    rich_doc(blocks, features)
+}
+
+priv fn md_flush(mut blocks: Vec<Block>, mut pending: str, kind: str) {
+    if pending.trim().len() > 0 { blocks.push(Block { kind: kind.clone(), runs: md_runs(pending) }) }
+    pending = ""
+}
+
+priv fn md_runs(text: str) -> Vec<Run> {
+    let out: Vec<Run> = []
+    md_inline(text, [], "", mut out)
+    out
+}
+
+priv fn is_rule(line: str) -> bool {
+    if line.len() < 3 { return false }
+    let first = line.byte(0)
+    if first != '-' && first != '*' && first != '_' { return false }
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b != first && b != ' ' { return false }
+    }
+    true
+}
+
+priv fn count_leading(s: str, b: u8) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == b { n += 1 }
+    n
+}
+
+priv fn count_digits(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && std.text.is_ascii_digit(s.byte(n)) { n += 1 }
+    n
+}
+
+/// Inline Markdown: emphasis, strike, code, links and backslash escapes.
+priv fn md_inline(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>) {
+    let plain = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < s.len() && is_punct(s.byte(i + 1)) {
+            plain.push(s[from..i])
+            from = i + 1
+            i += 2
+            continue
+        }
+        if b == '`' {
+            let end = s.find_from("`", i + 1) ?? s.len()
+            if end < s.len() {
+                plain.push(s[from..i])
+                push_run(mut out, mut plain, marks, href)
+                out.push(Run { text: s[i + 1..end].clone(), marks: marks.clone(), href: href.clone() })
+                i = end + 1
+                from = i
+                continue
+            }
+        }
+        if b == '[' {
+            let close = s.find_from("](", i + 1) ?? s.len()
+            let paren = if close < s.len() { closing_paren(s, close + 2) } else { s.len() }
+            if paren < s.len() {
+                plain.push(s[from..i])
+                push_run(mut out, mut plain, marks, href)
+                let target = s[close + 2..paren].trim()
+                let space = target.find(" ") ?? target.len()
+                let url = std.text.trim_matches(target[0..space].clone(), "<>")
+                md_inline(s[i + 1..close].clone(), marks, if kit.is_safe_url(url) { url } else { href.clone() }, mut out)
+                i = paren + 1
+                from = i
+                continue
+            }
+        }
+        let delim = if s[i..].starts_with("**") { "**" } else if s[i..].starts_with("__") { "__" } else if s[i..].starts_with("~~") { "~~" }
+            else if b == '*' { "*" } else if b == '_' && (i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))) { "_" } else { "" }
+        if delim.len() > 0 {
+            let start = i + delim.len()
+            let end = find_delim(s, delim, start)
+            if end < s.len() && end > start && s.byte(start) != ' ' {
+                plain.push(s[from..i])
+                push_run(mut out, mut plain, marks, href)
+                let mark = if delim == "~~" { "strike" } else if delim.len() == 2 { "bold" } else { "italic" }
+                let more = marks.clone()
+                more.push(mark)
+                md_inline(s[start..end].clone(), more, href, mut out)
+                i = end + delim.len()
+                from = i
+                continue
+            }
+            // An unclosed ** is two literal stars, not the start of an italic.
+            i += delim.len()
+            continue
+        }
+        i += 1
+    }
+    plain.push(s[from..])
+    push_run(mut out, mut plain, marks, href)
+}
+
+/// Where `d` next appears from `at` without a backslash before it; `s.len()` when it does not.
+priv fn find_delim(s: str, d: str, at: u64) -> u64 {
+    let from = at
+    loop {
+        let found = s.find_from(d, from) ?? s.len()
+        if found >= s.len() || found == 0 || s.byte(found - 1) != '\\' { return found }
+        from = found + 1
+    }
+}
+
+/// The `)` that closes a link address starting at `at`, counting parentheses inside it.
+priv fn closing_paren(s: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..s.len() {
+        let b = s.byte(i)
+        if b == '(' { depth += 1 }
+        if b == ')' { if depth == 0 { return i } else { depth -= 1 } }
+    }
+    s.len()
+}
+
+priv fn is_punct(b: u8) -> bool { b > 32 && b < 127 && !std.text.is_ascii_alnum(b) }
+
+priv fn push_run(mut out: Vec<Run>, mut text: str, marks: Vec<str>, href: str) {
+    if text.len() > 0 { out.push(Run { text: text.clone(), marks: marks.clone(), href: href.clone() }) }
+    text = ""
+}
+
+// HTML
+
+/// What the HTML reader has seen so far.
+priv struct Reader {
+    blocks: Vec<Block>,
+    runs: Vec<Run>,
+    kind: str,
+    lists: Vec<str>,
+    items: u64,
+    quotes: u64,
+    pre: u64,
+    marks: Vec<str>,
+    hrefs: Vec<str>,
+}
+
+/// Elements whose content is never text a reader sees.
+const HIDDEN_TAGS: [str; 11] = ["script", "style", "template", "head", "title", "noscript", "iframe", "svg", "math", "object", "textarea"]
+/// Elements that end a paragraph.
+const BREAK_TAGS: [str; 17] = ["p", "div", "section", "article", "header", "footer", "main", "aside", "nav", "figure", "figcaption", "table", "tr", "dl", "dt", "dd", "hr"]
+
+/// `html` as a rich-text document holding only `features`, or "" when nothing is left. Scripts,
+/// styles and attributes other than a safe link's address are dropped.
+pub fn html_to_rich(html: str, features: Vec<str>) -> str {
+    let src = clean_text(html)
+    let lower = ascii_lower(src)
+    let r = Reader { blocks: [], runs: [], kind: "paragraph", lists: [], items: 0, quotes: 0, pre: 0, marks: [], hrefs: [] }
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        if src.byte(i) != '<' { i += 1; continue }
+        r.text(src[from..i].clone())
+        if lower[i..].starts_with("<!--") {
+            i = (lower.find_from("-->", i + 4) ?? src.len()) + 3
+            if i > src.len() { i = src.len() }
+            from = i
+            continue
+        }
+        let end = tag_end(src, i)
+        if end >= src.len() {
+            from = i
+            i += 1
+            continue
+        }
+        let closing = i + 1 < end && src.byte(i + 1) == '/'
+        let name_at = if closing { i + 2 } else { i + 1 }
+        let name_end = name_at
+        while name_end < end && std.text.is_ascii_alnum(lower.byte(name_end)) { name_end += 1 }
+        let name = lower[name_at..name_end].clone()
+        i = end + 1
+        if !closing && one_of(HIDDEN_TAGS, name) && !src[name_end..end].trim().ends_with("/") {
+            let stop = lower.find_from("</$name", i) ?? src.len()
+            i = if stop < src.len() { tag_end(src, stop) + 1 } else { src.len() }
+            if i > src.len() { i = src.len() }
+        } else if name.len() > 0 {
+            r.tag(name, closing, src[name_end..end].clone())
+        }
+        from = i
+    }
+    r.text(src[from..].clone())
+    r.flush()
+    rich_doc(r.blocks, features)
+}
+
+/// Where the tag starting at `at` ends, past quoted attribute values; `s.len()` when it does not.
+priv fn tag_end(s: str, at: u64) -> u64 {
+    let quote: u8 = 0
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i
+        } else if b == '<' && i == at + 1 {
+            return s.len()
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn top(v: Vec<str>, otherwise: str) -> str { if v.len() > 0 { v[v.len() - 1].clone() } else { otherwise.clone() } }
+
+priv fn Reader.base(r: Reader) -> str {
+    if r.items > 0 { return top(r.lists, "bullet") }
+    if r.quotes > 0 { return "quote" }
+    "paragraph"
+}
+
+priv fn Reader.flush(mut r: Reader) {
+    let any = r.runs.any({ x => x.text.trim().len() > 0 })
+    if any {
+        let last = r.runs.len() - 1
+        r.runs[last].text = r.runs[last].text.trim_end()
+        r.blocks.push(Block { kind: r.kind.clone(), runs: r.runs.clone() })
+    }
+    r.runs = []
+}
+
+priv fn Reader.text(mut r: Reader, raw: str) {
+    if raw.len() == 0 { return }
+    let text = decode_entities(raw)
+    if r.pre == 0 {
+        let out = ""
+        let space = r.runs.len() == 0 || r.runs[r.runs.len() - 1].text.ends_with(" ") || r.runs[r.runs.len() - 1].text.ends_with("\n")
+        for c in text.chars() {
+            if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 0xA0 {
+                if !space { out.push(" ") }
+                space = true
+            } else {
+                out.push(std.text.from_scalar(c))
+                space = false
+            }
+        }
+        text = out
+    }
+    if text.len() == 0 { return }
+    r.runs.push(Run { text, marks: r.marks.clone(), href: top(r.hrefs, "") })
+}
+
+priv fn Reader.tag(mut r: Reader, name: str, closing: bool, attrs: str) {
+    let mark = if name == "b" || name == "strong" { "bold" } else if name == "i" || name == "em" { "italic" }
+        else if name == "u" || name == "ins" { "underline" } else if name == "s" || name == "strike" || name == "del" { "strike" } else { "" }
+    if mark.len() > 0 {
+        if closing {
+            if r.marks.find_index({ m => m == mark }) is .Some(_) {
+                let kept: Vec<str> = []
+                let dropped = false
+                r.marks.reverse()
+                for m in r.marks { if !dropped && m == mark { dropped = true } else { kept.push(m.clone()) } }
+                kept.reverse()
+                r.marks = kept
+            }
+        } else {
+            r.marks.push(mark)
+        }
+        return
+    }
+    if name == "a" {
+        if closing { let _ = r.hrefs.pop() ?? "" } else {
+            let href = decode_entities(attr_value(attrs, "href")).trim()
+            r.hrefs.push(if kit.is_safe_url(href) { href } else { "" })
+        }
+        return
+    }
+    if name == "br" {
+        r.runs.push(Run { text: "\n", marks: [], href: "" })
+        return
+    }
+    if name == "td" || name == "th" {
+        r.text(" ")
+        return
+    }
+    if name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6' {
+        r.flush()
+        r.kind = if closing { r.base() } else if name.byte(1) <= '2' { "h2" } else { "h3" }
+        return
+    }
+    if name == "ul" || name == "ol" {
+        r.flush()
+        if closing { let _ = r.lists.pop() ?? "" } else { r.lists.push(if name == "ol" { "ordered" } else { "bullet" }) }
+        r.kind = r.base()
+        return
+    }
+    if name == "li" {
+        r.flush()
+        if closing { if r.items > 0 { r.items -= 1 } } else { r.items += 1 }
+        r.kind = r.base()
+        return
+    }
+    if name == "blockquote" {
+        r.flush()
+        if closing { if r.quotes > 0 { r.quotes -= 1 } } else { r.quotes += 1 }
+        r.kind = r.base()
+        return
+    }
+    if name == "pre" {
+        r.flush()
+        if closing { if r.pre > 0 { r.pre -= 1 } } else { r.pre += 1 }
+        r.kind = r.base()
+        return
+    }
+    if one_of(BREAK_TAGS, name) {
+        r.flush()
+        r.kind = r.base()
+    }
+}
+
+/// The value of attribute `name` in the inside of a tag, or "".
+priv fn attr_value(attrs: str, name: str) -> str {
+    let lower = ascii_lower(attrs)
+    let at: u64 = 0
+    loop {
+        let found = lower.find_from(name, at) ?? lower.len()
+        if found >= lower.len() { return "" }
+        let before_ok = found == 0 || !std.text.is_ascii_alnum(lower.byte(found - 1)) && lower.byte(found - 1) != '-'
+        let i = found + name.len()
+        while i < attrs.len() && attrs.byte(i) == ' ' { i += 1 }
+        if before_ok && i < attrs.len() && attrs.byte(i) == '=' {
+            i += 1
+            while i < attrs.len() && attrs.byte(i) == ' ' { i += 1 }
+            if i >= attrs.len() { return "" }
+            let q = attrs.byte(i)
+            if q == '"' || q == '\'' {
+                let end = attrs.find_from(if q == '"' { "\"" } else { "'" }, i + 1) ?? attrs.len()
+                return attrs[i + 1..end].clone()
+            }
+            let end = i
+            while end < attrs.len() && attrs.byte(end) != ' ' && attrs.byte(end) != '>' { end += 1 }
+            return attrs[i..end].clone()
+        }
+        at = found + 1
+    }
+}
+
+priv fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '&' { i += 1; continue }
+        let semi = s.find_from(";", i + 1) ?? s.len()
+        if semi >= s.len() || semi - i > 10 { i += 1; continue }
+        let name: view str = s[i + 1..semi]
+        let value: Option<u32> = if name == "amp" { .Some(38) } else if name == "lt" { .Some(60) } else if name == "gt" { .Some(62) }
+            else if name == "quot" { .Some(34) } else if name == "apos" { .Some(39) } else if name == "nbsp" { .Some(160) }
+            else if name.starts_with("#x") || name.starts_with("#X") { (try std.num.parse_u64_radix(name[2..].clone(), 16)).ok().map({ move n => n.to_u32() }) }
+            else if name.starts_with("#") { (try std.num.parse_u64(name[1..].clone())).ok().map({ move n => n.to_u32() }) }
+            else { .None }
+        let .Some(c) = value else { i += 1; continue }
+        out.push(s[from..i])
+        if c >= 32 && c != 127 && c <= 0x10FFFF && !(c >= 0xD800 && c <= 0xDFFF) { out.push(std.text.from_scalar(c)) }
+        i = semi + 1
+        from = i
+    }
+    out.push(s[from..])
+    out
+}
+
+/// `s` with ASCII letters in lowercase and every byte where it was.
+priv fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() { if bytes[i] >= 'A' && bytes[i] <= 'Z' { bytes[i] = bytes[i] + 32 } }
+    std.bytes.to_str(bytes) ?? ""
+}
+
+/// `s` without control characters, tabs as spaces and line ends as `\n`.
+priv fn clean_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '\t' { out.push(" ") } else if c == '\n' || (c >= 32 && c != 127) { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+// The document
+
+/// `blocks` as a rich-text document, with formats outside `features` taken off: a heading becomes
+/// a paragraph, a list item a paragraph, a link its text.
+priv fn rich_doc(blocks: Vec<Block>, features: Vec<str>) -> str {
+    let nodes: Vec<str> = []
+    let i: u64 = 0
+    while i < blocks.len() {
+        let kind = blocks[i].kind.clone()
+        let wrap = if kind == "bullet" && features.contains("bullet_list") { "bulletList" }
+            else if kind == "ordered" && features.contains("ordered_list") { "orderedList" }
+            else if kind == "quote" && features.contains("blockquote") { "blockquote" } else { "" }
+        if wrap.len() > 0 {
+            let inner: Vec<str> = []
+            while i < blocks.len() && blocks[i].kind == kind {
+                let para = paragraph(blocks[i].runs, features)
+                if para.len() > 0 { inner.push(if wrap == "blockquote" { para } else { "{\"type\":\"listItem\",\"content\":[$para]}" }) }
+                i += 1
+            }
+            if inner.len() > 0 { nodes.push("{\"type\":\"$wrap\",\"content\":[${std.text.join(inner, ",")}]}") }
+            continue
+        }
+        let content = inline_json(blocks[i].runs, features)
+        if content.len() > 0 {
+            if (kind == "h2" || kind == "h3") && features.contains("heading") {
+                nodes.push("{\"type\":\"heading\",\"attrs\":{\"level\":${if kind == "h2" { "2" } else { "3" }}},\"content\":[$content]}")
+            } else {
+                nodes.push("{\"type\":\"paragraph\",\"content\":[$content]}")
+            }
+        }
+        i += 1
+    }
+    if nodes.len() == 0 { return "" }
+    "{\"type\":\"doc\",\"content\":[${std.text.join(nodes, ",")}]}"
+}
+
+priv fn paragraph(runs: Vec<Run>, features: Vec<str>) -> str {
+    let content = inline_json(runs, features)
+    if content.len() == 0 { "" } else { "{\"type\":\"paragraph\",\"content\":[$content]}" }
+}
+
+priv fn inline_json(runs: Vec<Run>, features: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let order: [str; 4] = ["bold", "italic", "underline", "strike"]
+    // Neighbours with the same formatting are one text.
+    let merged: Vec<Run> = []
+    for given in runs {
+        let run = Run {
+            text: given.text.clone(), marks: [m.clone() for m in given.marks if features.contains(m)],
+            href: if features.contains("link") && kit.is_safe_url(given.href) { given.href.clone() } else { "" },
+        }
+        let n = merged.len()
+        if n > 0 && merged[n - 1].href == run.href && merged[n - 1].marks == run.marks && !run.text.contains("\n") && !merged[n - 1].text.contains("\n") {
+            merged[n - 1].text.push(run.text)
+        } else {
+            merged.push(run.clone())
+        }
+    }
+    for run in merged {
+        let marks: Vec<str> = []
+        for m in order { if run.marks.contains(m) && features.contains(m) { marks.push("{\"type\":\"$m\"}") } }
+        if run.href.len() > 0 && features.contains("link") && kit.is_safe_url(run.href) {
+            marks.push("{\"type\":\"link\",\"attrs\":{\"href\":${std.json.Value.Str(run.href.clone()).encode()}}}")
+        }
+        let marked = if marks.len() > 0 { ",\"marks\":[${std.text.join(marks, ",")}]" } else { "" }
+        let first = true
+        for part in std.text.split(run.text, "\n") {
+            if !first { out.push("{\"type\":\"hardBreak\"}") }
+            first = false
+            if part.len() > 0 { out.push("{\"type\":\"text\",\"text\":${std.json.Value.Str(part.clone()).encode()}$marked}") }
+        }
+    }
+    // A break at either end holds nothing.
+    let start: u64 = 0
+    let end = out.len()
+    while start < end && out[start] == "{\"type\":\"hardBreak\"}" { start += 1 }
+    while end > start && out[end - 1] == "{\"type\":\"hardBreak\"}" { end -= 1 }
+    std.text.join([out[j].clone() for j in start..end], ",")
+}
+
+// Where values come in
+
+/// The rich-text formats a field allows.
+pub fn rich_features(def: Field) -> Vec<str> { [f.clone() for f in RICH_FEATURES] }
+
+/// `values` with every rich-text value sent as `{"markdown": ...}` or `{"html": ...}` turned into
+/// a document, in groups too. Other values stay as they are, for the checks to judge.
+pub fn convert_markup(defs: Vec<Field>, values: std.json.Value) -> std.json.Value {
+    if !values.is_object() { return values.clone() }
+    let .Object { keys, values: vals } = values else { return values.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let value = vals[i]
+        let .Some(def) = defs.find({ d => d.name == keys[i] }) else { out.push(keys[i], value.clone()); continue }
+        if def.kind == .Richtext && value.is_object() {
+            let md = value.get_view("markdown")
+            let html = value.get_view("html")
+            let converted = if md is .Some(m) { markdown_to_rich(m.as_str() ?? "", rich_features(def)) }
+                else if html is .Some(h) { html_to_rich(h.as_str() ?? "", rich_features(def)) }
+                else { out.push(keys[i], value.clone()); continue }
+            out.push(keys[i], std.json.Value.Str(converted))
+            continue
+        }
+        if def.kind == .Group && value.is_array() {
+            let entries: Vec<str> = []
+            for j in 0..value.len() {
+                if value.at_view(j) is .Some(entry) { entries.push(convert_markup(def.fields, entry).encode()) }
+            }
+            out.push(keys[i], std.json.Value.parse("[${std.text.join(entries, ",")}]") ?? value.clone())
+            continue
+        }
+        out.push(keys[i], value.clone())
+    }
+    out.finish()
+}
+
+/// A page with rich-text values sent as Markdown or HTML turned into documents.
+pub fn convert_page_markup(mut page: Page, k: Known) {
+    if k.template(page.template_id) is .Some(t) { page.fields = convert_markup(t.fields, page.fields) }
+    for i in 0..page.components.len() {
+        if k.component_type(page.components[i].type_id) is .Some(def) {
+            page.components[i].fields = convert_markup(def.fields, page.components[i].fields)
+        }
+    }
+}

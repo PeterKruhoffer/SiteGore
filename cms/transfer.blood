@@ -211,6 +211,13 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
     for d in b.component_types { put_definition<ComponentType>(COMPONENT_TYPE, d.id, d)? }
     for d in b.templates { put_definition<Template>(TEMPLATE, d.id, d)? }
 
+    // Rich text written as Markdown or HTML becomes documents, under the definitions just put.
+    let k_in = known()?
+    for i in 0..b.items.len() {
+        if k_in.item_type(b.items[i].type_id) is .Some(t) { b.items[i].fields = convert_markup(t.fields, b.items[i].fields) }
+    }
+    for i in 0..b.pages.len() { convert_page_markup(mut b.pages[i], k_in) }
+
     // Items and pages merge by ID and keep their history: a changed draft gets this
     // installation's next revision and keeps what is live.
     for item in b.items {

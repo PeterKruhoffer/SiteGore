@@ -52,6 +52,7 @@ pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.
     if old.revision != item.revision { fail .Conflict { message: "Someone else saved this after you opened it. Reload to see their version" } }
     let k = known()?
     let .Some(def) = k.item_type(old.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
+    item.fields = convert_markup(def.fields, item.fields)
     for p in check_item(item, def, k) { if !p.missing { fail .Bad { message: p.message.clone() } } }
     item.type_id = old.type_id.clone()
     item.revision = old.revision + 1

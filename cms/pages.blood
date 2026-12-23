@@ -115,7 +115,9 @@ fn draft_holding(id: str, path: str) -> Option<str> needs { sql.Db } fails { sql
 pub fn save_page(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let old = load_page(actor, page.id)?
     if old.revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
-    for p in check_page(page, known()?) {
+    let k = known()?
+    convert_page_markup(mut page, k)
+    for p in check_page(page, k) {
         if !p.missing { fail .Bad { message: p.message.clone() } }
     }
     if page.slug != old.slug { move_below(actor, old.slug, page.slug)? }
