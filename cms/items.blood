@@ -74,13 +74,13 @@ pub fn publish_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, 
     let item_doc = std.json.encode<Item>(item)
     let _ = sql"UPDATE items SET doc = $item_doc, published_revision = $revision WHERE id = $id".exec()?
     item_history(item, "published", actor, .Some(doc))?
-    announce(Event { event: "item.published", item_id: .Some(id.clone()), revision: .Some(revision), paths: [l.slug.clone() for l in pages_showing(id)?] })?
+    announce(Event { event: "item.published", item_id: .Some(id.clone()), revision: .Some(revision), paths: paths_showing(id)? })?
 }
 
 pub fn unpublish_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator unpublishes shared content" } }
     let item = load_item(id)?
-    let paths = [l.slug.clone() for l in pages_showing(id)?]
+    let paths = paths_showing(id)?
     if sql"DELETE FROM live_items WHERE item_id = $id".exec()? == 0 { return }
     item.published_revision = .None
     let doc = std.json.encode<Item>(item)
@@ -169,6 +169,14 @@ fn draft_items(ids: Vec<str>) -> Vec<PublishedItem> needs { sql.Db } fails { sql
         let changed = item.published_revision != .Some(item.revision)
         out.push(PublishedItem { unpublished: changed, ..published_item(ItemSnapshot { item, item_type: def, media: media_by_ids(refs.media)? }) })
     }
+    out
+}
+
+/// The live paths and aliases of the pages that show the item, sorted.
+priv fn paths_showing(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<str> = []
+    for page in pages_showing(id)? { for path in live_paths(page.id)? { out.push(path.clone()) } }
+    out.sort()
     out
 }
 
