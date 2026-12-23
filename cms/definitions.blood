@@ -48,7 +48,8 @@ priv fn check_named(id: str, name: str) -> () fails { Fault } {
     if !ok { fail .Bad { message: "An ID uses letters, numbers, hyphens and underscores" } }
 }
 
-pub fn save_component_type(def: ComponentType) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn save_component_type(actor: Actor, def: ComponentType) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     let k = known()?
     check_named(def.id, def.name)?
     if def.fields.len() == 0 { fail .Bad { message: "A component type needs at least one field" } }
@@ -57,7 +58,8 @@ pub fn save_component_type(def: ComponentType) -> () needs { sql.Db } fails { sq
     recheck_drafts()?
 }
 
-pub fn save_template(def: Template) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn save_template(actor: Actor, def: Template) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     let k = known()?
     check_named(def.id, def.name)?
     check_definition_fields(def.fields, k, false)?
@@ -75,7 +77,8 @@ pub fn save_template(def: Template) -> () needs { sql.Db } fails { sql.Error, Fa
     recheck_drafts()?
 }
 
-pub fn save_item_type(def: ItemType) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn save_item_type(actor: Actor, def: ItemType) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     // The type may accept itself, so it has to exist before its fields are checked.
     check_named(def.id, def.name)?
     put_definition<ItemType>(ITEM_TYPE, def.id, def)?
@@ -107,7 +110,8 @@ priv fn delete_definition(kind: str, id: str, users: Vec<str>) -> () needs { sql
     if sql"DELETE FROM definitions WHERE kind = $kind AND id = $id".exec()? == 0 { fail .Missing }
 }
 
-pub fn delete_component_type(id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn delete_component_type(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     let users: Vec<str> = []
     for t in known()?.templates {
         if t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the template ${t.name}") }
@@ -119,12 +123,14 @@ pub fn delete_component_type(id: str) -> () needs { sql.Db } fails { sql.Error, 
     delete_definition(COMPONENT_TYPE, id, users)?
 }
 
-pub fn delete_template(id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn delete_template(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     let users = sql.column<str>(sql"SELECT 'the page ' || slug FROM pages WHERE template_id = $id ORDER BY slug")?
     delete_definition(TEMPLATE, id, users)?
 }
 
-pub fn delete_item_type(id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn delete_item_type(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     let users = sql.column<str>(sql"SELECT name FROM items WHERE type_id = $id ORDER BY name")?
     let k = known()?
     for t in k.templates { if accepts_type(t.fields, id) { users.push("the template ${t.name}") } }

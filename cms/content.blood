@@ -40,7 +40,8 @@ pub fn draft_content(id: str, drafts: bool) -> Content needs { sql.Db } fails { 
 
 /// A preview token names one page and expires. It reads nothing without an API key next to it.
 /// An editing token also shows item drafts.
-pub fn preview_token(page_id: str, editing: bool) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn preview_token(actor: Actor, page_id: str, editing: bool) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let _ = load_page(actor, page_id)?
     let head = "${if editing { "edit" } else { "view" }}.${now() + 3600}.$page_id"
     "$head.${preview_signature(head)?}"
 }

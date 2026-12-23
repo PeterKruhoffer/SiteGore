@@ -46,7 +46,13 @@ priv fn clean_filename(raw: str) -> str {
     if name.len() == 0 { "file" } else { name }
 }
 
-pub fn describe_media(id: str, alt: str, folder: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+/// Editors may describe a file only while every page that shows it, as a draft or live, is theirs.
+pub fn describe_media(actor: Actor, id: str, alt: str, folder: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if actor.role == .Editor {
+        for path in media_page_paths(id)? {
+            if !actor.can_edit(path) { fail .Forbidden { message: "The page $path uses this file, and you have no access to it" } }
+        }
+    }
     if folder.trim().len() > 80 { fail .Bad { message: "A folder name has up to 80 characters" } }
     if sql"UPDATE media SET alt = ${alt.trim()}, folder = ${folder.trim()} WHERE id = $id".exec()? == 0 { fail .Missing }
 }
@@ -61,6 +67,22 @@ pub fn media_users(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Faul
     for row in sql"SELECT doc FROM live_items".query_as<DocRow>()? {
         let snap = from_doc<ItemSnapshot>(row.doc)?
         if snap.media.any({ m => m.id == id }) && !out.contains(snap.item.name) { out.push(snap.item.name.clone()) }
+    }
+    out
+}
+
+/// The paths of the page drafts and live, scheduled or submitted pages that show the file.
+priv fn media_page_paths(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    let out: Vec<str> = []
+    for row in sql"SELECT doc FROM pages".query_as<DocRow>()? {
+        let page = from_doc<Page>(row.doc)?
+        let .Some(template) = k.template(page.template_id) else { continue }
+        if page_refs(page, template, k.component_types).media.contains(id) { out.push(page.slug.clone()) }
+    }
+    for row in sql"SELECT doc FROM snapshots UNION ALL SELECT doc FROM schedules UNION ALL SELECT doc FROM reviews WHERE status = 'submitted'".query_as<DocRow>()? {
+        let snap = from_doc<Snapshot>(row.doc)?
+        if snap.media.any({ m => m.id == id }) { out.push(snap.page.slug.clone()) }
     }
     out
 }

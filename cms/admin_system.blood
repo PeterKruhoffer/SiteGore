@@ -35,7 +35,7 @@ priv fn paths_input(paths: Vec<str>) -> kit.html.Html {
 
 fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let rows: Vec<kit.html.Html> = []
-    for m in list_members()? {
+    for m in list_members(ctx.actor)? {
         let paths = std.json.decode<Vec<str>>(m.paths) ?? []
         let reach = if m.role == "editor" { if paths.len() == 0 { "No paths yet" } else { std.text.join(paths, ", ") } } else { "" }
         rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a><span class=\"chip\">${m.role}</span><span class=\"meta\">$reach</span></li>")
@@ -55,7 +55,7 @@ fn create_member_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.
 }
 
 fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let .Some(m) = list_members()?.find({ m => m.id == id }) else { fail .Missing }
+    let .Some(m) = list_members(ctx.actor)?.find({ m => m.id == id }) else { fail .Missing }
     let paths = std.json.decode<Vec<str>>(m.paths) ?? []
     let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
     screen(ctx, m.name, "/admin/members", false, kit.html"""
@@ -90,13 +90,13 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
         .None => kit.html.none(),
     }
     let keys: Vec<kit.html.Html> = []
-    for k in list_keys()? {
+    for k in list_keys(ctx.actor)? {
         let used = match k.last_used_at { .Some(at) => kit.html"last used ${when_html(at)}", .None => kit.html"never used" }
         keys.push(kit.html"<li class=\"line\"><div><b>${k.name}</b><span class=\"path\">…${k.hint}</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${k.id}\"><button name=\"do\" value=\"delete-key\" class=\"quiet danger\" data-confirm=\"Delete the key for ${k.name}? The site stops getting content at once.\">Delete</button></form></li>")
     }
-    let hooks = [kit.html"<li class=\"line\"><b class=\"wrap\">${w.url}</b><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${w.id}\"><button name=\"do\" value=\"delete-webhook\" class=\"quiet danger\" data-confirm=\"Delete this webhook?\">Delete</button></form></li>" for w in list_webhooks()?]
+    let hooks = [kit.html"<li class=\"line\"><b class=\"wrap\">${w.url}</b><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${w.id}\"><button name=\"do\" value=\"delete-webhook\" class=\"quiet danger\" data-confirm=\"Delete this webhook?\">Delete</button></form></li>" for w in list_webhooks(ctx.actor)?]
     let sent: Vec<kit.html.Html> = []
-    for d in list_deliveries()? {
+    for d in list_deliveries(ctx.actor)? {
         let state = match d.delivered_at {
             .Some(at) => kit.html"<span class=\"chip live\">Delivered</span><span class=\"meta\">${when_html(at)}</span>",
             .None => if d.next_at is .Some(next) { kit.html"<span class=\"chip timed\">Waiting</span><span class=\"meta\">Attempt ${d.attempts}. ${d.error} ${when_html(next)}</span>" }

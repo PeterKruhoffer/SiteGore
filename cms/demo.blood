@@ -207,7 +207,7 @@ pub fn install_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fail
 
 priv fn demo_image(actor: Actor, name: str, alt: str, bytes: Vec<u8>) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let m = add_media(actor, name, bytes)?
-    describe_media(m.id, alt, "Demo")?
+    describe_media(actor, m.id, alt, "Demo")?
     m.id
 }
 
@@ -282,17 +282,17 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
     let portrait_hector = demo_image(actor, "hector-gash.png", "Portrait of Hector Gash", art_portrait(400, 4))?
 
     // What editors build with.
-    for t in demo_item_types() { save_item_type(t)? }
-    for t in demo_component_types() { save_component_type(t)? }
+    for t in demo_item_types() { save_item_type(demo_actor(), t)? }
+    for t in demo_component_types() { save_component_type(demo_actor(), t)? }
     let k = known()?
     let all_types: Vec<str> = [t.id.clone() for t in k.component_types]
     if k.template("standard") is .Some(standard) {
         standard.regions = [Region { name: "main", allowed_component_types: all_types.clone(), max_components: 30 }]
-        save_template(standard)?
+        save_template(demo_actor(), standard)?
     }
     let section_fields: Vec<Field> = [demo_field("intro", "Introduction", .Textarea)]
     for f in move demo_menu_fields() { section_fields.push(f) }
-    save_template(Template {
+    save_template(demo_actor(), Template {
         id: "section", name: "Section page", description: "Introduces a section and lists the pages in it",
         regions: [Region { name: "main", allowed_component_types: ["listing", "text", "hero", "callout", "cards", "quote", "stats"], max_components: 12 }],
         fields: section_fields,
@@ -303,7 +303,7 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
         demo_field("image", "Image", .Media),
     ]
     for f in move demo_menu_fields() { article_fields_def.push(f) }
-    save_template(Template {
+    save_template(demo_actor(), Template {
         id: "article", name: "Journal article", description: "A dated article with a teaser, a category and an author",
         regions: [Region { name: "main", allowed_component_types: ["text", "figure", "quote", "callout", "faq"], max_components: 20 }],
         fields: article_fields_def,

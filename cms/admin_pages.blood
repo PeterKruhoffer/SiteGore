@@ -256,20 +256,20 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
 }
 
 /// The site's preview of the draft, or `.None` when no site is connected.
-fn preview_link(page: Page, editing: bool) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn preview_link(actor: Actor, page: Page, editing: bool) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let base = setting("preview_url")?
     if base.len() == 0 { return .None }
     let url = base.clone()
     let mark = if base.contains("?") { "&" } else { "?" }
     let slug = ""
     std.url.encode_component(mut slug, page.slug)
-    .Some("$url${mark}token=${preview_token(page.id, editing)?}&slug=$slug")
+    .Some("$url${mark}token=${preview_token(actor, page.id, editing)?}&slug=$slug")
 }
 
 /// A link people can share: it shows the draft with its shared content as it is live.
 fn open_preview(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let page = load_page(ctx.actor, id)?
-    let .Some(url) = preview_link(page, false)? else { fail .Bad { message: "Connect your site first, under Connected site" } }
+    let .Some(url) = preview_link(ctx.actor, page, false)? else { fail .Bad { message: "Connect your site first, under Connected site" } }
     redirect(url)
 }
 
@@ -343,7 +343,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         }
         .None => state.push(kit.html"<span class=\"chip draft\">Draft</span>"),
     }
-    let canvas = match preview_link(page, true)? {
+    let canvas = match preview_link(ctx.actor, page, true)? {
         .Some(url) => kit.html"""
             <div class="canvas-bar"><div class="seg" role="group" aria-label="Preview width"><button type="button" data-width="100%" aria-pressed="true">Full</button><button type="button" data-width="820px" aria-pressed="false">Tablet</button><button type="button" data-width="390px" aria-pressed="false">Phone</button></div>
             <span class="hint">Click something in the page to edit it</span><a class="button quiet" href="/admin/pages/$id/preview" target="_blank" rel="noopener">${icon("open")}Open</a></div>
