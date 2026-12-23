@@ -175,3 +175,31 @@ test "files are served so a browser never runs them" {
         }
     }
 }
+
+test "large files come back byte for byte across read slices" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                let slice = READ_SLICE.to_u64()
+                for size in [slice - 1, slice, slice + 1, 2 * slice + 7] {
+                    let bytes: Vec<u8> = std.bytes.of_str("%PDF-")
+                    loop (i: u64 = bytes.len()) {
+                        if i >= size { break }
+                        bytes.push((i * 7 % 251).to_u8())
+                        continue(i + 1)
+                    }
+                    let m = add_media(boss(), "f.pdf", bytes)?
+                    let .Bytes(got) = serve_media(m.id)?.body else { assert false; return }
+                    assert got.len() == size
+                    assert got == bytes
+                }
+                assert serve_media("missing")?.status == 404
+            }
+        }
+    }
+}
