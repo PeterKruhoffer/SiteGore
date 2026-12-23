@@ -88,6 +88,7 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
     set_published(id, .Some(revision))?
     add_history(snap.page, "published", actor_id, via, .Some(doc))?
     for path in before { if !paths.contains(path) { paths.push(path.clone()) } }
+    paths.sort()
     announce(Event { event: "page.published", page_id: .Some(id), revision: .Some(revision), slug: .Some(slug), paths })?
 }
 
@@ -173,6 +174,7 @@ pub fn unpublish_page(actor: Actor, id: str, via: str) -> () needs { sql.Db, std
 priv fn take_offline(actor_id: str, page: Page, via: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let paths = live_paths(page.id)?
     if paths.len() == 0 { return }
+    paths.sort()
     let _ = sql"DELETE FROM snapshots WHERE page_id = ${page.id}".exec()?
     set_published(page.id, .None)?
     add_history(page, "unpublished", actor_id, via, .None)?
@@ -257,6 +259,12 @@ pub fn run_due() -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { 
     let done: u64 = 0
     for id in sql.column<str>(sql"SELECT page_id FROM schedules WHERE publish_at <= $t AND error = '' ORDER BY publish_at")? {
         let .Some(s) = schedule_of(id)? else { continue }
+        // An expiry that came before this publication happened first, while the server was down,
+        // and must not carry over to the new revision.
+        if sql"SELECT page_id FROM snapshots WHERE page_id = $id AND unpublish_at <= ${s.publish_at}".scalar_opt<str>()? is .Some(_) {
+            expire(id)?
+            done += 1
+        }
         let doc = sql"SELECT doc FROM schedules WHERE page_id = $id".scalar<str>()?
         let why = try {
             // A page whose whole online period passed while the server was down is never shown.
@@ -272,10 +280,14 @@ pub fn run_due() -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { 
         done += 1
     }
     for id in sql.column<str>(sql"SELECT page_id FROM snapshots WHERE unpublish_at <= $t")? {
-        let doc = sql"SELECT doc FROM pages WHERE id = $id".scalar<str>()?
-        let by = sql"SELECT coalesce(unpublish_by, published_by) FROM snapshots WHERE page_id = $id".scalar<str>()?
-        take_offline(by, from_doc<Page>(doc)?, "expiry")?
+        expire(id)?
         done += 1
     }
     done
+}
+
+priv fn expire(id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let doc = sql"SELECT doc FROM pages WHERE id = $id".scalar<str>()?
+    let by = sql"SELECT coalesce(unpublish_by, published_by) FROM snapshots WHERE page_id = $id".scalar<str>()?
+    take_offline(by, from_doc<Page>(doc)?, "expiry")?
 }
