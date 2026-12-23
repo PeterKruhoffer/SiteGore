@@ -81,6 +81,7 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
     }
     // Unset, the key it gave before stops working: the environment decides whether it exists.
     if config.structure_key.len() > 0 && config.structure_key.len() < 24 { return "SITEGORE_STRUCTURE_KEY needs at least 24 characters" }
+    if config.structure_key.len() > 0 && config.structure_key == config.api_key { return "SITEGORE_STRUCTURE_KEY must not be the same key as SITEGORE_API_KEY" }
     environment_key("environment-structure", "SITEGORE_STRUCTURE_KEY", config.structure_key, "structure")?
     if config.preview_url.len() > 0 { set_setting("preview_url", config.preview_url)? }
     configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
@@ -338,11 +339,14 @@ priv fn sync_command(command: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std
     } catch {
         Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => message,
         Fault.Missing => "The CMS does not know that request. Update it first",
-        std.sys.IoError { path, kind } => "Cannot use $path: $kind",
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("Cannot use $path: $kind. If a pull stopped halfway, run it again")
+            return 1
+        },
     }
     if why.len() > 0 {
         // A connection lost during a push leaves open whether it applied, so that is said instead.
-        std.sys.Stdio.eprintln(if why.ends_with("run status to see which") { why } else { "Nothing changed. $why" })
+        std.sys.Stdio.eprintln(if why.ends_with(UNSURE) { why } else { "Nothing changed. $why" })
         return 1
     }
     if ok { 0 } else { 1 }

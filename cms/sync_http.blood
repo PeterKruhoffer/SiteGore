@@ -2,6 +2,8 @@
 /// command's side, which sends the key only where it cannot be read or carried elsewhere.
 namespace sitegore
 
+/// Ends a message when a push may have applied although the answer never came.
+const UNSURE: str = "A push applies completely or not at all; run status to see which"
 
 /// `POST /api/structure/{compare,agree,push}` with a structure key: see [[structure_answer]].
 fn structure_route(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
@@ -49,7 +51,7 @@ pub fn structure_base(raw: str) -> str fails { Fault } {
 
 priv fn may_be_plain(host: str) -> bool {
     let h = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
-    h == "localhost" || h.ends_with(".localhost") || h == "::1" || h.starts_with("127.") || (!h.contains(".") && !h.contains(":"))
+    h == "localhost" || h.ends_with(".localhost") || h == "::1" || (h.starts_with("127.") && std.text.trim_matches(h, "0123456789.").len() == 0) || (!h.contains(".") && !h.contains(":"))
 }
 
 /// Sends one request and reads SiteGore's answer, with a sentence for everything that can go
@@ -82,6 +84,7 @@ priv fn structure_call(base: str, key: str, op: str, ask: SyncAsk) -> SyncAnswer
         if said is .Some(_) { fail .Bad { message: "$base is a SiteGore without status, pull and push over HTTPS. Update the CMS first" } }
         fail .Bad { message: if sitegore_at(base) { "$base is a SiteGore without status, pull and push over HTTPS. Update the CMS first" } else { "$base does not answer as SiteGore does (HTTP $status). Check SITEGORE_URL" } }
     }
+    if said is .None && status >= 500 { fail .Unavailable { message: "$base answered HTTP $status, not as SiteGore does, so something in front of it may have given up waiting. $UNSURE" } }
     let .Some(err) = said else { fail .Bad { message: "$base answered HTTP $status, not as SiteGore does. Check SITEGORE_URL" } }
     if status == 401 || status == 403 { fail .Forbidden { message: "The CMS refused SITEGORE_STRUCTURE_KEY. ${err.error}" } }
     if status == 409 { fail .Conflict { message: err.error } }
@@ -103,7 +106,7 @@ priv fn unreachable(base: str, host: str, kind: http.RequestError) -> str {
     match kind {
         .Dns { .. } => "Cannot find $host. Check SITEGORE_URL",
         .Connect { .. } => "Nothing answers at $base. Check SITEGORE_URL and that the CMS runs",
-        .Timeout { .. } => "$base did not answer in time",
+        .Timeout { .. } => "$base did not answer in time. $UNSURE",
         .Tls { kind: why, .. } => match why {
             .UnknownCa => "The certificate of $host is not signed by an authority this machine trusts, so the key is not sent. Use the address with a trusted certificate",
             .HostnameMismatch => "The certificate of $host is for another name, so the key is not sent. Check SITEGORE_URL",
@@ -112,7 +115,7 @@ priv fn unreachable(base: str, host: str, kind: http.RequestError) -> str {
             _ => "TLS with $host failed. Is it https:// on a port that speaks it?",
         },
         .Insecure => "SITEGORE_URL must use https://",
-        .Transport { .. } | .BodyRead { .. } => "The connection to $base broke before the CMS answered. A push applies completely or not at all; run status to see which",
+        .Transport { .. } | .BodyRead { .. } => "The connection to $base broke before the CMS answered. $UNSURE",
         _ => "Cannot reach $base",
     }
 }

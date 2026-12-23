@@ -49,6 +49,17 @@ test "a change on one side travels, deletions too, and a change on both stops bo
             assert sync_push(dir, false, true)?
             assert description_of("standard")? == "From Git"
 
+            // Paths come from outside: one without a folder is refused, whatever it holds.
+            for path in ["", "ø", "templates", "../templates/standard.json"] {
+                assert try { let _ = StructureCms.call("compare", SyncAsk { files: [SyncFile { path: path.clone(), text: "{}" }] })?; false } catch { Fault.Bad { .. } => true, _ => ? }
+            }
+
+            // A second folder starts with everything, though the first already agreed on it.
+            let second = "$dir-second"
+            defer { let _ = (try std.sys.Fs.remove_tree(second)).ok() }
+            assert sync_pull(second, false, false)?
+            assert std.sys.Fs.read_text("$second/templates/standard.json")? == std.sys.Fs.read_text(standard)?
+
             // Deleted in the files: push deletes both, though each refers to the other.
             std.sys.Fs.remove("$dir/item-types/person.json")?
             std.sys.Fs.remove("$dir/item-types/team.json")?
@@ -71,7 +82,7 @@ test "the structure key goes over plain HTTP only to this machine or a host name
     assert structure_base("http://127.0.0.1:3000")? == "http://127.0.0.1:3000"
     assert structure_base("http://[::1]:3000")? == "http://[::1]:3000"
     assert structure_base("http://cms:3000")? == "http://cms:3000"
-    for bad in ["http://cms.example.com", "http://10.0.0.5:3000", "http://cms.local", "https://user:pass@cms.example.com", "ftp://cms", "cms.example.com"] {
+    for bad in ["http://cms.example.com", "http://10.0.0.5:3000", "http://127.example.com", "http://cms.local", "https://user:pass@cms.example.com", "ftp://cms", "cms.example.com"] {
         assert try { let _ = structure_base(bad)?; false } catch { Fault.Bad { .. } => true, _ => ? }
     }
 }

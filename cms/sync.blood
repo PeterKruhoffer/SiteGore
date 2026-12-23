@@ -147,7 +147,7 @@ priv fn read_plain_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.I
 priv fn parse_files(files: Vec<SyncFile>) -> Map<str, SyncEntry> fails { Fault } {
     let out = Map.new<str, SyncEntry>()
     for f in files {
-        let cut = f.path.find("/") ?? 0
+        let cut = f.path.find("/") catch { _ => fail Fault.Bad { message: "${f.path} is not in a definition folder" } }
         let dir = f.path[0..cut].clone()
         let name = f.path[cut + 1..f.path.len()].clone()
         let kind = if dir == "templates" { "template" } else if dir == "component-types" { "component_type" } else if dir == "item-types" { "item_type" } else { "" }
@@ -287,12 +287,20 @@ priv fn report_strays(folder: SyncFolder) needs { std.sys.Stdio } {
     if folder.leftovers.len() > 0 { sync_say("Left by an interrupted pull (pull removes these; push refuses them):\n  ${std.text.join(folder.leftovers, "\n  ")}") }
 }
 
+/// The folder against the CMS. Nothing was ever deleted from a folder that is not an export yet, so
+/// what it lacks is new to it, whatever another folder agreed on.
+priv fn compare_folder(files: SyncFolder) -> Vec<SyncEntry> needs { StructureCms } fails { Fault } {
+    let entries = StructureCms.call("compare", SyncAsk { files: files.files.clone() })?.entries
+    if !files.marked { for i in 0..entries.len() { if entries[i].file.len() == 0 { entries[i].base = "" } } }
+    entries
+}
+
 /// What the command prints for `status`.
 pub fn sync_status(folder: str) needs { StructureCms, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
     let files = read_folder(folder)?
-    let answer = StructureCms.call("compare", SyncAsk { files: files.files.clone() })?
+    let entries = compare_folder(files)?
     if !files.marked { sync_say("$folder is not an export yet: run pull to start one.") }
-    sync_report(answer.entries, "status", false)
+    sync_report(entries, "status", false)
     report_strays(files)
 }
 
@@ -303,7 +311,7 @@ pub fn sync_status(folder: str) needs { StructureCms, std.sys.Fs, std.sys.Stdio 
 /// Returns false when it stopped at a conflict.
 pub fn sync_pull(folder: str, dry_run: bool, force: bool) -> bool needs { StructureCms, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
     let files = read_folder(folder)?
-    let entries = StructureCms.call("compare", SyncAsk { files: files.files.clone() })?.entries
+    let entries = compare_folder(files)?
     sync_report(entries, "pull", force)
     if !force && entries.any({ e => e.conflict() }) {
         sync_say("Nothing changed.")
@@ -319,7 +327,6 @@ pub fn sync_pull(folder: str, dry_run: bool, force: bool) -> bool needs { Struct
     for path in files.leftovers { std.sys.Fs.remove("$folder/$path")? }
     let removed = files.leftovers.len()
     files.leftovers = []
-    if !files.marked { write_file(folder, SYNC_MARKER, "{\n  \"sitegore\": 1\n}\n")? }
     let written: u64 = 0
     for e in entries {
         if e.cms == e.file || !(force || e.cms_only()) { continue }
@@ -329,12 +336,22 @@ pub fn sync_pull(folder: str, dry_run: bool, force: bool) -> bool needs { Struct
         }
         written += 1
     }
+    // Last, so that push refuses a folder whose first pull stopped halfway.
+    if !files.marked { write_file(folder, SYNC_MARKER, "{\n  \"sitegore\": 1\n}\n")? }
     // The CMS records what the folder holds now, wherever the two agree.
-    let _ = StructureCms.call("agree", SyncAsk { files: read_folder(folder)?.files })?
+    let now_held = SyncAsk { files: read_folder(folder)?.files }
+    let unrecorded = try {
+        let _ = StructureCms.call("agree", now_held)?
+        ""
+    } catch {
+        Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => message,
+        Fault.Missing => "The CMS does not know that request",
+    }
     report_strays(files)
     if removed > 0 { sync_say("Removed $removed files an interrupted pull left.") }
     sync_say("Wrote $written files.")
-    true
+    if unrecorded.len() > 0 { sync_say("The CMS did not record this pull, so run it again. ${unrecorded.replace(" $UNSURE", "")}") }
+    unrecorded.len() == 0
 }
 
 /// Sends the folder to the CMS to apply; see [[structure_push]]. Returns false when nothing

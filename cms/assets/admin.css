@@ -105,7 +105,7 @@ main > section { margin-bottom: 32px; } main > section > .head { margin-bottom: 
 .chips { display: inline-flex; flex-wrap: wrap; gap: 5px; }
 .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 4px; background: var(--sunk); color: var(--soft); font-size: .8rem; font-weight: 550; white-space: nowrap; } .chip .i { width: 12px; height: 12px; }
 .chip.live { background: var(--good-tint); color: var(--good); } .chip.edited, .chip.back { background: var(--warn-tint); color: var(--warn); } .chip.timed, .chip.review { background: var(--note-tint); color: var(--note); }
-.inline-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 20px; } .inline-form .field { flex: 1 1 200px; max-width: 360px; margin: 0; } .box .inline-form { margin-bottom: 0; }
+.inline-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 20px; } .inline-form .field { flex: 1 1 200px; max-width: 360px; margin: 0; } .box .inline-form { margin-bottom: 0; } .inline-form + .hint { margin-top: 14px; }
 .split { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 32px; margin-bottom: 32px; } aside { display: grid; gap: 12px; align-content: start; } aside li { padding: 3px 0; }
 .sheet { background: var(--sheet); border: 1px solid var(--line); border-radius: 8px; padding: 20px 20px 4px; }
 .banner { padding: 12px 14px; margin-bottom: 14px; border-radius: var(--radius); background: var(--note-tint); } .banner .field { margin-top: 10px; margin-bottom: 10px; } .banner.warn, .warn { background: var(--warn-tint); }
