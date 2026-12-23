@@ -165,13 +165,13 @@ fn media_picker(kind: str) -> http.Response needs { sql.Db } fails { sql.Error }
 }
 
 /// Takes one file as the request's body, named in the query.
-fn upload_action(ctx: Ctx, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+fn upload_action(ctx: Ctx, req: http.Request) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let query = std.bytes.to_str(req.query()) ?? ""
     let media = add_media(ctx.actor, std.url.query_param(query, "name") ?? "file", req.body_bytes())?
     http.Response.json<Media>(200, media)
 }
 
-fn media_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+fn media_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs { Files, sql.Db } fails { sql.Error, Fault } {
     if f.get("do") == "delete" {
         delete_media(ctx.actor, id)?
         return redirect("/admin/media?done=deleted")

@@ -9,7 +9,7 @@ test "an export carries pages, items and files to another installation, all or n
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let source = fresh_schema()?
             defer drop_schema(source)
             provide { std.sys.Clock.Test } {
@@ -86,7 +86,7 @@ test "structure goes through Git as a file: pages may swap paths, and pruning sp
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let source = fresh_schema()?
             defer drop_schema(source)
             provide { std.sys.Clock.Test } {
@@ -144,7 +144,7 @@ test "files travel one request each, then the export without their bytes, and no
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), FilesInDb } {
             let source = fresh_schema()?
             defer drop_schema(source)
             provide { std.sys.Clock.Test } {

@@ -8,6 +8,8 @@ pub enum Fault {
     Missing,
     Forbidden { message: str },
     Conflict { message: str },
+    /// Something the CMS relies on, such as the media bucket, did not answer.
+    Unavailable { message: str },
 }
 
 @derive(Copy, Eq, Show, std.Json)

@@ -16,6 +16,13 @@ services:
       SITEGORE_API_KEY: ${SITEGORE_API_KEY:-local-development-api-key-change-me}
       SITEGORE_PREVIEW_URL: ${SITEGORE_SITE_URL:-http://localhost:3001}/preview
       SITEGORE_DEMO: ${SITEGORE_DEMO:-true}
+      # Optional: keep uploaded files in an S3-compatible bucket; see docs/deployment.md.
+      SITEGORE_MEDIA_STORE: ${SITEGORE_MEDIA_STORE:-}
+      AWS_ENDPOINT: ${AWS_ENDPOINT:-}
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_VIRTUAL_HOSTED_STYLE_REQUEST: ${AWS_VIRTUAL_HOSTED_STYLE_REQUEST:-}
     depends_on:
       postgres:
         condition: service_healthy

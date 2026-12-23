@@ -6,7 +6,7 @@ const PATHS: [str; 12] = [
     "/api/headless/items", "/api/headless/items/{id}", "/api/headless/preview", "/", "/assets/{file}",
 ]
 
-pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cache.Error } {
+pub layer Cms(assets: Assets): http.App needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cache.Error } {
     let kept: std.sync.Mutex<Answers> = no_answers()?
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -35,6 +35,10 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.R
             Fault.Bad { message } => failure_page(pattern, 400, "That did not work", message),
             Fault.Forbidden { message } => failure_page(pattern, 403, "You cannot do this", message),
             Fault.Conflict { message } => failure_page(pattern, 409, "That did not work", message),
+            Fault.Unavailable { message } => {
+                std.sys.Stdio.eprintln("error: ${req.method()} $pattern: $message")
+                failure_page(pattern, 503, "Something went wrong", message)
+            }
             sql.Error.Decode if has_nul(req) => failure_page(pattern, 400, "That did not work", "Text cannot contain a NUL character"),
             err => {
                 std.sys.Stdio.eprintln("error: ${req.method()} $pattern: ${std.text.show(err)}")
@@ -57,7 +61,7 @@ priv fn failure_page(pattern: str, status: u16, title: str, message: str) -> htt
 }
 
 fn respond(assets: Assets, kept: std.sync.Mutex<Answers>, req: http.Request, pattern: str) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+    needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
     if pattern == "/api/headless/component-types/{id}" { return register_component_type(req)?.with_header("Cache-Control", "no-store") }
     if pattern.starts_with("/api/headless/") { return headless(req, pattern[14..], kept)? }
@@ -77,7 +81,7 @@ pub fn redirect(to: str) -> http.Response { http.Response.empty(303).with_header
 
 /// Answers a request that changes something, in one transaction under the lock. A failure rolls
 /// everything back.
-fn change(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+fn change(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let id = sql.Db.begin(.Immediate)?
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }

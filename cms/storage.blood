@@ -1,0 +1,205 @@
+/// Where the bytes of uploaded files live: in PostgreSQL by default, or in an S3-compatible
+/// bucket (AWS S3, Cloudflare R2, Railway Buckets, MinIO) when `SITEGORE_MEDIA_STORE` names one.
+/// The `media` table keeps every file's details, size and SHA-256 either way.
+namespace sitegore
+
+/// The bucket that holds files, if there is one. Its layers never touch PostgreSQL: a layer
+/// keeps the database of the place it is provided, which is outside the request's transaction,
+/// so [[store_file]] and [[load_file]] use `media_bytes` themselves, on the caller's database.
+pub service Files {
+    /// Stores the bytes in the bucket and returns true, or returns false when there is none.
+    fn put(id: str, content_type: str, bytes: [u8]) -> bool fails { Fault };
+    /// The whole file from the bucket, or `None` when it is not there or there is no bucket.
+    fn read(id: str) -> Option<Vec<u8>> fails { Fault };
+    /// Deletes the file from the bucket once its `media` row is deleted.
+    fn forget(id: str) fails { Fault };
+}
+
+/// No bucket: files stay in `media_bytes`, which loses a file's bytes with its `media` row.
+pub layer FilesInDb: Files {
+    fn put(_id: str, _content_type: str, _bytes: [u8]) -> bool fails { Fault } { false }
+    fn read(_id: str) -> Option<Vec<u8>> fails { Fault } { .None }
+    fn forget(_id: str) fails { Fault } {}
+}
+
+pub layer FilesInBucket(bucket: Bucket): Files needs { http.Client, std.sys.Clock } {
+    fn put(id: str, content_type: str, bytes: [u8]) -> bool fails { Fault } {
+        bucket_put(bucket, id, content_type, bytes)?
+        true
+    }
+    fn read(id: str) -> Option<Vec<u8>> fails { Fault } { bucket_get(bucket, id)? }
+    fn forget(id: str) fails { Fault } { bucket_delete(bucket, id)? }
+}
+
+/// Stores a new file's bytes, in the bucket or in `media_bytes`. Its `media` row comes first.
+pub fn store_file(id: str, content_type: str, bytes: [u8]) needs { sql.Db, Files } fails { sql.Error, Fault } {
+    if Files.put(id, content_type, bytes)? { return }
+    let _ = sql"INSERT INTO media_bytes(media_id, bytes) VALUES($id, ${bytes.to_vec()})".exec()?
+}
+
+/// A file's bytes. A file uploaded before the bucket was set stays in `media_bytes` until
+/// [[move_to_bucket]] moves it, and is read from there meanwhile.
+pub fn load_file(id: str) -> Option<Vec<u8>> needs { sql.Db, Files } fails { sql.Error, Fault } {
+    if read_db_bytes(id)? is .Some(bytes) { return .Some(bytes) }
+    Files.read(id)?
+}
+
+/// A file's bytes from `media_bytes`, read in slices for the reason [[READ_SLICE]] gives.
+priv fn read_db_bytes(id: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    let .Some(size) = sql"SELECT length(bytes)::bigint FROM media_bytes WHERE media_id = $id".scalar_opt<i64>()? else { return .None }
+    let out = std.bytes.Bytes.with_capacity(size.to_u64())
+    loop (from: i64 = 1) {
+        if from > size { break }
+        let part = sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar<Vec<u8>>()?
+        out.push_bytes(part)
+        continue(from + READ_SLICE)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Moves up to `n` files that are still in `media_bytes` into the bucket, and returns how many
+/// it moved. A file's row goes only once the bucket gives back the same bytes, so a failure, or
+/// an endpoint that is not really a bucket, loses nothing: the file stays and moves again later.
+pub fn move_to_bucket(bucket: Bucket, n: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock } fails { sql.Error, Fault } {
+    let moved: u64 = 0
+    for id in sql.column<str>(sql"SELECT b.media_id FROM media_bytes b ORDER BY b.media_id LIMIT ${n.to_i64()}")? {
+        let .Some(bytes) = read_db_bytes(id)? else { continue }
+        let kind = sql"SELECT content_type FROM media WHERE id = $id".scalar<str>()?
+        bucket_put(bucket, id, kind, bytes)?
+        let back = bucket_get(bucket, id)? ?? []
+        if std.crypto.sha256(back) != std.crypto.sha256(bytes) {
+            fail .Unavailable { message: "The media bucket at ${bucket.host} did not give back file $id as stored; it stays in PostgreSQL" }
+        }
+        let _ = sql"DELETE FROM media_bytes WHERE media_id = $id".exec()?
+        moved += 1
+    }
+    moved
+}
+
+/// Why the bucket refuses SiteGore, or "" when it answers. Asks for a file that is not there,
+/// which a bucket SiteGore may use answers with 404.
+pub fn check_bucket(b: Bucket) -> str needs { http.Client, std.sys.Clock } {
+    let _ = try { bucket_get(b, "sitegore-check")? } catch { Fault.Unavailable { message } => return message, _ => return "the bucket settings are wrong" }
+    ""
+}
+
+/// An S3-compatible bucket, from the same settings BaddieCore reads.
+@derive(Eq, Show)
+pub struct Bucket {
+    /// Scheme and host of every request, such as `https://s3.eu-west-1.amazonaws.com`.
+    origin: str,
+    /// The `Host` header, with a port when the origin has one.
+    host: str,
+    /// The path before each file's ID: `/bucket/prefix/` path-style, `/prefix/` virtual-hosted.
+    path: str,
+    zone: str,
+    key_id: str,
+    secret: str,
+}
+
+/// `store` is `SITEGORE_MEDIA_STORE`: `s3://bucket` or `s3://bucket/prefix`. `endpoint` is
+/// `AWS_ENDPOINT`, for stores other than AWS. With `virtual_hosted`, the endpoint already names
+/// the bucket, as Railway's does; without it, requests name the bucket in the path.
+pub fn Bucket.from_settings(store: str, endpoint: str, zone: str, key_id: str, secret: str, virtual_hosted: bool) -> Bucket fails { Fault } {
+    let rest = std.text.strip_prefix(store, "s3://") catch { _ => fail .Bad { message: "SITEGORE_MEDIA_STORE must look like s3://bucket or s3://bucket/prefix" } }
+    let parts = [p.clone() for p in std.text.split(rest, "/") if p.len() > 0]
+    if parts.len() == 0 { fail .Bad { message: "SITEGORE_MEDIA_STORE names no bucket" } }
+    let name = parts[0].clone()
+    let prefix = std.text.join([uri_encode(p) for p in parts[1..]], "/")
+    if key_id.len() == 0 || secret.len() == 0 { fail .Bad { message: "Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the bucket in SITEGORE_MEDIA_STORE" } }
+    let region_name = if zone.len() > 0 { zone } else { "us-east-1" }
+    let url = if endpoint.len() > 0 { std.text.strip_suffix(endpoint, "/") ?? endpoint }
+        else if virtual_hosted { "https://$name.s3.$region_name.amazonaws.com" }
+        else { "https://s3.$region_name.amazonaws.com" }
+    let scheme_end = std.text.find(url, "://") ?? fail .Bad { message: "AWS_ENDPOINT must start with https:// or http://" }
+    let after = url[scheme_end + 3..]
+    let host_end = std.text.find(after, "/") ?? after.len()
+    let host = "${after[..host_end]}"
+    let path = "${after[host_end..]}"
+    if !virtual_hosted { path.push("/$name") }
+    if prefix.len() > 0 { path.push("/$prefix") }
+    path.push("/")
+    Bucket { origin: "${url[..scheme_end + 3 + host_end]}", host, path, zone: "$region_name", key_id: "$key_id", secret: "$secret" }
+}
+
+/// The longest a bucket request may take. A 10 MB file at 10 Mbit/s takes 8 s.
+priv const BUCKET_TIMEOUT_MS: u64 = 60_000
+
+priv fn bucket_put(b: Bucket, id: str, content_type: str, bytes: [u8]) needs { http.Client, std.sys.Clock } fails { Fault } {
+    let req = signed(b, .Put, id, bytes, content_type)?
+    let _ = bucket_send(b, req.with_bytes_body(bytes.to_vec()), id)?
+}
+
+priv fn bucket_get(b: Bucket, id: str) -> Option<Vec<u8>> needs { http.Client, std.sys.Clock } fails { Fault } {
+    bucket_send(b, signed(b, .Get, id, b"")?.with_max_response_bytes(MAX_UPLOAD + 65_536), id)?
+}
+
+priv fn bucket_delete(b: Bucket, id: str) needs { http.Client, std.sys.Clock } fails { Fault } {
+    let _ = bucket_send(b, signed(b, .Delete, id, b"")?, id)?
+}
+
+/// Sends `req`. `None` when the bucket has no such file, its bytes otherwise.
+priv fn bucket_send(b: Bucket, move req: http.ClientRequest, id: str) -> Option<Vec<u8>> needs { http.Client } fails { Fault } {
+    let res = http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: BUCKET_TIMEOUT_MS })) catch {
+        http.ClientError.Response { status, body, .. } => fail .Unavailable { message: "The media bucket at ${b.host} answered $status for file $id: ${bucket_message(body)}" },
+        http.ClientError.Request { kind, .. } => fail .Unavailable { message: "Cannot reach the media bucket at ${b.host}: ${std.text.show(kind)}" },
+    }
+    // The client returns any status it gets; only 2xx means the bucket did what was asked.
+    if res.status == 404 {
+        if bucket_message(res.bytes()).contains("bucket does not exist") || (std.bytes.to_str(res.bytes()) ?? "").contains("NoSuchBucket") {
+            fail .Unavailable { message: "The media bucket at ${b.host}${b.path} does not exist" }
+        }
+        return .None
+    }
+    if !res.is_ok() { fail .Unavailable { message: "The media bucket at ${b.host} answered ${res.status} for file $id: ${bucket_message(res.bytes())}" } }
+    .Some(res.bytes().to_vec())
+}
+
+/// The `<Message>` of an S3 error body, which says what was wrong.
+priv fn bucket_message(body: [u8]) -> str {
+    let text = std.bytes.to_str(body) ?? ""
+    let start = std.text.find(text, "<Message>") catch { _ => return "${text[..std.num.min<u64>(text.len(), 200)]}" }
+    let rest = text[start + 9..]
+    "${rest[..(std.text.find(rest, "<") ?? rest.len())]}"
+}
+
+/// A request for file `id`, signed with AWS Signature Version 4 at the current time.
+priv fn signed(b: Bucket, method: http.Method, id: str, body: [u8], content_type: str = "") -> http.ClientRequest needs { std.sys.Clock } fails { Fault } {
+    let at = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+    let path = "${b.path}${uri_encode(id)}"
+    let payload = std.enc.hex_str(std.crypto.sha256(body))
+    let verb = match method { .Put => "PUT", .Delete => "DELETE", _ => "GET" }
+    let auth = authorization(b, verb, path, at, payload)
+    let url = "${b.origin}$path"
+    let req = match method { .Put => http.ClientRequest.put(url), .Delete => http.ClientRequest.delete(url), _ => http.ClientRequest.get(url) }
+    let headers: Vec<(str, str)> = [("x-amz-date", at), ("x-amz-content-sha256", payload), ("Authorization", auth)]
+    if content_type.len() > 0 { headers.push(("Content-Type", content_type.clone())) }
+    req.with_options(http.RequestOptions { headers }) catch { _ => fail .Bad { message: "That file cannot be stored under the name $id" } }
+}
+
+/// The `Authorization` header for a request without a query string that signs `host`,
+/// `x-amz-content-sha256` and `x-amz-date`. `at` is `YYYYMMDDTHHMMSSZ`; `payload` the body's
+/// SHA-256 in hex.
+pub fn authorization(b: Bucket, method: str, path: str, at: str, payload: str) -> str {
+    let day = at[..8]
+    let canonical = "$method\n$path\n\nhost:${b.host}\nx-amz-content-sha256:$payload\nx-amz-date:$at\n\nhost;x-amz-content-sha256;x-amz-date\n$payload"
+    let scope = "$day/${b.zone}/s3/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$at\n$scope\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical)))}"
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${b.secret}"), std.bytes.of_str(day))
+    key = std.crypto.hmac_sha256(key, std.bytes.of_str(b.zone))
+    key = std.crypto.hmac_sha256(key, b"s3")
+    key = std.crypto.hmac_sha256(key, b"aws4_request")
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(key, std.bytes.of_str(to_sign)))
+    "AWS4-HMAC-SHA256 Credential=${b.key_id}/$scope, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=$signature"
+}
+
+/// S3's URI encoding: everything but letters, digits and `-._~` as `%XX`.
+priv fn uri_encode(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' { out.push(std.text.from_scalar(c.to_u32())) }
+        else { out.push("%${std.text.upper(std.enc.hex_str([c]))}") }
+    }
+    out
+}

@@ -1,7 +1,7 @@
 /// The admin's export and import screen. Scripts do the same with `/api/export` and `/api/import`.
 namespace sitegore
 
-fn transfer_page(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+fn transfer_page(ctx: Ctx, query: str) -> http.Response needs { Files, sql.Db } fails { sql.Error, Fault } {
     if (std.url.query_param(query, "export") ?? "") == "1" {
         let parts: Vec<str> = [p.clone() for p in TRANSFER_PARTS if (std.url.query_param(query, p) ?? "") == "on"]
         if parts.len() == 0 { fail .Bad { message: "Choose what to export" } }
@@ -36,7 +36,7 @@ priv fn transfer_screen(ctx: Ctx, plan: Option<Plan>) -> http.Response {
         """)
 }
 
-fn transfer_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+fn transfer_action(ctx: Ctx, f: Form) -> http.Response needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let b = read_bundle(f.get("file"))?
     let plan = run_import(ctx.actor, move b, f.get("do") == "apply", f.get("prune") == "on")?
     transfer_screen(ctx, .Some(plan))

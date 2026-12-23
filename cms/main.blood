@@ -11,6 +11,13 @@ struct Config {
     assets: str,
     demo: bool,
     workers: u64,
+    /// `SITEGORE_MEDIA_STORE` and the `AWS_*` settings it uses; see [[Bucket.from_settings]].
+    media_store: str,
+    aws_endpoint: str,
+    aws_region: str,
+    aws_key_id: str,
+    aws_secret: str,
+    aws_virtual_hosted: bool,
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -28,7 +35,19 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         assets: env("SITEGORE_ASSETS", "cms/assets"),
         demo: env("SITEGORE_DEMO", "") == "true",
         workers: std.num.max<u64>(1, std.num.parse_u64(env("SITEGORE_WORKERS", "4")) ?? 4),
+        media_store: env("SITEGORE_MEDIA_STORE", ""),
+        aws_endpoint: env("AWS_ENDPOINT", env("AWS_ENDPOINT_URL", "")),
+        aws_region: env("AWS_REGION", env("AWS_DEFAULT_REGION", "")),
+        aws_key_id: env("AWS_ACCESS_KEY_ID", ""),
+        aws_secret: env("AWS_SECRET_ACCESS_KEY", ""),
+        aws_virtual_hosted: env("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "") == "true",
     }
+}
+
+/// The bucket that holds files, or `None` to keep them in PostgreSQL.
+priv fn media_bucket(config: Config) -> Option<Bucket> fails { Fault } {
+    if config.media_store.len() == 0 { return .None }
+    .Some(Bucket.from_settings(config.media_store, config.aws_endpoint, config.aws_region, config.aws_key_id, config.aws_secret, config.aws_virtual_hosted)?)
 }
 
 priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
@@ -40,7 +59,7 @@ priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
 
 /// Tables, starter content, the first administrator and the settings given by the environment.
 /// Returns why the CMS cannot start, or "".
-fn prepare(config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     migrate()?
     index_missing()?
     seed()?
@@ -56,7 +75,7 @@ fn prepare(config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random 
 
 /// Publishes scheduled pages, expires others and sends webhooks, every few seconds, on its own
 /// connections so that a slow webhook never holds up an editor.
-priv fn background(database_url: str) needs {
+priv fn background(database_url: str, bucket: Option<Bucket>) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client, std.tasks.Tasks
 } {
     while true {
@@ -67,15 +86,27 @@ priv fn background(database_url: str) needs {
                 while true {
                     due_in_transaction()?
                     let _ = deliver_due()?
+                    if bucket is .Some(b) { move_files(b)? }
                     std.tasks.sleep(std.time.seconds(5))?
                 }
             }
         } catch {
             std.tasks.Cancelled => return,
+            Fault.Bad { message } | Fault.Forbidden { message } | Fault.Conflict { message } | Fault.Unavailable { message } =>
+                std.sys.Stdio.eprintln("error: background work failed; trying again in 5 seconds: $message"),
+            Fault.Missing => std.sys.Stdio.eprintln("error: background work failed; trying again in 5 seconds: something it needed is gone"),
             _ => std.sys.Stdio.eprintln("error: background work failed; trying again in 5 seconds"),
         }
         std.tasks.sleep(std.time.seconds(5)) catch { std.tasks.Cancelled => return }
     }
+}
+
+/// Moves files uploaded before the bucket was set into it, a few at a time, and says so.
+priv fn move_files(b: Bucket) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } fails { sql.Error, Fault } {
+    let moved = move_to_bucket(b, 20)?
+    if moved == 0 { return }
+    let left = sql"SELECT count(*) FROM media_bytes".scalar<i64>()?
+    std.sys.Stdio.eprintln("SiteGore moved $moved files from PostgreSQL into the media bucket; $left to go")
 }
 
 priv fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -94,7 +125,7 @@ priv fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random } fai
 /// hands each new connection to one of them. Worker 0 also does the background work, so that it
 /// runs once however many workers there are. Files are read on threads of their own, so that one
 /// download does not hold up the requests this worker answers meanwhile; see [[FileRequests]].
-priv fn serve(config: Config, n: u64, pool: sql.pg.Pool) -> () needs {
+priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, bucket: Option<Bucket>) -> () needs {
     http.App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
     http.Client, std.tasks.Tasks
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
@@ -110,7 +141,7 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool) -> () needs {
     handle.release()
     std.sys.Stdio.eprintln("SiteGore worker $n listens on port ${config.port}")
     let url = config.database_url.clone()
-    provide { http.SseHub.None, FileRequests(pool) } {
+    provide { http.SseHub.None, FileRequests(pool, bucket.clone()) } {
         scope {
             let readers = fork { files.run() }
             // The file threads finish what they hold, then stop, however the server ends.
@@ -118,7 +149,7 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool) -> () needs {
             provide { http.WorkerLane.FromPool(files), http.Exchange.FromApp, http.Ticker.None, http.PipeLane.None } {
                 if n > 0 { server.run_on_signals(signals)? } else {
                     scope {
-                        let work = fork { background(url) }
+                        let work = fork { background(url, bucket.clone()) }
                         defer std.tasks.Task.cancel(move work)
                         server.run_on_signals(signals)?
                     }
@@ -134,6 +165,24 @@ priv const FILE_THREADS: u64 = 2
 /// File requests one worker takes at once, waiting ones included. More get `503` and `Retry-After`.
 priv const FILES_WAITING: u64 = 256
 
+/// Serves as worker `n`, or prepares the database in the first process. Returns why the CMS
+/// cannot start, or "".
+priv fn run(config: Config, worker: Option<u64>, pool: sql.pg.Pool, bucket: Option<Bucket>) -> str needs {
+    http.App, Files, sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals,
+    std.sys.Stdio, http.Client, std.tasks.Tasks
+} fails { sql.Error, Fault, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    if worker is .Some(n) {
+        serve(config, n, pool, bucket)?
+        return ""
+    }
+    if bucket is .Some(b) {
+        std.sys.Stdio.eprintln("SiteGore keeps files in the bucket at ${b.host}${b.path}")
+        let why = check_bucket(b)
+        if why.len() > 0 { std.sys.Stdio.eprintln("error: $why (uploads and files fail until the bucket settings are right)") }
+    }
+    prepare(config)?
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let config = read_config()
@@ -148,14 +197,13 @@ pub fn main() -> u8 {
         let why = try {
             if config.database_url.len() == 0 { "Set DATABASE_URL to a PostgreSQL address" } else {
                 let assets = Assets.load(config.assets)?
+                let bucket = media_bucket(config)?
                 let pool = open_pool(config.database_url)?
                 defer pool.close()
-                provide { sql.pg.Pooled(pool), Cms(assets) } {
-                    if worker is .Some(n) {
-                        serve(config, n, pool)?
-                        ""
-                    } else {
-                        prepare(config)?
+                provide { sql.pg.Pooled(pool) } {
+                    match bucket {
+                        .Some(b) => provide { FilesInBucket(b.clone()), Cms(assets) } { run(config, worker, pool, .Some(b))? },
+                        .None => provide { FilesInDb, Cms(assets) } { run(config, worker, pool, .None)? },
                     }
                 }
             }

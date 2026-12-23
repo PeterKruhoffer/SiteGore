@@ -206,7 +206,7 @@ priv fn demo_component_types() -> Vec<ComponentType> {
 
 /// Installs the demo once: the `article` template marks it as there. Runs in one transaction, so a
 /// failure leaves the database as it was.
-pub fn install_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+pub fn install_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if known()?.template("article") is .Some(_) { return }
     let tx = sql.Db.begin(.Immediate)?
     let done = false
@@ -259,7 +259,7 @@ priv fn demo_price_list_pdf() -> Vec<u8> {
     std.bytes.of_str(out)
 }
 
-priv fn demo_image(actor: Actor, name: str, alt: str, bytes: Vec<u8>) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+priv fn demo_image(actor: Actor, name: str, alt: str, bytes: Vec<u8>) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let m = add_media(actor, name, bytes)?
     describe_media(actor, m.id, alt, "Demo")?
     m.id
@@ -314,7 +314,7 @@ priv fn demo_trade_callout() -> Component needs { std.sys.Random } {
     ])
 }
 
-priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+priv fn fill_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let actor = demo_actor()
     set_setting("site_name", "Claret & Co.")?
 

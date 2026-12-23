@@ -20,7 +20,7 @@ pub struct Ctx {
     waiting: i64,
 }
 
-fn admin(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+fn admin(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let post = req.method() == .Post
     if pattern == "/admin/login" { return login(req, post)? }
     let .Some(session) = session_of(req)? else {
@@ -48,7 +48,7 @@ fn admin(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.s
 }
 
 priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str) -> http.Response
-    needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault }
+    needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
 {
     if pattern == "/admin" { return pages_screen(ctx)? }
     if pattern == "/admin/pages/new" { return new_page_screen(ctx, std.url.query_param(query, "below") ?? "/")? }
@@ -78,7 +78,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
 }
 
 priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, quick: bool) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+    needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
     if pattern == "/admin/logout" {
         if session_token(req) is .Some(token) { sign_out(token)? }
@@ -205,7 +205,7 @@ fn login(req: http.Request, post: bool) -> http.Response needs { sql.Db, std.sys
         let result: Option<str> = try {
             Option.Some(sign_in(username, f.get("password"))?)
         } catch {
-            Fault.Bad { message } | Fault.Forbidden { message } | Fault.Conflict { message } => {
+            Fault.Bad { message } | Fault.Forbidden { message } | Fault.Conflict { message } | Fault.Unavailable { message } => {
                 problem = message
                 Option.None
             }

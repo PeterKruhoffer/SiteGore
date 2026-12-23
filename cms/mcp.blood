@@ -68,7 +68,7 @@ pub fn mcp(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, st
             let out = if one_of(WRITE_TOOLS, name) { locked_tool(agent, name, args)? } else { read_tool(agent, name, args)? }
             (out, false)
         } catch {
-            Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } => (message, true),
+            Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => (message, true),
             Fault.Missing => ("Not found. It may have been deleted, or the ID is wrong", true),
             _ => ?,
         }

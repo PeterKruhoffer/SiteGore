@@ -47,7 +47,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 - **History** of every published version, compared with the draft, and restored into it.
 - **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
 - **Shared content**, such as an author or product, written once and shown on many pages.
-- **Media** in the database: images and PDFs up to 10 MB, recognised by content, not by name.
+- **Media** in the database, or in an S3-compatible bucket such as AWS S3, Cloudflare R2 or Railway Buckets: images and PDFs up to 10 MB, recognised by content, not by name. See [media storage](docs/deployment.md#media-storage).
 - **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field.
 - **Webhooks**, signed and retried, when something goes live or offline.
 

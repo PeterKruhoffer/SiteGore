@@ -67,7 +67,7 @@ pub fn parse_parts(raw: str) -> Vec<str> fails { Fault } {
 /// Everything in `parts`. With `under`, content is the pages at and below that path and the
 /// items and media they reach; without it, every page, item and file. Revisions stay behind,
 /// because they belong to an installation.
-pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool = true) -> Bundle needs { sql.Db } fails { sql.Error, Fault } {
+pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool = true) -> Bundle needs { Files, sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     if under.len() > 0 { check_path(under)? }
     let out = Bundle { parts: parts.clone(), under: under.clone() }
@@ -135,7 +135,7 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
     if parts.contains("media") {
         let ids = if under.len() > 0 { refs.media } else { sql.column<str>(sql"SELECT id FROM media ORDER BY id")? }
         for m in media_by_ids_full(ids)? {
-            let data = if file_bytes { std.enc.base64_str(read_media_bytes(m.id)?, .Standard) } else { "" }
+            let data = if file_bytes { std.enc.base64_str(load_file(m.id)? ?? fail Fault.Bad { message: "The bytes of ${m.filename} are missing" }, .Standard) } else { "" }
             out.media.push(MediaFile { id: m.id.clone(), filename: m.filename.clone(), alt: m.alt.clone(), folder: m.folder.clone(), content_type: m.content_type.clone(), sha256: m.sha256.clone(), data })
         }
     }
@@ -148,27 +148,13 @@ priv struct MediaMeta { id: str, filename: str, alt: str, folder: str, content_t
 priv fn media_by_ids_full(ids: Vec<str>) -> Vec<MediaMeta> needs { sql.Db } fails { sql.Error } {
     if ids.len() == 0 { return [] }
     sql"""
-        SELECT m.id, m.filename, m.alt, m.folder, m.content_type, encode(sha256(b.bytes), 'hex') AS sha256 FROM media m JOIN media_bytes b ON b.media_id = m.id
-        WHERE m.id IN ${sql.list(ids)} ORDER BY m.id
+        SELECT id, filename, alt, folder, content_type, sha256 FROM media WHERE id IN ${sql.list(ids)} AND sha256 <> '' ORDER BY id
         """.query_as<MediaMeta>()?
-}
-
-/// A file's bytes, read in slices for the reason [[READ_SLICE]] gives.
-priv fn read_media_bytes(id: str) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
-    let size = sql"SELECT length(bytes)::bigint FROM media_bytes WHERE media_id = $id".scalar<i64>()?
-    let out = std.bytes.Bytes.with_capacity(size.to_u64())
-    loop (from: i64 = 1) {
-        if from > size { break }
-        let part = sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar<Vec<u8>>()?
-        out.push_bytes(part)
-        continue(from + READ_SLICE)
-    }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Brings `b` in. The caller holds a transaction under the lock and rolls it back when `apply`
 /// is false or this fails, so a check and an import see and do exactly the same.
-pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     need_admin(actor)?
     if b.sitegore != 1 { fail .Bad { message: "This file comes from a newer SiteGore, version ${b.sitegore}" } }
     let changes: Vec<Change> = []
@@ -179,7 +165,7 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
     for f in b.media {
         if f.data.len() == 0 {
             check_import_id(f.id)?
-            match sql"SELECT encode(sha256(bytes), 'hex') FROM media_bytes WHERE media_id = ${f.id}".scalar_opt<str>()? {
+            match sql"SELECT sha256 FROM media WHERE id = ${f.id} AND sha256 <> ''".scalar_opt<str>()? {
                 .Some(hash) => {
                     if f.sha256.len() > 0 && hash != f.sha256 { fail .Conflict { message: "Another file already has the ID ${f.id}" } }
                     unchanged += 1
@@ -316,7 +302,7 @@ priv fn note_definition(mut changes: Vec<Change>, kind: str, id: str, name: str,
 }
 
 /// Runs an import in one transaction under the lock, keeping it only when `apply`.
-pub fn run_import(actor: Actor, move b: Bundle, apply: bool, prune: bool) -> Plan needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+pub fn run_import(actor: Actor, move b: Bundle, apply: bool, prune: bool) -> Plan needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let tx = sql.Db.begin(.Immediate)?
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
