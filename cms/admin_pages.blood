@@ -369,7 +369,7 @@ priv fn component_card(o: Outline, c: Component, def: Option<ComponentType>) -> 
     let body = match def { .Some(d) => inputs(d.fields, c.fields, "c.${c.id}.", o.ch), .None => kit.html"<p>Its type was deleted. Remove it before publishing.</p>" }
     let eye = if c.hidden { kit.html"<button name=\"do\" value=\"show:${c.id}\" class=\"quiet\">${icon("eye")}Show on the site</button>" }
         else { kit.html"<button name=\"do\" value=\"hide:${c.id}\" class=\"quiet\">${icon("hidden")}Hide</button>" }
-    let offline = kit.html.when(o.live.contains(c.id), kit.html"<button name=\"do\" value=\"offline:${c.id}\" class=\"quiet danger\" data-confirm=\"Take $name off the live page now? Your other edits stay unpublished.\">${icon("out")}Take offline now</button>")
+    let offline = kit.html.when(o.live.contains(c.id), kit.html"<button name=\"do\" value=\"offline:${c.id}\" class=\"quiet danger\" data-confirm=\"Take this $name component off the live page now? Your other edits stay unpublished.\">${icon("out")}Take offline now</button>")
     let outer = ancestors(o.page, c)
     let path = if outer.len() == 0 { kit.html.none() } else {
         let steps = [kit.html"<button type=\"button\" class=\"link\" data-go=\"${a.id}\" data-up>${type_name(o.k, a)}</button><span aria-hidden=\"true\">›</span>" for a in outer]
