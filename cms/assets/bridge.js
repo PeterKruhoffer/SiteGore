@@ -10,8 +10,8 @@
 //
 // Messages are {sitegore: true, type, …}, and go only to and from the CMS this script came from:
 //   to the CMS    ready | scrolled {y} | select {component, field, inPage} | editing {on}
-//                 edit {component, field, value} | paste {html, text} | act {action, component}
-//   from the CMS  model {fields, parts} | highlight {component, scroll} | scroll {y} | insert {html}
+//                 edit {component, field, value} | paste {html, text, component, field} | act {action, component}
+//   from the CMS  model {fields, parts, formats} | highlight {component, scroll} | scroll {y} | insert {html}
 (() => {
   const cms = new URL(document.currentScript.src).origin;
   if (window.parent === window) return;
@@ -22,6 +22,8 @@
   /** "<component> <field>" → "text" | "textarea" | "rich"; and per component {name, up, down, parent, add}. */
   let fields = {};
   let parts = {};
+  /** "<component> <field>" → the formats a rich-text field allows, space-separated. */
+  let formats = {};
   let active = "";
   /** The text being typed: {element, id, field, kind}. */
   let editing = null;
@@ -145,7 +147,9 @@
     });
     tools.push(button("Heading", "H", () => { document.execCommand("formatBlock", false, document.queryCommandValue("formatBlock") === "h2" ? "p" : "h2"); showTextBar(); }));
     tools.push(button("Link", "Link", showLinkInput));
-    textBar.replaceChildren(...tools);
+    const allowed = formats[`${editing.id} ${editing.field}`]?.split(" ");
+    const NEEDS = { Bold: "bold", Italic: "italic", Underline: "underline", "Bulleted list": "bullet_list", "Numbered list": "ordered_list", Heading: "heading", Link: "link" };
+    textBar.replaceChildren(...tools.filter((t) => !allowed || allowed.includes(NEEDS[t.title])));
     place();
   };
 
@@ -246,7 +250,7 @@
     event.preventDefault();
     const text = event.clipboardData.getData("text/plain");
     if (editing.kind !== "rich") return document.execCommand("insertText", false, editing.kind === "text" ? text.replace(/\s*\n\s*/g, " ") : text);
-    send({ type: "paste", html: event.clipboardData.getData("text/html"), text });
+    send({ type: "paste", html: event.clipboardData.getData("text/html"), text, component: editing.id, field: editing.field });
   }, true);
   document.addEventListener("drop", (event) => { if (editing) event.preventDefault(); }, true);
   document.addEventListener("selectionchange", () => { if (editing?.kind === "rich" && !shadow.activeElement) showTextBar(); });
@@ -255,7 +259,7 @@
     if (event.origin !== cms || event.source !== window.parent || !event.data?.sitegore) return;
     const { data } = event;
     if (data.type === "model") {
-      ({ fields, parts } = data);
+      ({ fields, parts, formats = {} } = data);
       for (const element of $$("[data-sg-field]")) element.classList.toggle("sg-text", !!kindOf(element));
       showComponentBar();
     }

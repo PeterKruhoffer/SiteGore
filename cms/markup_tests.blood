@@ -23,7 +23,7 @@ test "Markdown becomes headings, lists, quotes, emphasis and links" {
         "{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("quoted still"))}]}",
     ], ","))
     assert got == expected
-    assert rich_problem(got) is .None
+    assert rich_problem(got, all_features()) is .None
 }
 
 test "Markdown that is not closed stays text, and unsafe links lose the link but keep the words" {
@@ -118,6 +118,63 @@ test "an agent writes Markdown into a rich-text field and the page stores a docu
                 let .Some(after) = saved.components.find({ x => x.id == c.id }) else { assert false; return }
                 assert text_of(after.fields, "body") == rt_doc(rt_para(std.text.join([rt_text("Hello "), rt_marked("there", "{\"type\":\"bold\"}")], ",")))
             }
+        }
+    }
+}
+
+test "a rich-text field can switch formats off, and the form, the check and Markdown all keep to it" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let v = visit("admin")?
+            // The structure form: unticked boxes become the field's setting; all ticked stores none.
+            let base: Vec<(str, str)> = [("do", "save"), ("name", "Quote"), ("d.entry", "0"), ("d.0.label", "Text"), ("d.0.kind", "richtext"),
+                ("d.0.formats-shown", "1"), ("d.0.formats", "link"), ("d.0.formats", "bold")]
+            assert post(v, "/admin/structure/item/new", base).status == 303
+            let .Some(quote) = known()?.item_type("quote") else { assert false; return }
+            assert quote.fields[0].richtext == .Some(RichTextOptions { features: ["bold", "link"] })
+            let every: Vec<(str, str)> = [("do", "save"), ("name", "Note"), ("d.entry", "0"), ("d.0.label", "Text"), ("d.0.kind", "richtext"), ("d.0.formats-shown", "1")]
+            for f in RICH_FEATURES { every.push(("d.0.formats", f.clone())) }
+            assert post(v, "/admin/structure/item/new", every).status == 303
+            let .Some(note) = known()?.item_type("note") else { assert false; return }
+            assert note.fields[0].richtext is .None
+
+            // Definitions name only real formats, once, on rich-text fields.
+            let bad = [
+                Field { name: "t", label: "T", kind: .Richtext, richtext: .Some(RichTextOptions { features: ["glitter"] }) },
+                Field { name: "t", label: "T", kind: .Richtext, richtext: .Some(RichTextOptions { features: ["bold", "bold"] }) },
+                Field { name: "t", label: "T", kind: .Text, richtext: .Some(RichTextOptions { features: ["bold"] }) },
+            ]
+            for f in bad {
+                assert try { save_item_type(boss(), ItemType { id: "x", name: "X", fields: [f.clone()] })?; false } catch { Fault.Bad { .. } => true, _ => ? }
+            }
+
+            // The server refuses a document with a format the field leaves out.
+            let item = create_item(boss(), "quote", "One")?
+            let heading = rt_doc("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("Hi")}]}")
+            item.fields = std.json.Value.parse("{\"text\":${std.json.Value.Str(heading.clone()).encode()}}")?
+            assert try { let _ = save_item(boss(), item.clone())?; false } catch { Fault.Bad { message } => message.contains("does not allow headings"), _ => ? }
+            item.fields = std.json.Value.parse("{\"text\":${std.json.Value.Str(rt_doc(rt_para(rt_marked("i", "{\"type\":\"italic\"}")))).encode()}}")?
+            assert try { let _ = save_item(boss(), item.clone())?; false } catch { Fault.Bad { message } => message.contains("italic"), _ => ? }
+            // A field without a setting keeps every format.
+            let free = create_item(boss(), "note", "Two")?
+            free.fields = std.json.Value.parse("{\"text\":${std.json.Value.Str(heading).encode()}}")?
+            let _ = save_item(boss(), free)?
+
+            // Markdown keeps what the field allows and turns the rest into plain text.
+            item.fields = std.json.Value.parse("{\"text\":{\"markdown\":\"## Hi\\n\\n**b** *i* [l](/x)\"}}")?
+            let saved = save_item(boss(), item)?
+            assert text_of(saved.fields, "text") == rt_doc(std.text.join([rt_para(rt_text("Hi")),
+                rt_para(std.text.join([rt_marked("b", "{\"type\":\"bold\"}"), rt_text(" i "), rt_marked("l", "{\"type\":\"link\",\"attrs\":{\"href\":\"/x\"}}")], ","))], ","))
+
+            // The editor offers only the allowed tools.
+            let page = get(v, "/admin/items/${saved.id}").body_text()?
+            assert page.contains("data-features=\"bold link\"") && page.contains("data-cmd=\"bold\"") && page.contains("data-link")
+            assert !page.contains("data-cmd=\"italic\"") && !page.contains("data-block") && !page.contains("insertUnorderedList")
         }
     }
 }

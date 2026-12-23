@@ -109,7 +109,7 @@ fn input(def: Field, values: std.json.Value, name: str, ch: Choices) -> kit.html
             kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Nothing chosen</option>$options</select></label>"
         },
         .Items => items_input(def, values, name, label, ch),
-        .Richtext => rich_input(name, raw, label),
+        .Richtext => rich_input(name, raw, label, rich_features(def)),
         .Media | .File => media_input(def.kind, name, raw, label, ch),
         .Group => group_input(def, values, name, label, ch),
     }
@@ -138,18 +138,31 @@ fn items_input(def: Field, values: std.json.Value, name: str, label: kit.html.Ht
         """
 }
 
-fn rich_input(name: str, raw: str, label: kit.html.Html) -> kit.html.Html {
+/// A rich-text editor whose toolbar offers only the formats in `features`.
+fn rich_input(name: str, raw: str, label: kit.html.Html, features: Vec<str>) -> kit.html.Html {
     let shown = kit.html.Html.trusted(kit.rich_text_html(raw, "").into_str())
+    let headings = kit.html.when(features.contains("heading"), kit.html"<option value=\"h2\">Heading</option><option value=\"h3\">Subheading</option>")
+    let quote = kit.html.when(features.contains("blockquote"), kit.html"<option value=\"blockquote\">Quote</option>")
+    let styles = kit.html.when(features.contains("heading") || features.contains("blockquote"),
+        kit.html"<select data-block aria-label=\"Text style\"><option value=\"p\">Paragraph</option>$headings$quote</select>")
+    let buttons: Vec<kit.html.Html> = [
+        rich_tool(features, "bold", kit.html"<button type=\"button\" data-cmd=\"bold\" title=\"Bold\"><b>B</b></button>"),
+        rich_tool(features, "italic", kit.html"<button type=\"button\" data-cmd=\"italic\" title=\"Italic\"><i>I</i></button>"),
+        rich_tool(features, "underline", kit.html"<button type=\"button\" data-cmd=\"underline\" title=\"Underline\"><u>U</u></button>"),
+        rich_tool(features, "strike", kit.html"<button type=\"button\" data-cmd=\"strikeThrough\" title=\"Strikethrough\"><s>S</s></button>"),
+        rich_tool(features, "bullet_list", kit.html"<button type=\"button\" data-cmd=\"insertUnorderedList\" title=\"Bulleted list\">${icon("list")}</button>"),
+        rich_tool(features, "ordered_list", kit.html"<button type=\"button\" data-cmd=\"insertOrderedList\" title=\"Numbered list\">${icon("numbers")}</button>"),
+        rich_tool(features, "link", kit.html"<button type=\"button\" data-link title=\"Link\">${icon("link")}</button>"),
+    ]
     kit.html"""
-        <div class="field" data-field="$name"><span>$label</span><div class="rich" data-rich>
-        <div class="rich-tools" role="toolbar">
-        <select data-block aria-label="Text style"><option value="p">Paragraph</option><option value="h2">Heading</option><option value="h3">Subheading</option><option value="blockquote">Quote</option></select>
-        <button type="button" data-cmd="bold" title="Bold"><b>B</b></button><button type="button" data-cmd="italic" title="Italic"><i>I</i></button><button type="button" data-cmd="underline" title="Underline"><u>U</u></button>
-        <button type="button" data-cmd="insertUnorderedList" title="Bulleted list">${icon("list")}</button><button type="button" data-cmd="insertOrderedList" title="Numbered list">${icon("numbers")}</button><button type="button" data-link title="Link">${icon("link")}</button></div>
+        <div class="field" data-field="$name"><span>$label</span><div class="rich" data-rich data-features="${std.text.join(features, " ")}">
+        <div class="rich-tools" role="toolbar">$styles$buttons</div>
         <div class="rich-body" contenteditable="true" role="textbox" aria-multiline="true">$shown</div>
         <textarea name="$name" hidden>$raw</textarea></div></div>
         """
 }
+
+priv fn rich_tool(features: Vec<str>, feature: str, move button: kit.html.Html) -> kit.html.Html { kit.html.when(features.contains(feature), button) }
 
 fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choices) -> kit.html.Html {
     let what = if kind == .File { "file" } else { "image" }
