@@ -213,7 +213,7 @@ pub fn change_entries(values: std.json.Value, action: str, group: str, at: Optio
     if action == "entry-add" { entries.push("{}") }
     if action == "entry-remove" && i < entries.len() { let _ = try entries.remove(i) }
     if action == "entry-up" && i > 0 && i < entries.len() { entries.swap(i, i - 1) }
-    if action == "entry-down" && i + 1 < entries.len() { entries.swap(i, i + 1) }
+    if action == "entry-down" && i < entries.len() && i + 1 < entries.len() { entries.swap(i, i + 1) }
     let next = std.json.Value.parse("[${std.text.join(entries, ",")}]") ?? std.json.Value.Null
     with_value(values, group, move next)
 }

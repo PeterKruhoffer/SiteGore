@@ -7,6 +7,9 @@ const SESSION_COOKIE: str = "sitegore_session"
 const LOGIN_FAILURES: i64 = 8
 const LOGIN_WINDOW: i64 = 600
 
+/// What an unknown username's password is compared with, so that it takes as long as a known one's.
+const NOBODY: str = "argon2id$$00000000000000000000000000000000$$0000000000000000000000000000000000000000000000000000000000000000"
+
 @derive(sql.Row)
 pub struct MemberRow { id: str, name: str, role: str, paths: str, created_at: i64 }
 
@@ -15,10 +18,10 @@ struct SessionRow { id: str, name: str, role: str, paths: str, csrf: str }
 
 pub struct Session { actor: Actor, csrf: str }
 
-/// Argon2id with OWASP's parameters: 19 MiB, two passes, one lane.
+/// Argon2id with OWASP's parameters: 19 MiB, two passes, one lane. "" when `salt` is not usable,
+/// which matches no stored password. Failing softly matters: a trap here would stop the server.
 fn hash_password(password: str, salt: str) -> str {
-    let digest = std.crypto.argon2id(password, salt, 19456, 2, 1, 32) catch { _ => [] }
-    assert digest.len() == 32
+    let digest = std.crypto.argon2id(password, salt, 19456, 2, 1, 32) catch { _ => return "" }
     std.enc.hex_str(digest)
 }
 
@@ -30,7 +33,7 @@ fn new_password(password: str) -> str needs { std.sys.Random } fails { Fault } {
 
 priv fn password_matches(stored: str, password: str) -> bool {
     let parts = std.text.split(stored, "$")
-    parts.len() == 3 && std.crypto.ct_eq(hash_password(password, parts[1]), parts[2])
+    parts.len() == 3 && parts[2].len() == 64 && std.crypto.ct_eq(hash_password(password, parts[1]), parts[2])
 }
 
 /// Signs in and returns the session token for the cookie. Unknown usernames take as long as wrong
@@ -43,8 +46,8 @@ pub fn sign_in(username: str, password: str) -> str needs { sql.Db, std.sys.Cloc
         fail .Forbidden { message: "Too many failed attempts for this username. Wait ten minutes and try again" }
     }
     let stored = sql"SELECT password FROM members WHERE id = $id".scalar_opt<str>()?
-    let ok = password_matches(stored ?? "argon2id$$00$$00", password) && stored is .Some(_)
-    if !ok || password.len() > 1024 {
+    let ok = password.len() <= 1024 && password_matches(stored ?? NOBODY, password) && stored is .Some(_)
+    if !ok {
         let at = now()
         let _ = sql"INSERT INTO login_failures(username, at) VALUES($id, $at)".exec()?
         fail .Bad { message: "The username or password is wrong" }

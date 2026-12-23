@@ -54,6 +54,25 @@ test "a post needs a session and the token of its own form" {
     }
 }
 
+test "signing in with an unknown name or an absurd password is refused like any wrong password" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let long = std.text.repeat("x", 5000)
+            for body in ["username=nobody&password=x", "username=&password=", "", "username=%FF&password=%00", "username=admin&password=$long"] {
+                let res = http.call_req(http.TestReq.post("/admin/login").body_text(body))
+                assert res.status == 401
+                assert res.header("Set-Cookie") is .None
+            }
+            assert http.call_req(http.TestReq.post("/admin/login").body_text("username=admin&password=a-long-password")).status == 303
+        }
+    }
+}
+
 test "an editor is kept to their paths and away from the system screens" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
