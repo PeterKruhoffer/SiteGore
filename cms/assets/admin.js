@@ -74,7 +74,10 @@
       if ($(".panel")) $(".panel").scrollTop = scroll;
       window.scrollTo(0, top);
       const added = $$("[data-component]").find((c) => known.size + 1 === $$("[data-component]").length && !known.has(c.dataset.component));
-      if (added) reveal(added);
+      if (added) {
+        for (const other of $$("[data-component][open]")) other.open = false;
+        reveal(added);
+      }
     } else window.scrollTo(0, 0);
     if (note) toast(note.textContent);
   };
@@ -279,7 +282,7 @@
     if (card && quietly) for (const other of $$("[data-component][open]")) if (other !== card) other.open = false;
     for (let up = place; up; up = up.parentElement) if (up.matches("details")) up.open = true;
     place.scrollIntoView({ block: box ? "center" : "start", behavior: "smooth" });
-    box?.querySelector('input:not([type="hidden"]), textarea:not([hidden]), select, [contenteditable]')?.focus({ preventScroll: true });
+    box?.querySelector('input:not([type="hidden"]), textarea:not([hidden]), select:not([data-block]), [contenteditable]')?.focus({ preventScroll: true });
   };
 
   document.addEventListener("toggle", (event) => {
