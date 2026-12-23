@@ -1,0 +1,208 @@
+/// Agents over MCP and component registration, through the real routes, against PostgreSQL.
+namespace sitegore
+
+const CMS: str = "http://localhost"
+
+/// Sends one JSON-RPC message to `/mcp` and returns the status and the parsed answer.
+fn rpc(token: str, body: str) -> (u16, std.json.Value) needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let req = http.ClientRequest.post("$CMS/mcp").with_json_body(body).with_header("Authorization", "Bearer $token")?
+    let res = http.Call.execute(req)?
+    let answer = if res.body.len() == 0 { std.json.Value.Null } else { std.json.Value.parse_bytes(res.body)? }
+    (res.status, answer)
+}
+
+/// Calls a tool and returns its text and whether it failed. A refused call (no such tool for
+/// this agent) comes back as failed with the JSON-RPC error message.
+fn tool(token: str, name: str, args: str) -> (str, bool) needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let (_, answer) = rpc(token, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")?
+    if answer.get_view("error") is .Some(e) { return (text_of(e, "message"), true) }
+    let result = answer.get_view("result") ?? std.json.Value.Null
+    let text = if result.get_view("content") is .Some(c) { if c.at_view(0) is .Some(first) { text_of(first, "text") } else { "" } } else { "" }
+    let failed = if result.get_view("isError") is .Some(f) { f.as_bool() ?? true } else { true }
+    (text, failed)
+}
+
+fn tool_names(token: str) -> Vec<str> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let (_, answer) = rpc(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")?
+    let out: Vec<str> = []
+    if answer.get_view("result") is .Some(r) {
+        if r.get_view("tools") is .Some(tools) {
+            for i in 0..tools.len() { if tools.at_view(i) is .Some(t) { out.push(text_of(t, "name")) } }
+        }
+    }
+    out
+}
+
+test "an agent acts as its member, within their paths, and never publishes" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                create_member(boss(), "eddie", "Eddie", "editor", ["/blog"], "a long password")?
+                let eddie = Actor { id: "eddie", name: "Eddie", role: .Editor, paths: ["/blog"] }
+                let about = page_at("About", "/about")?
+                let token = create_agent_token(eddie, "Claude", true, 30)?
+                let reader = create_agent_token(eddie, "Reader", false, 30)?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    let (status, hello) = rpc(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")?
+                    assert status == 200
+                    assert text_of(hello.get_view("result") ?? std.json.Value.Null, "protocolVersion") == "2025-06-18"
+                    let (accepted, _) = rpc(token, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+                    assert accepted == 202
+
+                    let names = tool_names(token)?
+                    assert names.contains("create_page") && names.contains("submit_for_review") && names.contains("get_site")
+                    assert !names.contains("save_template")
+                    assert !names.any({ n => n.contains("publish") || n.contains("delete") || n.contains("approve") })
+                    let read_names = tool_names(reader)?
+                    assert read_names.contains("get_page")
+                    assert !read_names.contains("create_page") && !read_names.contains("save_page")
+
+                    // It sees and reaches only its member's paths.
+                    let (site, _) = tool(token, "get_site", "{}")?
+                    assert !site.contains("/about")
+                    let (_, outside) = tool(token, "get_page", "{\"id\":\"${about.id}\"}")?
+                    assert outside
+                    let (_, create_outside) = tool(token, "create_page", "{\"title\":\"X\",\"path\":\"/x\",\"template_id\":\"standard\"}")?
+                    assert create_outside
+                    let (made, failed) = tool(token, "create_page", "{\"title\":\"Post\",\"path\":\"/blog/post\",\"template_id\":\"standard\"}")?
+                    assert !failed
+                    let id = text_of(std.json.Value.parse(made)?, "id")
+                    assert load_page(boss(), id)?.updated_by_eddie()?
+
+                    // Saves carry the revision they read.
+                    let (_, stale) = tool(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":5,\"fields\":{\"nav_title\":\"Hi\"}}")?
+                    assert stale
+                    let (saved, bad) = tool(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":1,\"title\":\"Post, edited\",\"fields\":{\"nav_title\":\"Hi\",\"order\":3}}")?
+                    assert !bad
+                    let after = load_page(boss(), id)?
+                    assert after.title == "Post, edited" && after.revision == 2
+                    assert text_of(after.fields, "nav_title") == "Hi"
+                    let (_, emptied) = tool(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":2,\"fields\":{\"nav_title\":null}}")?
+                    assert !emptied
+                    let cleared = load_page(boss(), id)?
+                    assert cleared.fields.get_view("nav_title") is .None
+                    assert cleared.fields.get_view("order") is .Some(_)
+                    assert saved.contains("Post, edited")
+
+                    // Moving the page out of its paths through save_page is refused and changes nothing.
+                    let moved = load_page(boss(), id)?
+                    moved.slug = "/elsewhere"
+                    let (_, escape) = tool(token, "save_page", "{\"page\":${std.json.encode<Page>(moved)}}")?
+                    assert escape
+                    assert load_page(boss(), id)?.slug == "/blog/post"
+
+                    // Submitting asks a person; nothing goes live.
+                    let (_, submit_failed) = tool(token, "submit_for_review", "{\"page_id\":\"$id\",\"revision\":3}")?
+                    assert !submit_failed
+                    let .Some(review) = review_of(id)? else { assert false; return }
+                    assert review.status == "submitted"
+                    assert live_content("/blog/post")? is .None
+                    let (_, publish) = tool(token, "publish_page", "{\"page_id\":\"$id\",\"revision\":3}")?
+                    assert publish
+                    let (_, structure) = tool(token, "save_template", "{\"definition\":{\"id\":\"x\",\"name\":\"X\"}}")?
+                    assert structure
+                    let (_, read_only) = tool(reader, "set_fields", "{\"page_id\":\"$id\",\"revision\":3,\"fields\":{}}")?
+                    assert read_only
+                    assert load_page(boss(), id)?.revision == 3
+
+                    // Grants are read on every call, so taking a path away takes it from the agent too.
+                    update_member(boss(), "eddie", "Eddie", "editor", ["/news"])?
+                    let (_, revoked) = tool(token, "get_page", "{\"id\":\"$id\"}")?
+                    assert revoked
+
+                    // No token, a foreign page, and a changed password are all refused.
+                    let (no_token, _) = rpc("", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")?
+                    assert no_token == 401
+                    let foreign = http.ClientRequest.post("$CMS/mcp").with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}").with_header("Authorization", "Bearer $token")?.with_header("Origin", "https://evil.example")?
+                    assert http.Call.execute(foreign)?.status == 403
+                    let _ = change_password(eddie, "a long password", "another long password")?
+                    let (gone, _) = rpc(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")?
+                    assert gone == 401
+                }
+            }
+        }
+    }
+}
+
+fn Page.updated_by_eddie(p: Page) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT updated_by FROM pages WHERE id = ${p.id}".scalar<str>()? == "eddie"
+}
+
+test "an administrator's agent may change structure, and a refused change rolls back" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                let token = create_agent_token(boss(), "Claude", true, 30)?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    assert tool_names(token)?.contains("save_template")
+                    let (_, failed) = tool(token, "save_component_type", "{\"definition\":{\"id\":\"quote\",\"name\":\"Quote\",\"fields\":[{\"name\":\"text\",\"label\":\"Text\",\"kind\":\"textarea\",\"required\":true}]}}")?
+                    assert !failed
+                    assert known()?.component_type("quote") is .Some(_)
+                    // Removing a field kind the home page uses would break its draft.
+                    let (_, breaks) = tool(token, "save_component_type", "{\"definition\":{\"id\":\"hero\",\"name\":\"Hero\",\"fields\":[{\"name\":\"title\",\"label\":\"Title\",\"kind\":\"number\"}]}}")?
+                    assert breaks
+                    let .Some(hero) = known()?.component_type("hero") else { assert false; return }
+                    assert hero.fields.len() > 1
+                    let (search, _) = tool(token, "search", "{\"query\":\"build your site\"}")?
+                    assert search.contains("\"/\"")
+                }
+                assert list_agents(boss())?.len() == 1
+                revoke_agent(boss(), list_agents(boss())?[0].id)?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    let (gone, _) = rpc(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")?
+                    assert gone == 401
+                }
+            }
+        }
+    }
+}
+
+test "a site registers its component types with a key that can do nothing else" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let register = create_key(boss(), "Shop", "components")?
+                let content = create_key(boss(), "Site", "content")?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    let promo = "{\"id\":\"shop-promo\",\"name\":\"Promotion\",\"renderer\":\"external\",\"fields\":[{\"name\":\"headline\",\"label\":\"Headline\",\"kind\":\"text\",\"required\":true}]}"
+                    assert put_type(register, "shop-promo", promo)? == 201
+                    assert put_type(register, "shop-promo", promo)? == 200
+                    assert known()?.component_type("shop-promo") is .Some(_)
+                    assert put_type(content, "shop-promo", promo)? == 401
+                    assert put_type(register, "other-id", promo)? == 400
+                    assert put_type(register, "hero", "{\"id\":\"hero\",\"name\":\"Hero\",\"renderer\":\"external\",\"fields\":[{\"name\":\"t\",\"label\":\"T\",\"kind\":\"text\"}]}")? == 409
+                    assert put_type(register, "x", "{\"id\":\"x\",\"name\":\"X\",\"renderer\":\"hero\",\"fields\":[{\"name\":\"t\",\"label\":\"T\",\"kind\":\"text\"}]}")? == 400
+                    let read = http.ClientRequest.get("$CMS/api/headless/pages").with_header("Authorization", "Bearer $register")?
+                    assert http.Call.execute(read)?.status == 401
+                    let ok = http.ClientRequest.get("$CMS/api/headless/pages").with_header("Authorization", "Bearer $content")?
+                    assert http.Call.execute(ok)?.status == 200
+                }
+            }
+        }
+    }
+}
+
+fn put_type(key: str, id: str, body: str) -> u16 needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.put("$CMS/api/headless/component-types/$id").with_json_body(body).with_header("Authorization", "Bearer $key")?
+    http.Call.execute(req)?.status
+}

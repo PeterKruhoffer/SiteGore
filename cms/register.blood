@@ -1,0 +1,32 @@
+/// `PUT /api/headless/component-types/{id}`: a site registers the component types it renders,
+/// with a key that may do only that. BaddieCore's contract: external renderers only, 201 on
+/// create, 200 on update, and a change that breaks a draft is refused and changes nothing.
+namespace sitegore
+
+pub fn register_component_type(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let .Some(name) = key_name(req, "components")? else {
+        return api_error(401, "send a key that registers component types as Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer")
+    }
+    let id = req.param(0) ?? ""
+    let body = std.bytes.to_str(req.body_bytes()) ?? ""
+    let def = std.json.decode<ComponentType>(body) catch { bad => return api_error(400, "the body is not a component type: ${bad.format()}") }
+    if def.id != id { return api_error(400, "the body's id must be $id") }
+    if def.renderer != "external" { return api_error(400, "registered component types use renderer \"external\"") }
+    let tx = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
+    let created = provide { sql.InTx(tx) } {
+        lock()?
+        let existing = known()?.component_type(id)
+        if existing is .Some(old) {
+            if old.renderer != "external" { fail .Conflict { message: "$id is drawn by the CMS's own renderer and cannot be replaced" } }
+        }
+        // The key acts as an administrator for this one change, and is named in nothing else.
+        save_component_type(Actor { id: "key:$name", name, role: .Admin, paths: [] }, def)?
+        existing is .None
+    }
+    sql.Db.commit(tx)?
+    done = true
+    settle()
+    http.Response.json<ComponentType>(if created { 201 } else { 200 }, def)
+}

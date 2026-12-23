@@ -1,0 +1,149 @@
+/// The Model Context Protocol at `/mcp`: one JSON-RPC message per POST, answered with one JSON
+/// object. Stateless, tools only. Each tool runs the same core function as the admin, as the
+/// agent's member, and every tool that writes runs in one transaction under the lock.
+namespace sitegore
+
+const MCP_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// Tools that change drafts; a read-only agent never sees them.
+const WRITE_TOOLS: [str; 9] = ["create_page", "save_page", "set_fields", "submit_for_review", "create_item", "save_item", "save_component_type", "save_template", "save_item_type"]
+/// Tools that change structure, for administrators only.
+const ADMIN_TOOLS: [str; 3] = ["save_component_type", "save_template", "save_item_type"]
+
+const INSTRUCTIONS: str = "SiteGore is a headless CMS. Pages live at paths such as /news/launch and are built from a template's page fields plus components placed in the template's regions. Shared items are content that pages and other items refer to by ID. You work on drafts as one member, within their paths: read with get_site, get_page, get_schema and search, change with create_page, set_fields or save_page, then submit_for_review. A person approves everything that goes live; no tool publishes, unpublishes or deletes. Every save carries the revision you read; when someone saved in between, read again and redo your change."
+
+const TOOLS: str = r#"[
+{"name":"get_site","description":"Who you act as, what you may do, the templates, and every page you may edit with its path, revision and whether it is live or in review. Start here.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
+{"name":"get_page","description":"One page draft in full: title, path, aliases, template, page fields, components with their fields, SEO and revision, plus what is live, a pending review or schedule, and what still blocks publishing. Give id or path.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string","description":"Such as /news/launch"}}},"annotations":{"readOnlyHint":true}},
+{"name":"search","description":"Finds page drafts you may edit, and shared items, whose title, path, name or field text contains the words.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["query"]},"annotations":{"readOnlyHint":true}},
+{"name":"get_schema","description":"The component types, templates and shared item types: their fields with kinds, which are required, select options, and which components each template region allows. Read it before writing field values.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
+{"name":"list_media","description":"Images and PDFs in the library with ID, filename, type and alt text. Media and file fields hold these IDs. You cannot upload.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
+{"name":"get_history","description":"A page's publications, reviews and schedules, newest first.","inputSchema":{"type":"object","properties":{"page_id":{"type":"string"}},"required":["page_id"]},"annotations":{"readOnlyHint":true}},
+{"name":"list_items","description":"Shared items, optionally of one type, with revision and whether they are live.","inputSchema":{"type":"object","properties":{"type_id":{"type":"string"}}},"annotations":{"readOnlyHint":true}},
+{"name":"get_item","description":"One shared item's draft with its fields and revision.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":true}},
+{"name":"preview_link","description":"A link that shows the page draft as the site will render it, valid for one hour. Share it with a person who should look before approving.","inputSchema":{"type":"object","properties":{"page_id":{"type":"string"}},"required":["page_id"]},"annotations":{"readOnlyHint":true}},
+{"name":"create_page","description":"Creates an empty page draft at a path you may edit, with a template from get_schema. Returns the page with revision 1.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"path":{"type":"string","description":"Such as /news/launch; lowercase letters, digits, hyphens"},"template_id":{"type":"string"}},"required":["title","path","template_id"]}},
+{"name":"set_fields","description":"Changes some field values of a page draft and keeps the rest: the page's own fields, or one component's with component_id. A null value empties the field. Also sets title when given. Needs the revision you read.","inputSchema":{"type":"object","properties":{"page_id":{"type":"string"},"revision":{"type":"integer"},"component_id":{"type":"string"},"title":{"type":"string"},"fields":{"type":"object"}},"required":["page_id","revision"]}},
+{"name":"save_page","description":"Replaces a page draft with the page object you send, as get_page returned it with your changes: add, remove or reorder components, change path, aliases or SEO. Changing the path moves the pages below it too. Needs the revision you read.","inputSchema":{"type":"object","properties":{"page":{"type":"object"}},"required":["page"]}},
+{"name":"submit_for_review","description":"Asks a reviewer to publish the saved draft at this revision, optionally at a time and with an expiry, both Unix seconds. Nothing goes live until a person approves.","inputSchema":{"type":"object","properties":{"page_id":{"type":"string"},"revision":{"type":"integer"},"publish_at":{"type":"integer"},"unpublish_at":{"type":"integer"}},"required":["page_id","revision"]}},
+{"name":"create_item","description":"Creates a shared item draft of a type from get_schema.","inputSchema":{"type":"object","properties":{"type_id":{"type":"string"},"name":{"type":"string"}},"required":["type_id","name"]}},
+{"name":"save_item","description":"Replaces a shared item draft with the item you send, as get_item returned it with your changes. Needs the revision you read. A reviewer publishes it.","inputSchema":{"type":"object","properties":{"item":{"type":"object"}},"required":["item"]}},
+{"name":"save_component_type","description":"Creates or replaces a component type: {id, name, description, renderer, fields}. Refused when it would break an existing draft.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}},
+{"name":"save_template","description":"Creates or replaces a template: {id, name, description, regions: [{name, allowed_component_types, max_components}], fields}. Refused when it would break an existing draft.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}},
+{"name":"save_item_type","description":"Creates or replaces a shared item type: {id, name, description, fields}. Refused when it would break an existing item.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}}
+]"#
+
+/// Answers `/mcp`.
+pub fn mcp(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if req.method() != .Post { return http.Response.text(405, "Send MCP messages with POST").with_header("Allow", "POST") }
+    if !same_origin(req) { return api_error(403, "requests from web pages on other sites are refused") }
+    let .Some(agent) = agent_of(req)? else {
+        return api_error(401, "send a SiteGore agent token as Authorization: Bearer <token>")
+            .with_header("WWW-Authenticate", "Bearer resource_metadata=\"${origin_of(req)}/.well-known/oauth-protected-resource\"")
+    }
+    let msg = std.json.Value.parse_bytes(req.body_bytes()) catch { _ => return rpc_error("null", -32700, "The body is not JSON") }
+    if !msg.is_object() { return rpc_error("null", -32600, "Send one JSON-RPC message per request") }
+    let .Some(id_value) = msg.get_view("id") else { return http.Response.empty(202) }
+    let id = id_value.encode()
+    let method = text_of(msg, "method")
+    let params = msg.get_view("params") ?? std.json.Value.Null
+    if method == "initialize" {
+        let asked = text_of(params, "protocolVersion")
+        let version = if one_of(MCP_VERSIONS, asked) { asked } else { MCP_VERSIONS[0].clone() }
+        let result = std.json.object()
+        result.push("protocolVersion", std.json.Value.Str(version))
+        result.push("capabilities", std.json.Value.parse("{\"tools\":{\"listChanged\":false}}") ?? std.json.Value.Null)
+        result.push("serverInfo", std.json.Value.parse("{\"name\":\"SiteGore\",\"version\":\"0.1.0\"}") ?? std.json.Value.Null)
+        result.push("instructions", std.json.Value.Str(INSTRUCTIONS))
+        return rpc_result(id, result.finish().encode())
+    }
+    if method == "ping" { return rpc_result(id, "{}") }
+    if method == "tools/list" { return rpc_result(id, "{\"tools\":${tool_list(agent)}}") }
+    if method == "tools/call" {
+        let name = text_of(params, "name")
+        if !may_use(agent, name) { return rpc_error(id, -32602, "Unknown tool: $name") }
+        let args = params.get_view("arguments") ?? std.json.Value.Null
+        let (text, failed) = try {
+            let out = if one_of(WRITE_TOOLS, name) { locked_tool(agent, name, args)? } else { read_tool(agent, name, args)? }
+            (out, false)
+        } catch {
+            Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } => (message, true),
+            Fault.Missing => ("Not found. It may have been deleted, or the ID is wrong", true),
+            _ => ?,
+        }
+        let content = std.json.Value.Str(text).encode()
+        return rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$content}],\"isError\":$failed}")
+    }
+    rpc_error(id, -32601, "Unknown method: $method")
+}
+
+priv fn rpc_result(id: str, result: str) -> http.Response {
+    http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}").with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> http.Response {
+    let text = std.json.Value.Str(message.clone()).encode()
+    http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$text}}").with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+/// The address this server answers at, as the request names it.
+pub fn origin_of(req: http.Request) -> str {
+    let host = req.header("host") ?? "localhost"
+    "${if is_secure(req) { "https" } else { "http" }}://$host"
+}
+
+/// A browser sends Origin; a page on another site must not drive the agent's token.
+priv fn same_origin(req: http.Request) -> bool {
+    let .Some(origin) = req.header("origin") else { return true }
+    let host = req.header("host") ?? ""
+    origin == "http://$host" || origin == "https://$host"
+}
+
+priv fn may_use(agent: Agent, name: str) -> bool {
+    if !TOOLS.contains("\"name\":\"$name\"") { return false }
+    if one_of(WRITE_TOOLS, name) && !agent.write { return false }
+    if one_of(ADMIN_TOOLS, name) && !agent.actor.is_admin() { return false }
+    true
+}
+
+/// The tools this agent may call, as a JSON array.
+priv fn tool_list(agent: Agent) -> str {
+    let all = std.json.Value.parse(TOOLS) ?? std.json.Value.Null
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let .Some(tool) = all.at_view(i) else { continue }
+        if may_use(agent, text_of(tool, "name")) { out.push(tool.encode()) }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn locked_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let id = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
+    let out = provide { sql.InTx(id) } {
+        lock()?
+        write_tool(agent.actor, name, args)?
+    }
+    sql.Db.commit(id)?
+    done = true
+    settle()
+    out
+}
+
+priv fn arg(args: std.json.Value, name: str) -> str { text_of(args, name) }
+
+priv fn arg_time(args: std.json.Value, name: str) -> Option<i64> {
+    if args.get_view(name) is .Some(v) { v.as_i64() } else { .None }
+}
+
+priv fn arg_revision(args: std.json.Value) -> i64 fails { Fault } {
+    let .Some(r) = arg_time(args, "revision") else { fail .Bad { message: "Send the revision you read" } }
+    r
+}
+
+/// `args[name]` as `T`, with what is wrong with it in words.
+priv fn arg_as<T: std.Json>(args: std.json.Value, name: str) -> T fails { Fault } {
+    let .Some(v) = args.get_view(name) else { fail .Bad { message: "Send $name" } }
+    std.json.decode<T>(v.encode()) catch { bad => fail .Bad { message: "$name is not valid: ${bad.format()}" } }
+}

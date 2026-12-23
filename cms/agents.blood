@@ -1,0 +1,66 @@
+/// Agents: programs that act as one member through MCP. A member makes a personal token in the
+/// admin, or signs an app in through OAuth; either way the agent gets that member's current role
+/// and paths on every call, and only drafts and reviews when it may write.
+namespace sitegore
+
+/// How long a personal token lasts at most, and an OAuth sign-in.
+pub const AGENT_MAX_DAYS: i64 = 90
+pub const SIGN_IN_DAYS: i64 = 30
+
+@derive(sql.Row)
+pub struct AgentRow { id: str, member_id: str, name: str, kind: str, can_write: bool, created_at: i64, expires_at: i64, last_used_at: Option<i64> }
+
+/// The member an agent acts as, as they are now, and whether it may change drafts.
+pub struct Agent { actor: Actor, write: bool }
+
+@derive(sql.Row)
+priv struct AgentMember { id: str, name: str, role: str, paths: str, can_write: bool, token_id: str, last_used_at: Option<i64> }
+
+/// Makes a personal token for the actor and returns it. It is never shown again.
+pub fn create_agent_token(actor: Actor, name: str, write: bool, days: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if name.trim().len() == 0 || name.trim().len() > 100 { fail .Bad { message: "Name the agent or script, in up to 100 characters" } }
+    if days < 1 || days > AGENT_MAX_DAYS { fail .Bad { message: "A token lasts from 1 to $AGENT_MAX_DAYS days" } }
+    store_agent_token(actor.id, name.trim(), "token", write, days)?
+}
+
+fn store_agent_token(member_id: str, name: str, kind: str, write: bool, days: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let token = "sga_${random_hex(32)}"
+    let t = now()
+    let _ = sql"""
+        INSERT INTO agent_tokens(hash, id, member_id, name, kind, can_write, created_at, expires_at)
+        VALUES(${sha256_hex(token)}, ${random_hex(8)}, $member_id, $name, $kind, $write, $t, ${t + days * 24 * 3600})
+        """.exec()?
+    token
+}
+
+/// The actor's own agents; an administrator sees everyone's.
+pub fn list_agents(actor: Actor) -> Vec<AgentRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let t = now()
+    let all = actor.is_admin()
+    sql"""
+        SELECT id, member_id, name, kind, can_write, created_at, expires_at, last_used_at FROM agent_tokens
+        WHERE expires_at > $t AND ($all OR member_id = ${actor.id}) ORDER BY created_at DESC
+        """.query_as<AgentRow>()?
+}
+
+/// Disconnects one agent: the actor's own, or anyone's for an administrator.
+pub fn revoke_agent(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let all = actor.is_admin()
+    if sql"DELETE FROM agent_tokens WHERE id = $id AND ($all OR member_id = ${actor.id})".exec()? == 0 { fail .Missing }
+}
+
+/// The agent a request's bearer token belongs to, with its member's role and paths as they are now.
+pub fn agent_of(req: http.Request) -> Option<Agent> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(token) = req.bearer() else { return .None }
+    if !token.starts_with("sga_") { return .None }
+    let t = now()
+    let .Some(row) = sql"""
+        SELECT m.id, m.name, m.role, m.paths, a.can_write, a.id AS token_id, a.last_used_at FROM agent_tokens a JOIN members m ON m.id = a.member_id
+        WHERE a.hash = ${sha256_hex(token)} AND a.expires_at > $t
+        """.query_opt<AgentMember>()? else { return .None }
+    if (row.last_used_at ?? 0) < t - 60 {
+        let _ = sql"UPDATE agent_tokens SET last_used_at = $t WHERE id = ${row.token_id}".exec()?
+    }
+    let paths = std.json.decode<Vec<str>>(row.paths) ?? []
+    .Some(Agent { actor: Actor { id: row.id.clone(), name: row.name.clone(), role: Role.parse(row.role), paths }, write: row.can_write })
+}
