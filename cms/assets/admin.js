@@ -121,6 +121,7 @@
 
   let dirty = false;
   let stuck = false; // a save was refused; typing again tries once more
+  let quietSave = false; // the latest change was typed on the page itself; typing in the form clears it
   let running = null;
   let timer;
 
@@ -191,7 +192,8 @@
     }
     const wrong = new Set(saved.problems.map((p) => p.at));
     for (const c of $$("[data-component]", form)) $(".dot", c).hidden = !wrong.has(c.dataset.component);
-    reloadPreview();
+    // Text typed on the page is already there; drawing the page again would move it under the cursor.
+    if (!quietSave) reloadPreview();
   };
 
   const isContent = (target) => target.closest("[data-autosave]") && !target.closest("dialog, .banner, fieldset.box, [data-add-item], .rich-tools") && target.type !== "file";
@@ -209,6 +211,7 @@
     if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
     if (target.matches("[data-filter]")) filter(target);
     if (target.matches(".rich-body")) writeRich(target);
+    if (event.isTrusted) quietSave = false;
     const card = target.closest("[data-component]");
     if (card && target.name === `c.${card.dataset.component}.title`) $(".excerpt", card).textContent = target.value;
     touched(target);
@@ -251,12 +254,104 @@
   };
 
   window.addEventListener("message", (event) => {
+    // A preview loading behind the current one is a frame too: it asks for the model before it shows.
+    const from = $$(".canvas-frame iframe").find((f) => f.contentWindow === event.source);
+    if (!event.data?.sitegore || !from || event.origin !== new URL(from.src).origin) return;
     const now = frame();
-    if (!event.data?.sitegore || event.source !== now?.contentWindow || event.origin !== new URL(now.src).origin) return;
-    if (event.data.type === "scrolled") previewY = event.data.y;
-    if (event.data.type === "ready") tell(now, { type: "scroll", y: previewY });
-    if (event.data.type === "select") goTo(event.data.component, event.data.field, true);
+    const { type } = event.data;
+    if (type === "ready") {
+      if (from === now) tell(from, { type: "scroll", y: previewY });
+      tell(from, { type: "model", ...pageModel() });
+      const open = $$("[data-component][open]").at(-1);
+      tell(from, { type: "highlight", component: open?.dataset.component ?? "", scroll: false });
+    }
+    if (from !== now) return;
+    if (type === "scrolled") previewY = event.data.y;
+    if (type === "select") goTo(event.data.component, event.data.field, true, event.data.inPage);
+    if (type === "edit") editFromPage(event.data);
+    if (type === "paste") tell(now, { type: "insert", html: cleanHtml(event.data.html, event.data.text) });
+    if (type === "act") actFromPage(event.data.action, event.data.component);
   });
+
+  // ---- Editing on the page ----
+
+  /** The form's box for a field the page marks: `title`, `intro`, or `cards/0/title` in a component. */
+  const fieldBox = (component, field) => {
+    const find = (n) => document.querySelector(`#editor [data-field="${CSS.escape(n)}"]`);
+    return component ? find(`c.${component}.${field.replaceAll("/", ".")}`) : find(`f.${field.replaceAll("/", ".")}`) ?? find(field);
+  };
+
+  /** What the page may edit in place, and what its component tools may do. */
+  const pageModel = () => {
+    const fields = {};
+    for (const box of $$("#editor [data-field]")) {
+      const kind = $(".rich-body", box) ? "rich" : $(":scope > textarea", box) ? "textarea" : $(":scope > input:not([type]):not([list])", box) ? "text" : "";
+      if (!kind) continue;
+      const own = /^c\.([^.]+)\.(.+)$/.exec(box.dataset.field);
+      const [id, path] = own ? [own[1], own[2]] : ["", box.dataset.field.replace(/^f\./, "")];
+      fields[`${id} ${path.replaceAll(".", "/")}`] = kind;
+    }
+    const parts = {};
+    for (const card of $$("#editor [data-component]")) {
+      const node = card.closest("[data-node]") ?? card;
+      parts[card.dataset.component] = {
+        name: $("summary b", card).textContent, up: !!node.previousElementSibling, down: !!node.nextElementSibling,
+        parent: node.parentElement.closest("[data-node]")?.dataset.node ?? "",
+        add: !!$(":scope > .add-menu", node.parentElement.closest("[data-region]")),
+      };
+    }
+    return { fields, parts };
+  };
+
+  /** HTML from the page or the clipboard as the form's rich text keeps it, with library links made relative. */
+  const cleanBlocks = (html) => {
+    const doc = parse(html);
+    for (const a of $$("a[href]", doc)) {
+      const href = a.getAttribute("href");
+      if (href.startsWith(`${location.origin}/media/`)) a.setAttribute("href", href.slice(location.origin.length));
+    }
+    return blocksOf(doc.body, false);
+  };
+  const cleanHtml = (html, text) => {
+    if (!html) return el("div", { textContent: text ?? "" }).innerHTML.replace(/\n/g, "<br>");
+    const box = el("div", {}, ...cleanBlocks(html).map(nodeOf));
+    return box.children.length === 1 && box.firstChild.tagName === "P" ? box.firstChild.innerHTML : box.innerHTML;
+  };
+
+  const editFromPage = ({ component, field, value }) => {
+    const box = fieldBox(component, field);
+    if (!box) return;
+    quietSave = true;
+    const body = $(".rich-body", box);
+    const control = body ?? $(":scope > input, :scope > textarea", box);
+    if (body) body.replaceChildren(...cleanBlocks(value).map(nodeOf));
+    else control.value = value;
+    control.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  /** A component tool pressed on the page: the same as its button in the form. */
+  const actFromPage = async (action, component) => {
+    const form = $("[data-autosave]");
+    if (!form) return;
+    if (action === "undo") { const undo = $("[data-undo]", form); return undo && !undo.disabled && submit(form, undo); }
+    if (action === "parent") return goTo(component);
+    if (action !== "add") {
+      const button = $(`button[name="do"][value="${CSS.escape(`${action}:${component}`)}"]`, form);
+      return button && submit(form, button);
+    }
+    const node = document.getElementById(`c-${component}`)?.closest("[data-node]");
+    const choices = $$(":scope > .add-menu .add-list button", node?.parentElement.closest("[data-region]") ?? document.createElement("div"));
+    if (!choices.length) return toast("Nothing more fits here.", true);
+    const list = el("div", { className: "add-list" }, ...choices.map((choice) => {
+      const parts = choice.value.split(":");
+      if (parts.length === 3) parts.push("");
+      return el("button", { value: [...parts, component].join(":"), innerHTML: choice.innerHTML });
+    }));
+    const form2 = el("form", { method: "dialog" }, el("h2", { textContent: "Add below" }), list,
+      el("div", { className: "row" }, el("button", { value: "", className: "quiet", textContent: "Cancel" })));
+    const value = await modal(form2, "ask");
+    if (value) submit(form, el("button", { name: "do", value }));
+  };
 
   // ---- Finding the place to edit ----
 
@@ -273,18 +368,17 @@
     component.scrollIntoView({ block: "start", behavior: "smooth" });
   };
 
-  const goTo = (component, field, quietly) => {
+  /** Opens a component or field in the form. `fromPage` keeps the caret and the phone's view on the page. */
+  const goTo = (component, field, quietly, fromPage) => {
     const card = component && document.getElementById(`c-${component}`);
-    const name = component ? `c.${component}.${field}` : `f.${field}`;
-    const find = (n) => document.querySelector(`[data-field="${CSS.escape(n)}"]`);
-    const box = field ? find(name) ?? (component ? null : find(field)) : null;
+    const box = field ? fieldBox(component, field) : null;
     const place = box ?? card;
     if (!place) return;
-    showTab(place.closest("[data-pane]")?.dataset.pane ?? "content");
+    if (!fromPage || $("#editor")?.dataset.view !== "preview") showTab(place.closest("[data-pane]")?.dataset.pane ?? "content");
     if (card && quietly) for (const other of $$("[data-component][open]")) if (other !== card) other.open = false;
     for (let up = place; up; up = up.parentElement) if (up.matches("details")) up.open = true;
     place.scrollIntoView({ block: box ? "center" : "start", behavior: "smooth" });
-    box?.querySelector('input:not([type="hidden"]), textarea:not([hidden]), select:not([data-block]), [contenteditable]')?.focus({ preventScroll: true });
+    if (!fromPage) box?.querySelector('input:not([type="hidden"]), textarea:not([hidden]), select:not([data-block]), [contenteditable]')?.focus({ preventScroll: true });
   };
 
   document.addEventListener("toggle", (event) => {
@@ -606,6 +700,7 @@
 
   document.addEventListener("change", async (event) => {
     const { target } = event;
+    if (event.isTrusted) quietSave = false;
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
     if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
     if (target.matches("[data-refresh]")) return submit(target.form, el("button", { name: "do", value: "refresh" }));
