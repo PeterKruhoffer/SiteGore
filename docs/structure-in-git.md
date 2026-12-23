@@ -11,12 +11,47 @@ sitegore push structure --dry-run    # check the file changes, then roll back
 sitegore push structure              # file changes → this CMS
 ```
 
-The commands work directly on the database in `DATABASE_URL`, like `sitegore reset-admin`. The CMS must have started once on that database, and it can keep running: a push takes effect on the next request. With Compose, run them in a one-off container that writes into the repository as you:
+The commands talk to the CMS over HTTPS, so they work the same from your computer, Compose, Railway and CI, and nobody opens the database. They read two variables:
+
+- `SITEGORE_URL`, the CMS's address, such as `https://cms.example.com`. Plain `http://` works only to this machine, such as `http://localhost:3000`, or to a host name without a dot, such as `http://cms:3000` in Compose; anywhere else it would send the key unencrypted. The certificate must verify, and the commands do not follow redirects, so the key goes to no other address.
+- `SITEGORE_STRUCTURE_KEY`, a structure key. An administrator makes one under **Connected site** with **Only keep structure in Git**. It does not expire and is deleted there. It reaches only these commands, not pages, shared content, media or members. The commands never take it as an argument and never print it.
+
+```sh
+export SITEGORE_URL=https://cms.example.com
+read -rs SITEGORE_STRUCTURE_KEY && export SITEGORE_STRUCTURE_KEY
+sitegore pull structure
+```
+
+The CMS also accepts the key in its own `SITEGORE_STRUCTURE_KEY`, at least 24 characters, which suits a CI job that starts a fresh installation. Unset it and restart the CMS, and that key stops working.
+
+With Docker and no Linux binary, as on a Mac, build the image from this repository once and run the commands in it:
+
+```sh
+docker build -t sitegore .
+docker run --rm -e SITEGORE_URL -e SITEGORE_STRUCTURE_KEY --user "$(id -u):$(id -g)" \
+  --volume "$PWD/structure:/structure" sitegore sitegore pull /structure
+```
+
+For the CMS in Compose, set `SITEGORE_STRUCTURE_KEY` in `.env`, which gives the CMS the key and the commands the same one, and run them in a one-off container:
 
 ```sh
 mkdir -p structure
-docker compose run --rm --no-deps --user "$(id -u):$(id -g)" \
+docker compose run --rm --no-deps --user "$(id -u):$(id -g)" -e SITEGORE_URL=http://cms:3000 \
   --volume "$PWD/structure:/structure" cms sitegore pull /structure
+```
+
+A GitHub Actions job that pushes the repository's structure, with the key as a secret:
+
+```yaml
+  structure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t sitegore .
+      - run: docker run --rm -e SITEGORE_URL -e SITEGORE_STRUCTURE_KEY --volume "$PWD/structure:/structure" sitegore sitegore push /structure
+        env:
+          SITEGORE_URL: https://cms.example.com
+          SITEGORE_STRUCTURE_KEY: ${{ secrets.SITEGORE_STRUCTURE_KEY }}
 ```
 
 ## Each side's changes travel, and only those
@@ -35,10 +70,10 @@ The installation keeps one record and does not know about branches. Switching to
 
 ## Push is all or nothing
 
-`push` applies every change in one transaction, under the same lock as the admin. Changed definitions are stored first, so two that refer to each other can arrive together. Then each one goes through the admin's own save, which checks it and every draft against it. A deletion goes through the admin's delete, which refuses a definition that a page, shared content or another remaining definition still uses. If anything fails, nothing changes, and the message names the file. Published pages keep their own copies, so a push never changes the live site.
+The CMS applies a push in one transaction, under the same lock as the admin. Changed definitions are stored first, so two that refer to each other can arrive together. Then each one goes through the admin's own save, which checks it and every draft against it. A deletion goes through the admin's delete, which refuses a definition that a page, shared content or another remaining definition still uses. If anything fails, nothing changes, and the message names the file. Published pages keep their own copies, so a push never changes the live site.
 
-`pull` replaces each file whole. If it is interrupted, some files are new and some old; run it again. `push` refuses a folder that holds a temporary file an interrupted pull left, until `pull` removes it.
+If the connection breaks during a push, the push applied completely or not at all; `status` shows which. `pull` replaces each file whole. If it is interrupted, some files are new and some old; run it again. `push` refuses a folder that holds a temporary file an interrupted pull left, until `pull` removes it.
 
 ## Files stay inside the folder
 
-File names come from IDs, which may only use letters, digits, hyphens and underscores. The commands refuse a definition whose ID breaks that rule, a file whose ID differs from its name, and a definition folder that is a link. `push` refuses any other file inside the definition folders, such as a link or `notes.txt`. Links are never followed when reading, and when a pull writes a file it replaces a link in its place instead of writing through it.
+File names come from IDs, which may only use letters, digits, hyphens and underscores. The CMS checks every file it is sent again. The commands refuse a definition whose ID breaks that rule, a file whose ID differs from its name, and a definition folder that is a link. `push` refuses any other file inside the definition folders, such as a link or `notes.txt`. Links are never followed when reading, and when a pull writes a file it replaces a link in its place instead of writing through it.

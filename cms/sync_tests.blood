@@ -1,4 +1,5 @@
-/// `sitegore pull` and `push` against a scratch schema and a folder of their own.
+/// `sitegore pull` and `push` against a scratch schema and a folder of their own, with the CMS in
+/// the same process instead of across HTTP.
 namespace sitegore
 
 fn description_of(id: str) -> str needs { sql.Db } fails { sql.Error, Fault } { (known()?.template(id) ?? fail Fault.Missing).description.clone() }
@@ -7,7 +8,7 @@ test "a change on one side travels, deletions too, and a change on both stops bo
     provide { std.sys.Host } {
         let pool = scratch_pool()?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), StructureCms.Direct } {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed()?
@@ -61,5 +62,16 @@ test "a change on one side travels, deletions too, and a change on both stops bo
             assert description_of("standard")? == "From Git"
             assert known()?.item_type("extra") is .None
         }
+    }
+}
+
+test "the structure key goes over plain HTTP only to this machine or a host name without a dot" {
+    assert structure_base("https://cms.example.com/")? == "https://cms.example.com"
+    assert structure_base("http://localhost:3000")? == "http://localhost:3000"
+    assert structure_base("http://127.0.0.1:3000")? == "http://127.0.0.1:3000"
+    assert structure_base("http://[::1]:3000")? == "http://[::1]:3000"
+    assert structure_base("http://cms:3000")? == "http://cms:3000"
+    for bad in ["http://cms.example.com", "http://10.0.0.5:3000", "http://cms.local", "https://user:pass@cms.example.com", "ftp://cms", "cms.example.com"] {
+        assert try { let _ = structure_base(bad)?; false } catch { Fault.Bad { .. } => true, _ => ? }
     }
 }

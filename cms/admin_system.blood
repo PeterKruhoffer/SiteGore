@@ -163,8 +163,9 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
     let keys: Vec<kit.html.Html> = []
     for k in list_keys(ctx.actor)? {
         let used = match k.last_used_at { .Some(at) => kit.html"last used ${when_html(at)}", .None => kit.html"never used" }
-        let does = if k.scope == "components" { "registers component types" } else { "reads content" }
-        keys.push(kit.html"<li class=\"line\"><div><b>${k.name}</b><span class=\"path\">…${k.hint}, $does</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${k.id}\"><button name=\"do\" value=\"delete-key\" class=\"quiet danger\" data-confirm=\"Delete the key for ${k.name}? The site stops getting content at once.\">Delete</button></form></li>")
+        let does = if k.scope == "components" { "registers component types" } else if k.scope == "structure" { "keeps structure in Git" } else { "reads content" }
+        let stops = if k.scope == "structure" { "sitegore status, pull and push stop working with it at once" } else { "The site stops getting content at once" }
+        keys.push(kit.html"<li class=\"line\"><div><b>${k.name}</b><span class=\"path\">…${k.hint}, $does</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${k.id}\"><button name=\"do\" value=\"delete-key\" class=\"quiet danger\" data-confirm=\"Delete the key for ${k.name}? $stops.\">Delete</button></form></li>")
     }
     let hooks = [kit.html"<li class=\"line\"><b class=\"wrap\">${w.url}</b><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${w.id}\"><button name=\"do\" value=\"delete-webhook\" class=\"quiet danger\" data-confirm=\"Delete this webhook?\">Delete</button></form></li>" for w in list_webhooks(ctx.actor)?]
     let sent: Vec<kit.html.Html> = []
@@ -183,8 +184,9 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
         <section class="box"><h2>Preview</h2><form method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Your site's preview page</span><input name="preview_url" type="url" value="${setting("preview_url")?}" placeholder="https://www.example.com/preview"></label>
         <p class="hint">SiteGore opens it with ?token=…&amp;slug=… and your site asks for the draft with that token.</p><button name="do" value="preview">Save</button></form></section>
         <section class="box"><h2>API keys</h2><p class="hint">A site sends its key to read published content: <code>GET /api/headless/content?slug=/about</code> with <code>Authorization: Bearer</code> and the key.</p><ul class="lines">$keys</ul>
-        <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Site or app</span><input name="name" required></label><label class="field"><span>It may</span><select name="scope"><option value="content">Read published content</option><option value="components">Only register component types</option></select></label><button name="do" value="create-key">Create key</button></form>
-        <p class="hint">A site registers its own component types with <code>PUT /api/headless/component-types/{id}</code> and a key that may only do that. You then allow them in a template's regions.</p></section>
+        <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Site or app</span><input name="name" required></label><label class="field"><span>It may</span><select name="scope"><option value="content">Read published content</option><option value="components">Only register component types</option><option value="structure">Only keep structure in Git</option></select></label><button name="do" value="create-key">Create key</button></form>
+        <p class="hint">A site registers its own component types with <code>PUT /api/headless/component-types/{id}</code> and a key that may only do that. You then allow them in a template's regions.</p>
+        <p class="hint">A structure key lets <code>sitegore status</code>, <code>pull</code> and <code>push</code> keep templates, component types and kinds of shared content in Git, from any computer that reaches this address. It reaches nothing else.</p></section>
         <section class="box"><h2>Webhooks</h2><p class="hint">SiteGore calls these addresses when something goes live or offline, so your site can refresh its cache. Every call is signed.</p><ul class="lines">$hooks</ul>
         <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Address</span><input name="url" type="url" required placeholder="https://www.example.com/hooks/sitegore"></label><button name="do" value="create-webhook">Add webhook</button></form>$log</section>
         """)
@@ -194,7 +196,8 @@ fn connect_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Cl
     let act = f.get("do")
     let id = f.get("id")
     if act == "create-key" {
-        let key = create_key(ctx.actor, f.get("name"), if f.get("scope") == "components" { "components" } else { "content" })?
+        let scope = f.get("scope")
+        let key = create_key(ctx.actor, f.get("name"), if scope == "components" || scope == "structure" { scope } else { "content" })?
         return connect_screen(ctx, .Some(Secret { title: "The key for ${f.get("name").trim()}.", value: key }))?.with_header("Cache-Control", "no-store")
     }
     if act == "create-webhook" {

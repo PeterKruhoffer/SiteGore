@@ -16,6 +16,8 @@ services:
       SITEGORE_API_KEY: ${SITEGORE_API_KEY:-local-development-api-key-change-me}
       SITEGORE_PREVIEW_URL: ${SITEGORE_SITE_URL:-http://localhost:3001}/preview
       SITEGORE_DEMO: ${SITEGORE_DEMO:-true}
+      # Optional: the key `sitegore status|pull|push` sends; see docs/structure-in-git.md.
+      SITEGORE_STRUCTURE_KEY: ${SITEGORE_STRUCTURE_KEY:-}
       # Optional: sign in through an OpenID Connect provider; see docs/deployment.md.
       SITEGORE_OIDC_ISSUER: ${SITEGORE_OIDC_ISSUER:-}
       SITEGORE_OIDC_CLIENT_ID: ${SITEGORE_OIDC_CLIENT_ID:-}

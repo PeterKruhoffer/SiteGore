@@ -7,6 +7,7 @@ struct Config {
     port: u16,
     admin_password: str,
     api_key: str,
+    structure_key: str,
     preview_url: str,
     assets: str,
     demo: bool,
@@ -35,6 +36,7 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         port: (std.num.parse_u64(env("PORT", "3000")) ?? 3000).to_u16(),
         admin_password: env("SITEGORE_ADMIN_PASSWORD", ""),
         api_key: env("SITEGORE_API_KEY", ""),
+        structure_key: env("SITEGORE_STRUCTURE_KEY", ""),
         preview_url: env("SITEGORE_PREVIEW_URL", ""),
         assets: env("SITEGORE_ASSETS", "cms/assets"),
         demo: env("SITEGORE_DEMO", "") == "true",
@@ -77,6 +79,9 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
         if config.api_key.len() < 24 { return "SITEGORE_API_KEY needs at least 24 characters" }
         store_key("environment", "SITEGORE_API_KEY", config.api_key, "environment")?
     }
+    // Unset, the key it gave before stops working: the environment decides whether it exists.
+    if config.structure_key.len() > 0 && config.structure_key.len() < 24 { return "SITEGORE_STRUCTURE_KEY needs at least 24 characters" }
+    environment_key("environment-structure", "SITEGORE_STRUCTURE_KEY", config.structure_key, "structure")?
     if config.preview_url.len() > 0 { set_setting("preview_url", config.preview_url)? }
     configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
 }
@@ -196,7 +201,7 @@ pub fn main() -> u8 {
         let config = read_config()
         if (std.sys.Env.arg(0) ?? "") == "reset-admin" { return reset_admin_command(config.database_url, std.sys.Env.arg(1) ?? "") }
         let command = std.sys.Env.arg(0) ?? ""
-        if command == "status" || command == "pull" || command == "push" { return sync_command(config.database_url, command) }
+        if command == "status" || command == "pull" || command == "push" { return sync_command(command) }
         // `sitegore --worker N` is a worker the first process started. A worker never starts
         // workers of its own, even when its number is missing.
         let is_worker = (std.sys.Env.arg(0) ?? "") == "--worker"
@@ -295,13 +300,14 @@ priv fn reset_admin_command(database_url: str, username: str) -> u8 needs { std.
     0
 }
 
-/// `sitegore status|pull|push <folder> [--dry-run] [--force]`: keeps structure in Git; see
-/// sync.blood and docs/structure-in-git.md.
-priv fn sync_command(database_url: str, command: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
+/// `sitegore status|pull|push <folder> [--dry-run] [--force]`: keeps structure in Git through the
+/// CMS at SITEGORE_URL, with the structure key in SITEGORE_STRUCTURE_KEY, never an argument,
+/// which other users of the machine can see. See sync.blood and docs/structure-in-git.md.
+priv fn sync_command(command: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client } {
     let folder = ""
     let dry_run = false
     let force = false
-    let usage = "Usage: sitegore status|pull|push <folder> [--dry-run] [--force]"
+    let usage = "Usage: sitegore status|pull|push <folder> [--dry-run] [--force], with SITEGORE_URL and SITEGORE_STRUCTURE_KEY set"
     for i in 1..1000 {
         let .Some(arg) = std.sys.Env.arg(i) else { break }
         if arg == "--dry-run" && command != "status" { dry_run = true }
@@ -316,29 +322,27 @@ priv fn sync_command(database_url: str, command: str) -> u8 needs { std.sys.Env,
         std.sys.Stdio.eprintln(usage)
         return 2
     }
-    if database_url.len() == 0 {
-        std.sys.Stdio.eprintln("Set DATABASE_URL to the CMS's PostgreSQL address")
-        return 1
-    }
+    let url = env("SITEGORE_URL", "")
+    let key = env("SITEGORE_STRUCTURE_KEY", "")
     let ok = true
     let why = try {
-        let pool = open_pool(database_url)?
-        defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        if url.len() == 0 { fail Fault.Bad { message: "Set SITEGORE_URL to the CMS's address, such as https://cms.example.com or http://localhost:3000" } }
+        if key.len() == 0 { fail Fault.Bad { message: "Set SITEGORE_STRUCTURE_KEY to a structure key, which an administrator makes under Connected site" } }
+        let base = structure_base(url)?
+        provide { StructureCms.Http(base, key) } {
             if command == "status" { sync_status(folder)? }
             else if command == "pull" { ok = sync_pull(folder, dry_run, force)? }
             else { ok = sync_push(folder, dry_run, force)? }
         }
         ""
     } catch {
-        sql.Error.Connection => "Cannot connect to PostgreSQL. Check DATABASE_URL",
-        pg.Error.Config(message) => "DATABASE_URL is wrong: $message",
         Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => message,
+        Fault.Missing => "The CMS does not know that request. Update it first",
         std.sys.IoError { path, kind } => "Cannot use $path: $kind",
-        _ => "The database refused the command. Start the CMS once so that it prepares its tables",
     }
     if why.len() > 0 {
-        std.sys.Stdio.eprintln("Nothing changed. $why")
+        // A connection lost during a push leaves open whether it applied, so that is said instead.
+        std.sys.Stdio.eprintln(if why.ends_with("run status to see which") { why } else { "Nothing changed. $why" })
         return 1
     }
     if ok { 0 } else { 1 }

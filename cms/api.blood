@@ -1,8 +1,8 @@
 /// Routes for programs rather than people: MCP, OAuth for agents, and moving content.
 namespace sitegore
 
-const API_PATHS: [str; 11] = [
-    "/mcp", "/api/export", "/api/import", "/api/import/media/{id}", "/api/oauth/register", "/api/oauth/token", "/api/oauth/revoke", "/api/oauth/authorize",
+const API_PATHS: [str; 14] = [
+    "/mcp", "/api/export", "/api/import", "/api/import/media/{id}", "/api/structure/compare", "/api/structure/agree", "/api/structure/push", "/api/oauth/register", "/api/oauth/token", "/api/oauth/revoke", "/api/oauth/authorize",
     "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
 ]
 
@@ -10,6 +10,7 @@ fn api(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, 
     if pattern == "/mcp" { return mcp(req)? }
     if pattern == "/api/export" || pattern == "/api/import" { return transfer(req, pattern)? }
     if pattern == "/api/import/media/{id}" { return import_file(req)? }
+    if pattern.starts_with("/api/structure/") { return structure_route(req, pattern)? }
     if pattern.starts_with("/api/oauth/") || pattern.starts_with("/.well-known/") { return oauth(req, pattern)? }
     api_error(404, "no such route")
 }

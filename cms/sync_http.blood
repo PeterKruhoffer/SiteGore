@@ -1,0 +1,118 @@
+/// `sitegore status|pull|push` over HTTPS: the routes the CMS answers with a structure key, and the
+/// command's side, which sends the key only where it cannot be read or carried elsewhere.
+namespace sitegore
+
+
+/// `POST /api/structure/{compare,agree,push}` with a structure key: see [[structure_answer]].
+fn structure_route(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    if req.method() != .Post { return http.Response.text(405, "Use POST").with_header("Allow", "POST") }
+    let key = req.bearer() ?? ""
+    if key.len() == 0 { return key_refused(401, "Send a structure key as Authorization: Bearer <key>") }
+    let .Some(found) = key_of(key)? else {
+        if key.starts_with("sga_") { return key_refused(403, "This is a personal token. The structure commands need a structure key, which an administrator makes under Connected site") }
+        return key_refused(401, "The CMS knows no such key: it is mistyped or was deleted. An administrator makes a structure key under Connected site")
+    }
+    if found.scope != "structure" {
+        let kind = if found.scope == "components" { "a key that registers component types" } else { "a key that reads content" }
+        return key_refused(403, "This is $kind. The structure commands need a structure key, which an administrator makes under Connected site")
+    }
+    let ask = std.json.decode<SyncAsk>(std.bytes.to_str(req.body_bytes()) ?? "") catch { bad => fail Fault.Bad { message: "This is not a request from sitegore ${pattern[15..]}: ${bad.format()}" } }
+    http.Response.json<SyncAnswer>(200, structure_answer(pattern[15..].clone(), ask, found.name)?).with_header("Cache-Control", "no-store")
+}
+
+priv fn key_refused(status: u16, message: str) -> http.Response {
+    let res = api_error(status, message).with_header("Cache-Control", "no-store")
+    if status == 401 { res.with_header("WWW-Authenticate", "Bearer") } else { res }
+}
+
+/// The CMS at `base`, reached with `key`. Redirects are not followed, so the key goes to no
+/// other address than the one given.
+pub layer StructureCms.Http(base: str, key: str): StructureCms needs { http.Client } {
+    fn call(op: str, ask: SyncAsk) -> SyncAnswer fails { Fault } { structure_call(base, key, op, ask)? }
+}
+
+/// `SITEGORE_URL` without a trailing slash, when it may carry the key: `https://` anywhere, plain
+/// `http://` only to this machine or to a host name without a dot, such as Compose's `cms`.
+pub fn structure_base(raw: str) -> str fails { Fault } {
+    let url = raw.trim()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let rest = url[url.find("://") ?? 0..url.len()].clone()
+    let authority = if rest.len() > 3 { rest[3..rest.find_from("/", 3) ?? rest.len()].clone() } else { "" }
+    if authority.contains("@") { fail .Bad { message: "SITEGORE_URL has a user name in it. Give the CMS's address only" } }
+    let u = http.parse_url(url) catch { _ => fail Fault.Bad { message: "SITEGORE_URL is not an http:// or https:// address" } }
+    if rest.contains("?") || rest.contains("#") { fail .Bad { message: "SITEGORE_URL has a query or fragment in it. Give the CMS's address only" } }
+    if u.scheme == .Http && !may_be_plain(std.text.lower(u.host)) {
+        fail .Bad { message: "SITEGORE_URL uses http:// to ${u.host}, which would send the key unencrypted. Use https://, or http:// only to this machine or a host name without a dot, such as cms in Compose" }
+    }
+    url
+}
+
+priv fn may_be_plain(host: str) -> bool {
+    let h = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
+    h == "localhost" || h.ends_with(".localhost") || h == "::1" || h.starts_with("127.") || (!h.contains(".") && !h.contains(":"))
+}
+
+/// Sends one request and reads SiteGore's answer, with a sentence for everything that can go
+/// wrong. The key appears in no message.
+priv fn structure_call(base: str, key: str, op: str, ask: SyncAsk) -> SyncAnswer needs { http.Client } fails { Fault } {
+    let url = "$base/api/structure/$op"
+    let host = (try http.parse_url(base)).ok().map({ move u => u.host }) ?? base
+    let req = http.ClientRequest.post(url).with_json<SyncAsk>(ask)
+        .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 120_000, total_ms: 300_000, idle_ms: 60_000 })
+    let authed = req.with_bearer(key) catch { _ => fail Fault.Bad { message: "SITEGORE_STRUCTURE_KEY holds characters a key cannot have" } }
+    let (status, headers, body) = try {
+        let res = http.Client.execute(authed)?
+        (res.status, res.headers.clone(), res.body.clone())
+    } catch {
+        http.ClientError.Response { status, headers, body, .. } => (status, headers, body),
+        http.ClientError.Request { kind, .. } => fail Fault.Unavailable { message: unreachable(base, host, kind) },
+    }
+    let text = std.text.from_utf8_lossy(body)
+    if status >= 300 && status < 400 {
+        let to = headers.get("location") ?? "another address"
+        fail .Bad { message: "$base answers with a redirect to $to. Set SITEGORE_URL to the address the CMS is served at; the key is not sent on" }
+    }
+    if status == 200 {
+        let answer = (try std.json.decode<SyncAnswer>(text)).ok()
+        if answer is .Some(a) { if a.sitegore == 1 { return a } }
+        fail .Bad { message: "$base answered, but not as SiteGore does. Check SITEGORE_URL" }
+    }
+    let said = (try std.json.decode<ApiError>(text)).ok()
+    if status == 404 || status == 405 {
+        if said is .Some(_) { fail .Bad { message: "$base is a SiteGore without status, pull and push over HTTPS. Update the CMS first" } }
+        fail .Bad { message: if sitegore_at(base) { "$base is a SiteGore without status, pull and push over HTTPS. Update the CMS first" } else { "$base does not answer as SiteGore does (HTTP $status). Check SITEGORE_URL" } }
+    }
+    let .Some(err) = said else { fail .Bad { message: "$base answered HTTP $status, not as SiteGore does. Check SITEGORE_URL" } }
+    if status == 401 || status == 403 { fail .Forbidden { message: "The CMS refused SITEGORE_STRUCTURE_KEY. ${err.error}" } }
+    if status == 409 { fail .Conflict { message: err.error } }
+    if status == 400 { fail .Bad { message: err.error } }
+    fail .Unavailable { message: "The CMS answered HTTP $status: ${err.error}" }
+}
+
+/// Whether `base` is a SiteGore, by the answer it gives a request without a key, which carries
+/// nothing secret: an older SiteGore says what `/api/export` needs.
+priv fn sitegore_at(base: str) -> bool needs { http.Client } {
+    let probe = try { http.Client.execute(http.ClientRequest.get("$base/api/export").with_timeout(http.ClientTimeout { total_ms: 15_000 }))? } catch {
+        http.ClientError.Response { status, body, .. } => http.ClientResponse { status, body },
+        http.ClientError.Request { .. } => return false,
+    }
+    probe.status == 401 && (try std.json.decode<ApiError>(std.text.from_utf8_lossy(probe.body))).ok() is .Some(_)
+}
+
+priv fn unreachable(base: str, host: str, kind: http.RequestError) -> str {
+    match kind {
+        .Dns { .. } => "Cannot find $host. Check SITEGORE_URL",
+        .Connect { .. } => "Nothing answers at $base. Check SITEGORE_URL and that the CMS runs",
+        .Timeout { .. } => "$base did not answer in time",
+        .Tls { kind: why, .. } => match why {
+            .UnknownCa => "The certificate of $host is not signed by an authority this machine trusts, so the key is not sent. Use the address with a trusted certificate",
+            .HostnameMismatch => "The certificate of $host is for another name, so the key is not sent. Check SITEGORE_URL",
+            .Expired => "The certificate of $host has expired, so the key is not sent",
+            .BadCert => "The certificate of $host cannot be verified, so the key is not sent",
+            _ => "TLS with $host failed. Is it https:// on a port that speaks it?",
+        },
+        .Insecure => "SITEGORE_URL must use https://",
+        .Transport { .. } | .BodyRead { .. } => "The connection to $base broke before the CMS answered. A push applies completely or not at all; run status to see which",
+        _ => "Cannot reach $base",
+    }
+}
