@@ -473,39 +473,72 @@
 
   // ---- Dragging components ----
 
+  // A component moves with everything inside it: the unit is its [data-node], which lives in a
+  // region's [data-components] list. Where it lands is the region under the pointer.
+  const levelsIn = (node) => 1 + Math.max(0, ...$$("[data-node]", node).map((inner) => {
+    let n = 0;
+    for (let up = inner; up && up !== node; up = up.parentElement) if (up.matches("[data-node]")) n++;
+    return n;
+  }));
+
   document.addEventListener("pointerdown", (event) => {
     const grip = event.target.closest("[data-grip]");
     if (!grip || event.button !== 0) return;
     event.preventDefault();
     const card = grip.closest("[data-component]");
-    const from = card.closest("[data-components]");
-    const before = card.nextElementSibling;
+    const unit = card.closest("[data-node]") ?? card;
+    const from = unit.parentElement;
+    const before = unit.nextElementSibling;
+    const tall = levelsIn(unit);
     let moved = false;
+    const fits = (region, list) => {
+      if (unit.contains(region)) return false;
+      if (list === unit.parentElement) return true;
+      if (!region.dataset.allows.split(" ").includes(card.dataset.type)) return false;
+      if (list.children.length >= Number(region.dataset.max)) return false;
+      let depth = 1;
+      for (let up = region.parentElement; up; up = up.parentElement) if (up.matches("[data-node]") && up !== unit) depth++;
+      return depth + tall - 1 <= 5;
+    };
     const move = (e) => {
-      if (!moved && Math.abs(e.clientY - event.clientY) < 5) return;
+      if (!moved && Math.hypot(e.clientY - event.clientY, e.clientX - event.clientX) < 5) return;
       moved = true;
-      card.classList.add("dragging");
+      unit.classList.add("dragging");
+      document.body.classList.add("is-dragging");
       const panel = $(".panel");
       const edge = panel.getBoundingClientRect();
       if (e.clientY < edge.top + 50) panel.scrollBy(0, -14);
       if (e.clientY > edge.bottom - 50) panel.scrollBy(0, 14);
-      const region = document.elementFromPoint(edge.left + edge.width / 2, e.clientY)?.closest("[data-region]");
+      const x = Math.min(Math.max(e.clientX, edge.left + 8), edge.right - 8);
+      const region = document.elementFromPoint(x, e.clientY)?.closest("[data-region]");
+      for (const r of $$(".region.target")) if (r !== region) r.classList.remove("target");
       if (!region) return;
-      const list = $("[data-components]", region);
-      if (list !== card.parentElement && (!region.dataset.allows.split(" ").includes(card.dataset.type) || list.children.length >= Number(region.dataset.max))) return;
-      const after = [...list.children].find((c) => c !== card && e.clientY < c.getBoundingClientRect().top + c.firstElementChild.offsetHeight / 2);
-      if (after !== card.nextElementSibling || list !== card.parentElement) list.insertBefore(card, after ?? null);
+      const list = $(":scope > [data-components]", region);
+      if (!list || !fits(region, list)) return;
+      region.classList.add("target");
+      const after = [...list.children].find((n) => n !== unit && e.clientY < n.getBoundingClientRect().top + ($("summary", n)?.offsetHeight ?? n.offsetHeight) / 2);
+      if (after !== unit.nextElementSibling || list !== unit.parentElement) list.insertBefore(unit, after ?? null);
     };
     const end = (e) => {
       document.removeEventListener("pointermove", move);
       document.removeEventListener("pointerup", end);
       document.removeEventListener("pointercancel", end);
-      card.classList.remove("dragging");
-      if (e.type === "pointercancel") from.insertBefore(card, before);
-      if (!moved || (card.parentElement === from && card.nextElementSibling === before)) return;
-      $("[data-slot]", card).value = card.closest("[data-region]").dataset.region;
-      touched($("[data-slot]", card));
-      save();
+      unit.classList.remove("dragging");
+      document.body.classList.remove("is-dragging");
+      for (const r of $$(".region.target")) r.classList.remove("target");
+      if (e.type === "pointercancel") from.insertBefore(unit, before);
+      if (!moved || (unit.parentElement === from && unit.nextElementSibling === before)) return;
+      const region = unit.parentElement.closest("[data-region]");
+      const slot = $("[data-slot]", card);
+      const parent = $("[data-parent-input]", card);
+      slot.value = region.dataset.region;
+      if (parent) parent.value = region.dataset.parent ?? "";
+      touched(slot);
+      // The outline's counts, menus and paths depend on where things sit: draw it again.
+      save().then(async () => {
+        const res = await fetch(location.pathname, { headers: { Accept: "text/html" } });
+        if (res.ok) swap(parse(await res.text()), res.url);
+      }).catch(() => {});
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", end);

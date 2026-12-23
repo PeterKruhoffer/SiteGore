@@ -54,6 +54,7 @@ pub fn save_component_type(actor: Actor, def: ComponentType) -> () needs { sql.D
     check_named(def.id, def.name)?
     if def.fields.len() == 0 { fail .Bad { message: "A component type needs at least one field" } }
     check_definition_fields(def.fields, k, false)?
+    if regions_problem(def.regions, k, def.id) is .Some(why) { fail .Bad { message: why } }
     put_definition<ComponentType>(COMPONENT_TYPE, def.id, def)?
     recheck_drafts()?
 }
@@ -63,16 +64,7 @@ pub fn save_template(actor: Actor, def: Template) -> () needs { sql.Db } fails {
     let k = known()?
     check_named(def.id, def.name)?
     check_definition_fields(def.fields, k, false)?
-    let seen: Vec<str> = []
-    for r in def.regions {
-        if r.name.trim().len() == 0 { fail .Bad { message: "Every region needs a name" } }
-        if seen.contains(r.name) { fail .Bad { message: "Two regions are called ${r.name}" } }
-        seen.push(r.name.clone())
-        if r.max_components == 0 { fail .Bad { message: "${r.name} must hold at least one component" } }
-        for id in r.allowed_component_types {
-            if k.component_type(id) is .None { fail .Bad { message: "${r.name} allows a component type that does not exist: $id" } }
-        }
-    }
+    if regions_problem(def.regions, k, "") is .Some(why) { fail .Bad { message: why } }
     put_definition<Template>(TEMPLATE, def.id, def)?
     recheck_drafts()?
 }
@@ -115,6 +107,9 @@ pub fn delete_component_type(actor: Actor, id: str) -> () needs { sql.Db } fails
     let users: Vec<str> = []
     for t in known()?.templates {
         if t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the template ${t.name}") }
+    }
+    for t in known()?.component_types {
+        if t.id != id && t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the component type ${t.name}") }
     }
     for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?

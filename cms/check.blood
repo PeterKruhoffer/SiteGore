@@ -100,6 +100,76 @@ pub fn page_refs(page: Page, template: Template, types: Vec<ComponentType>) -> R
     refs
 }
 
+/// How deep components nest, counting one placed on the page itself as the first level.
+pub const MAX_NESTING: u64 = 5
+
+/// The level component `id` is on: 1 on the page, 2 inside one other, and so on. `.None` when
+/// its parents loop; a parent that does not exist ends the chain.
+pub fn nesting_depth(components: Vec<Component>, id: str) -> Option<u64> {
+    let .Some(start) = components.find({ c => c.id == id }) else { return .None }
+    let depth: u64 = 1
+    let parent = start.parent
+    while parent is .Some(p) {
+        if depth > components.len() { return .None }
+        let .Some(outer) = components.find({ c => c.id == p }) else { break }
+        depth += 1
+        parent = outer.parent
+    }
+    .Some(depth)
+}
+
+/// The IDs of everything inside component `id`, at any depth, nearest first.
+pub fn inside_of(components: Vec<Component>, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let grew = true
+    while grew {
+        grew = false
+        for c in components {
+            let .Some(p) = c.parent else { continue }
+            if (p == id || out.contains(p)) && c.id != id && !out.contains(c.id) {
+                out.push(c.id.clone())
+                grew = true
+            }
+        }
+    }
+    out
+}
+
+/// The components that go live: not hidden, and not inside a hidden or missing component.
+pub fn visible_components(components: Vec<Component>) -> Vec<Component> {
+    let out: Vec<Component> = []
+    for c in components {
+        let shown = !c.hidden
+        let parent = c.parent.clone()
+        let steps: u64 = 0
+        while shown && parent is .Some(p) {
+            steps += 1
+            match components.find({ x => x.id == p }) {
+                .Some(outer) => if outer.hidden || steps > components.len() { shown = false } else { parent = outer.parent },
+                .None => shown = false,
+            }
+        }
+        if shown { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Why `regions` cannot be saved on the definition `self_id`, or `.None`. A component type's
+/// regions may allow the type itself.
+pub fn regions_problem(regions: Vec<Region>, known: Known, self_id: str) -> Option<str> {
+    let seen: Vec<str> = []
+    for r in regions {
+        if r.name.trim().len() == 0 { return .Some("Every region needs a name") }
+        if seen.contains(r.name) { return .Some("Two regions are called ${r.name}") }
+        seen.push(r.name.clone())
+        if r.max_components == 0 { return .Some("${r.name} must hold at least one component") }
+        for id in r.allowed_component_types {
+            if id != self_id && known.component_type(id) is .None { return .Some("${r.name} allows a component type that does not exist: $id") }
+        }
+    }
+    .None
+}
+
 /// Everything wrong with `page` against the definitions in `known`.
 pub fn check_page(page: Page, known: Known) -> Vec<Problem> {
     let out: Vec<Problem> = []
@@ -112,25 +182,61 @@ pub fn check_page(page: Page, known: Known) -> Vec<Problem> {
     if page.seo.image is .Some(id) {
         if !known.is_image(id) { out.push(Problem { at: "", field: "seo.image", message: "The social image is no longer in the library" }) }
     }
+    let seen: Set<str> = Set.new<str>()
     for c in page.components {
+        if !seen.insert(c.id.clone()) { out.push(Problem { at: c.id.clone(), field: "", message: "Two components have the ID ${c.id}" }) }
         let .Some(def) = known.component_type(c.type_id) else {
             out.push(Problem { at: c.id.clone(), field: "", message: "This component's type no longer exists. Remove the component" })
             continue
         }
-        let .Some(place) = template.regions.find({ r => r.name == c.slot }) else {
-            out.push(Problem { at: c.id.clone(), field: "", message: "The template has no region called ${c.slot}. Remove the component" })
-            continue
+        let place: Region = match c.parent {
+            .None => {
+                let .Some(r) = template.regions.find({ r => r.name == c.slot }) else {
+                    out.push(Problem { at: c.id.clone(), field: "", message: "The template has no region called ${c.slot}. Remove the component" })
+                    continue
+                }
+                r
+            },
+            .Some(p) => {
+                let .Some(outer) = page.components.find({ x => x.id == p }) else {
+                    out.push(Problem { at: c.id.clone(), field: "", message: "${def.name} is inside a component that no longer exists" })
+                    continue
+                }
+                let .Some(depth) = nesting_depth(page.components, c.id) else {
+                    out.push(Problem { at: c.id.clone(), field: "", message: "${def.name} is inside itself" })
+                    continue
+                }
+                if depth > MAX_NESTING {
+                    out.push(Problem { at: c.id.clone(), field: "", message: "Components nest at most $MAX_NESTING levels deep, and ${def.name} is on level $depth" })
+                }
+                let .Some(outer_def) = known.component_type(outer.type_id) else { continue }
+                let .Some(r) = outer_def.regions.find({ r => r.name == c.slot }) else {
+                    out.push(Problem { at: c.id.clone(), field: "", message: "${outer_def.name} has no region called ${c.slot}. Move or remove ${def.name}" })
+                    continue
+                }
+                r
+            },
         }
         if !place.allowed_component_types.contains(c.type_id) {
-            out.push(Problem { at: c.id.clone(), field: "", message: "${def.name} is not allowed in ${c.slot}" })
+            out.push(Problem { at: c.id.clone(), field: "", message: "${def.name} is not allowed in ${place.name}" })
         }
         check_values(def.fields, c.fields, known, c.id, "", mut out)
     }
     for place in template.regions {
         let n: u64 = 0
-        for c in page.components { if c.slot == place.name { n += 1 } }
+        for c in page.components { if c.parent is .None && c.slot == place.name { n += 1 } }
         if n > place.max_components {
             out.push(Problem { at: "", field: "", message: "${place.name} holds at most ${place.max_components} components, and has $n" })
+        }
+    }
+    for outer in page.components {
+        let .Some(def) = known.component_type(outer.type_id) else { continue }
+        for place in def.regions {
+            let n: u64 = 0
+            for c in page.components { if c.parent == .Some(outer.id.clone()) && c.slot == place.name { n += 1 } }
+            if n > place.max_components {
+                out.push(Problem { at: outer.id.clone(), field: "", message: "${place.name} in ${def.name} holds at most ${place.max_components} components, and has $n" })
+            }
         }
     }
     out
