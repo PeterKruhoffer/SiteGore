@@ -1,0 +1,862 @@
+/// A demo site for a fresh database: Claret & Co., purveyors of fine theatrical blood since 1891.
+/// It adds component types, templates, shared content, pictures and about a dozen pages through
+/// the same functions the admin uses, so everything it makes is ordinary content.
+namespace sitegore
+
+priv fn demo_actor() -> Actor { Actor { id: "sitegore", name: "SiteGore", role: .Admin, paths: [] } }
+
+priv fn js(text: str) -> std.json.Value { std.json.Value.Str(text.clone()) }
+priv fn jn(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn jb(yes: bool) -> std.json.Value { std.json.Value.Bool(yes) }
+
+priv fn jlist(values: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<str> = [v.encode() for v in values]
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? std.json.Value.Null
+}
+
+priv fn jobj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for p in pairs { out.push(p.0, p.1) }
+    out.finish()
+}
+
+priv fn field(name: str, label: str, kind: Kind, required: bool = false) -> Field {
+    Field { name: name.clone(), label: label.clone(), kind, required }
+}
+
+priv fn item_field(name: str, label: str, kind: Kind, item_type: str, required: bool = false) -> Field {
+    Field { name: name.clone(), label: label.clone(), kind, required, item_types: [item_type.clone()] }
+}
+
+priv fn choices(pairs: [(str, str)]) -> Vec<Choice> {
+    [Choice { value: p.0.clone(), label: p.1.clone() } for p in pairs]
+}
+
+/// The menu fields every demo template has.
+priv fn menu_fields() -> Vec<Field> {
+    [field("nav_title", "Menu title", .Text), field("hide_in_menu", "Hide in the menu", .Boolean), field("order", "Menu order", .Number)]
+}
+
+// Rich text from a little markup: blank lines between paragraphs, `## ` and `### ` headings,
+// `- ` list items, `> ` quotes, and **bold**, *italic* and [links](/path) inside a line.
+
+priv fn rich_mark(kind: str) -> str { "{\"type\":\"$kind\"}" }
+
+priv fn rich_text_node(text: str, bold: bool, italic: bool, href: str) -> str {
+    let marks: Vec<str> = []
+    if bold { marks.push(rich_mark("bold")) }
+    if italic { marks.push(rich_mark("italic")) }
+    if href.len() > 0 { marks.push("{\"type\":\"link\",\"attrs\":{\"href\":${js(href).encode()}}}") }
+    let tail = if marks.len() > 0 { ",\"marks\":[${std.text.join(marks, ",")}]" } else { "" }
+    "{\"type\":\"text\",\"text\":${js(text).encode()}$tail}"
+}
+
+/// The text nodes of one line.
+priv fn rich_inline(line: str) -> str {
+    let nodes: Vec<str> = []
+    let run = ""
+    let bold = false
+    let italic = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '*' && i + 1 < line.len() && line.byte(i + 1) == '*' {
+            if run.len() > 0 { nodes.push(rich_text_node(run, bold, italic, "")) }
+            run = ""
+            bold = !bold
+            i += 2
+            continue
+        }
+        if b == '*' {
+            if run.len() > 0 { nodes.push(rich_text_node(run, bold, italic, "")) }
+            run = ""
+            italic = !italic
+            i += 1
+            continue
+        }
+        if b == '[' {
+            let close = line.find_from("](", i) ?? 0
+            let end = if close > 0 { line.find_from(")", close) ?? 0 } else { 0 }
+            if end > 0 {
+                if run.len() > 0 { nodes.push(rich_text_node(run, bold, italic, "")) }
+                run = ""
+                nodes.push(rich_text_node(line[i + 1..close].clone(), bold, italic, line[close + 2..end].clone()))
+                i = end + 1
+                continue
+            }
+        }
+        let next = i + 1
+        while next < line.len() && !line.is_char_boundary(next) { next += 1 }
+        run.push(line[i..next])
+        i = next
+    }
+    if run.len() > 0 { nodes.push(rich_text_node(run, bold, italic, "")) }
+    std.text.join(nodes, ",")
+}
+
+priv fn rich_block(kind: str, inner: str) -> str { "{\"type\":\"$kind\",\"content\":[$inner]}" }
+
+/// `src` in the markup above as a rich-text document.
+fn rich_doc(src: str) -> str {
+    let blocks: Vec<str> = []
+    let para: Vec<str> = []
+    let bullets: Vec<str> = []
+    for raw in src.lines() {
+        let line = raw.trim()
+        let is_bullet = line.starts_with("- ")
+        if (line.len() == 0 || line.starts_with("#") || line.starts_with("> ") || is_bullet) && para.len() > 0 {
+            blocks.push(rich_block("paragraph", rich_inline(std.text.join(para, " "))))
+            para = []
+        }
+        if !is_bullet && bullets.len() > 0 {
+            blocks.push(rich_block("bulletList", std.text.join(bullets, ",")))
+            bullets = []
+        }
+        if line.len() == 0 { continue }
+        if line.starts_with("### ") {
+            blocks.push("{\"type\":\"heading\",\"attrs\":{\"level\":3},\"content\":[${rich_inline(line[4..].clone())}]}")
+        } else if line.starts_with("## ") {
+            blocks.push("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rich_inline(line[3..].clone())}]}")
+        } else if line.starts_with("> ") {
+            blocks.push(rich_block("blockquote", rich_block("paragraph", rich_inline(line[2..].clone()))))
+        } else if is_bullet {
+            bullets.push(rich_block("listItem", rich_block("paragraph", rich_inline(line[2..].clone()))))
+        } else {
+            para.push(line.clone())
+        }
+    }
+    if para.len() > 0 { blocks.push(rich_block("paragraph", rich_inline(std.text.join(para, " ")))) }
+    if bullets.len() > 0 { blocks.push(rich_block("bulletList", std.text.join(bullets, ","))) }
+    "{\"type\":\"doc\",\"content\":[${std.text.join(blocks, ",")}]}"
+}
+
+priv fn rich_value(src: str) -> std.json.Value { js(rich_doc(src)) }
+
+priv fn component(type_id: str, fields: Vec<(str, std.json.Value)>) -> Component needs { std.sys.Random } {
+    Component { id: random_hex(6), type_id: type_id.clone(), slot: "main", fields: jobj(fields) }
+}
+
+priv fn demo_item_types() -> Vec<ItemType> {
+    [
+        ItemType { id: "category", name: "Category", description: "A subject that journal articles are filed under", fields: [
+            field("description", "Description", .Textarea),
+        ] },
+        ItemType { id: "author", name: "Author", description: "Someone who writes for the journal", fields: [
+            field("role", "Role", .Text, true), field("bio", "Short biography", .Textarea), field("portrait", "Portrait", .Media),
+        ] },
+        ItemType { id: "shade", name: "Shade", description: "A blood in the range", fields: [
+            field("number", "Number", .Number, true), field("tagline", "Tagline", .Text), field("swatch", "Swatch colour (#rrggbb)", .Text, true),
+            Field { name: "viscosity", label: "Viscosity", kind: .Select, options: choices([
+                ("thin", "Free-flowing"), ("pouring", "Pouring"), ("syrup", "Syrupy"), ("paste", "Paste"),
+            ]) },
+            field("price", "Price per litre (£)", .Number), field("description", "Description", .Textarea),
+            field("mouth_safe", "Safe in the mouth", .Boolean),
+        ] },
+    ]
+}
+
+priv fn demo_component_types() -> Vec<ComponentType> {
+    [
+        ComponentType { id: "listing", name: "Listing", description: "Pages below a page, newest first, with optional filters and paging", renderer: "listing", fields: [
+            field("title", "Title", .Text), field("source", "List the pages below (empty: this page)", .Page),
+            Field { name: "template", label: "Kind of page", kind: .Select, options: choices([("article", "Journal articles"), ("standard", "Standard pages")]) },
+            item_field("category", "Only this category", .Item, "category"), field("limit", "Pages at a time", .Number),
+            field("filters", "Show category filters and paging", .Boolean),
+        ] },
+        ComponentType { id: "quote", name: "Quote", description: "A large quotation with who said it", renderer: "quote", fields: [
+            field("quote", "Quote", .Textarea, true), field("name", "Name", .Text), field("role", "Role", .Text),
+        ] },
+        ComponentType { id: "shelf", name: "Product shelf", description: "Shades from the range, as swatches", renderer: "shelf", fields: [
+            field("title", "Title", .Text), field("intro", "Introduction", .Textarea), item_field("shades", "Shades", .Items, "shade", true),
+        ] },
+        ComponentType { id: "figure", name: "Picture", description: "An image with a caption", renderer: "figure", fields: [
+            field("image", "Image", .Media, true), field("caption", "Caption", .Text), field("wide", "Full width", .Boolean),
+        ] },
+        ComponentType { id: "faq", name: "Questions", description: "Questions and answers that open one at a time", renderer: "faq", fields: [
+            field("title", "Title", .Text),
+            Field { name: "entries", label: "Questions", kind: .Group, required: true, fields: [
+                field("question", "Question", .Text, true), field("answer", "Answer", .Textarea, true),
+            ] },
+        ] },
+        ComponentType { id: "stats", name: "Figures", description: "A few big numbers with labels", renderer: "stats", fields: [
+            field("title", "Title", .Text),
+            Field { name: "entries", label: "Figures", kind: .Group, required: true, fields: [
+                field("value", "Figure", .Text, true), field("label", "Label", .Text, true),
+            ] },
+        ] },
+        ComponentType { id: "people", name: "People", description: "Authors with portraits and short biographies", renderer: "people", fields: [
+            field("title", "Title", .Text), field("intro", "Introduction", .Textarea), item_field("people", "People", .Items, "author", true),
+        ] },
+    ]
+}
+
+/// Installs the demo once: the `article` template marks it as there. Runs in one transaction, so a
+/// failure leaves the database as it was.
+pub fn install_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if known()?.template("article") is .Some(_) { return }
+    let tx = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
+    provide { sql.InTx(tx) } {
+        lock()?
+        if known()?.template("article") is .None { fill_demo()? }
+    }
+    sql.Db.commit(tx)?
+    done = true
+}
+
+priv fn demo_image(actor: Actor, name: str, alt: str, bytes: Vec<u8>) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let m = add_media(actor, name, bytes)?
+    describe_media(m.id, alt, "Demo")?
+    m.id
+}
+
+priv fn demo_item(actor: Actor, type_id: str, name: str, fields: Vec<(str, std.json.Value)>) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    let item = create_item(actor, type_id, name)?
+    item.fields = jobj(fields)
+    let saved = save_item(actor, move item)?
+    publish_item(actor, saved.id, saved.revision)?
+    saved.id
+}
+
+/// Creates a page with these fields and components and saves it; `publish` puts it live.
+priv fn demo_page(actor: Actor, title: str, slug: str, template_id: str, fields: Vec<(str, std.json.Value)>, move components: Vec<Component>, move seo: Seo, publish: bool) -> Page
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    let page = create_page(actor, title, slug, template_id)?
+    page.fields = jobj(fields)
+    page.components = components
+    page.seo = seo
+    let saved = save_page(actor, move page)?
+    if publish { publish_page(actor, saved.id, saved.revision, .None, .None)? }
+    saved
+}
+
+priv fn article_fields(teaser: str, date: str, category: str, author: str, image: str) -> Vec<(str, std.json.Value)> {
+    [("teaser", js(teaser)), ("date", js(date)), ("category", js(category)), ("author", js(author)), ("image", js(image)), ("hide_in_menu", jb(true))]
+}
+
+priv fn text_block(title: str, body: str) -> Component needs { std.sys.Random } {
+    component("text", [("title", js(title)), ("body", rich_value(body))])
+}
+
+priv fn quote_block(quote: str, name: str, role: str) -> Component needs { std.sys.Random } {
+    component("quote", [("quote", js(quote)), ("name", js(name)), ("role", js(role))])
+}
+
+priv fn qa(question: str, answer: str) -> std.json.Value { jobj([("question", js(question)), ("answer", js(answer))]) }
+priv fn figure_of(value: str, label: str) -> std.json.Value { jobj([("value", js(value)), ("label", js(label))]) }
+
+priv fn trade_callout() -> Component needs { std.sys.Random } {
+    component("callout", [
+        ("title", js("Opening night in a fortnight?")),
+        ("body", rich_value("Trade accounts get next-day delivery anywhere in the UK, mixing advice from Barnaby, and a forty-litre drum that fits under most stages. Ask about our *matinée discount*.")),
+        ("button_label", js("Open a trade account")), ("button_url", js("/trade")),
+    ])
+}
+
+priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let actor = demo_actor()
+    set_setting("site_name", "Claret & Co.")?
+
+    // Pictures, drawn here so the demo needs no files.
+    let img_hero = demo_image(actor, "a-single-drop.png", "A single drop of red falling onto cream paper", art_drop(960, 720, 7))?
+    let img_shades = demo_image(actor, "the-shades.png", "Five overlapping circles in the five house shades", art_swatches(960, 600))?
+    let img_bottles = demo_image(actor, "apothecary-bottles.png", "Three apothecary bottles of red on a dark shelf", art_bottles(960, 720))?
+    let img_floor = demo_image(actor, "mixing-room-floor.png", "Red drips running down from the top of the frame", art_drips(1200, 560, 3))?
+    let img_viscosity = demo_image(actor, "viscosity.png", "Rings of red spreading out like a poured pool", art_rings(960, 600))?
+    let img_spray = demo_image(actor, "arterial-spray.png", "A fan of red droplets sprayed across a pale wall", art_splatter(960, 600, 11))?
+    let img_dress = demo_image(actor, "wedding-dress.png", "A few drips of red on white", art_drop(960, 600, 23))?
+    let img_fringe = demo_image(actor, "fringe-1987.png", "Red paint dripping from the top of a poster", art_drips(960, 600, 41))?
+    let img_mouth = demo_image(actor, "mouth-safe.png", "Raspberry-red drops on cream", art_splatter(960, 600, 5))?
+    let img_wound = demo_image(actor, "old-wound.png", "Dark dried drops on a pale wall", art_dried(960, 600, 17))?
+    let portrait_barnaby = demo_image(actor, "barnaby-clott.png", "Portrait of Barnaby Clott", art_portrait(400, 1))?
+    let portrait_ottilie = demo_image(actor, "ottilie-vane.png", "Portrait of Dr Ottilie Vane", art_portrait(400, 2))?
+    let portrait_ines = demo_image(actor, "ines-ferreira.png", "Portrait of Ines Ferreira", art_portrait(400, 3))?
+    let portrait_hector = demo_image(actor, "hector-gash.png", "Portrait of Hector Gash", art_portrait(400, 4))?
+
+    // What editors build with.
+    for t in demo_item_types() { save_item_type(t)? }
+    for t in demo_component_types() { save_component_type(t)? }
+    let k = known()?
+    let all_types: Vec<str> = [t.id.clone() for t in k.component_types]
+    if k.template("standard") is .Some(standard) {
+        standard.regions = [Region { name: "main", allowed_component_types: all_types.clone(), max_components: 30 }]
+        save_template(standard)?
+    }
+    let section_fields: Vec<Field> = [field("intro", "Introduction", .Textarea)]
+    for f in move menu_fields() { section_fields.push(f) }
+    save_template(Template {
+        id: "section", name: "Section page", description: "Introduces a section and lists the pages in it",
+        regions: [Region { name: "main", allowed_component_types: ["listing", "text", "hero", "callout", "cards", "quote", "stats"], max_components: 12 }],
+        fields: section_fields,
+    })?
+    let article_fields_def: Vec<Field> = [
+        field("teaser", "Teaser", .Textarea, true), field("date", "Date", .Date, true),
+        item_field("category", "Category", .Item, "category", true), item_field("author", "Author", .Item, "author"),
+        field("image", "Image", .Media),
+    ]
+    for f in move menu_fields() { article_fields_def.push(f) }
+    save_template(Template {
+        id: "article", name: "Journal article", description: "A dated article with a teaser, a category and an author",
+        regions: [Region { name: "main", allowed_component_types: ["text", "figure", "quote", "callout", "faq"], max_components: 20 }],
+        fields: article_fields_def,
+    })?
+
+    // Shared content.
+    let craft = demo_item(actor, "category", "Craft", [("description", js("How the shades are made, mixed and kept"))])?
+    let on_set = demo_item(actor, "category", "On set", [("description", js("Blood in front of the camera and on the stage"))])?
+    let aftercare = demo_item(actor, "category", "Aftercare", [("description", js("Getting it out of things"))])?
+    let history = demo_item(actor, "category", "History", [("description", js("A hundred and thirty-five years of mess"))])?
+
+    let barnaby = demo_item(actor, "author", "Barnaby Clott", [
+        ("role", js("Master Mixer")), ("portrait", js(portrait_barnaby)),
+        ("bio", js("Barnaby has stirred every batch of No. 1 since 1998 and can tell a shade's viscosity by the sound it makes leaving the ladle. He is not allowed near the accounts.")),
+    ])?
+    let ottilie = demo_item(actor, "author", "Dr Ottilie Vane", [
+        ("role", js("Head of Viscosity")), ("portrait", js(portrait_ottilie)),
+        ("bio", js("A fluid dynamicist who left a university post for us because, she says, nobody there ever applauded. Writes about spray, spatter and the physics of the front row.")),
+    ])?
+    let ines = demo_item(actor, "author", "Ines Ferreira", [
+        ("role", js("Aftercare & Wardrobe")), ("portrait", js(portrait_ines)),
+        ("bio", js("Twenty years running wardrobe on horror productions. If it came out of a costume, Ines got it out, usually before the director noticed.")),
+    ])?
+    let hector = demo_item(actor, "author", "Hector Gash", [
+        ("role", js("Chairman, fifth of that name")), ("portrait", js(portrait_hector)),
+        ("bio", js("Great-great-grandson of the founder. Keeps the archive, the royal warrant and the family's particular sense of humour.")),
+    ])?
+
+    let shades: Vec<str> = [
+        demo_item(actor, "shade", "Arterial", [
+            ("number", jn(1)), ("tagline", js("Bright, fresh and in a hurry")), ("swatch", js("#b3121f")), ("viscosity", js("pouring")), ("price", jn(18)),
+            ("description", js("Oxygen-red for wounds that have only just happened. Sprays cleanly from every rig we know of and dries to a convincing gloss.")),
+        ])?,
+        demo_item(actor, "shade", "Venous", [
+            ("number", jn(3)), ("tagline", js("Darker, slower, sadder")), ("swatch", js("#6e0b14")), ("viscosity", js("syrup")), ("price", jn(18)),
+            ("description", js("The deep claret of a wound that has had time to think about it. Pools beautifully under stage light.")),
+        ])?,
+        demo_item(actor, "shade", "Old Wound", [
+            ("number", jn(7)), ("tagline", js("For the second act")), ("swatch", js("#3d1410")), ("viscosity", js("paste")), ("price", jn(22)),
+            ("description", js("A brown-black paste for scabs, crusts and anything that happened yesterday. Stays put under a hot lamp for three hours.")),
+        ])?,
+        demo_item(actor, "shade", "Mouth-Safe", [
+            ("number", jn(9)), ("tagline", js("Tastes faintly of raspberries")), ("swatch", js("#9e1a2a")), ("viscosity", js("syrup")), ("price", jn(24)),
+            ("mouth_safe", jb(true)),
+            ("description", js("Made from food ingredients only, for coughing, spitting and dramatic last words. Rinses off teeth with water.")),
+        ])?,
+        demo_item(actor, "shade", "Ectoplasm", [
+            ("number", jn(13)), ("tagline", js("For the monster trade")), ("swatch", js("#5d8a3a")), ("viscosity", js("thin")), ("price", jn(26)),
+            ("description", js("Not technically blood. Requested so often by creature departments that we gave up pretending to be above it.")),
+        ])?,
+    ]
+    let shade_values = jlist([js(id) for id in shades])
+
+    // Pages: the sections first, so the pages below them have a parent.
+    let journal = demo_page(actor, "The Journal", "/journal", "section", [
+        ("intro", js("Notes on viscosity, spatter, laundry and the occasional disaster, from the people who mix it.")),
+        ("nav_title", js("Journal")), ("order", jn(2)),
+    ], [
+        component("listing", [("template", js("article")), ("limit", jn(4)), ("filters", jb(true))]),
+    ], Seo { description: "Articles from Claret & Co. on stage blood: how it is made, how to use it and how to get it out." }, true)?
+
+    let _ = demo_page(actor, "Trade accounts", "/trade", "standard", [("hide_in_menu", jb(true)), ("order", jn(9))], [
+        component("hero", [
+            ("eyebrow", js("For theatres, studios and the seriously messy")), ("title", js("Trade accounts")),
+            ("body", rich_value("Buy by the drum, pay by the month, and call Barnaby on a Sunday if the rig misbehaves.")),
+        ]),
+        component("cards", [("title", js("Three ways to bleed")), ("cards", jlist([
+            jobj([("title", js("Fringe")), ("body", js("Up to 20 litres a month. Next-day delivery, and a forgiving attitude to late invoices in August."))]),
+            jobj([("title", js("Repertory")), ("body", js("Up to 200 litres a month, a named mixer, and colour-matching to your lighting plot."))]),
+            jobj([("title", js("Feature film")), ("body", js("Tankers, on-set technicians and a non-disclosure agreement we will sign without reading the script."))]),
+        ]))]),
+        text_block("How to apply", "Write to **trade@claret.example** with the name of your production, roughly how much you expect to spill, and the date of your first night. We answer within a working day.\n\nAccounts are open to theatres, schools, film and television productions, haunted attractions and, after a short interview, the occasional enthusiastic amateur."),
+    ], Seo { description: "Trade accounts for theatres, studios and haunted attractions: drums, delivery and mixing advice." }, true)?
+
+    let _ = demo_page(actor, "The Shades", "/shades", "standard", [("nav_title", js("Shades")), ("order", jn(1))], [
+        component("hero", [
+            ("eyebrow", js("The range")), ("title", js("Five shades of red, and one of green")),
+            ("body", rich_value("Every bottle is mixed by hand in Smithfield, rested for a fortnight and tested on Barnaby's forearm. Pick a shade by the moment in the story: fresh, slow, old, spoken or supernatural.")),
+            ("image", js(img_shades)),
+        ]),
+        component("shelf", [("title", js("Every shade, by number")), ("shades", shade_values.clone())]),
+        component("faq", [("title", js("Before you pour")), ("entries", jlist([
+            qa("Will it stain?", "Not if you wash it within a day. Every shade is built on a detergent-soluble base. Leave Old Wound on white cotton for a week, however, and you deserve what happens."),
+            qa("Is it safe to put in your mouth?", "Only No. 9, Mouth-Safe, which is made from food ingredients and tastes faintly of raspberries. The others taste of soap and regret."),
+            qa("Can I buy it by the bucket?", "By the bucket, the drum and the bathtub. Trade customers pay less per litre the more they spill."),
+            qa("Is any of it real?", "No. We are asked this every week, usually by the police."),
+        ]))]),
+        trade_callout(),
+    ], Seo { description: "The Claret & Co. range: Arterial, Venous, Old Wound, Mouth-Safe and Ectoplasm, by the bottle or the drum." }, true)?
+
+    let about = demo_page(actor, "Our story", "/about", "standard", [("nav_title", js("About")), ("order", jn(3))], [
+        component("hero", [
+            ("eyebrow", js("Since 1891")), ("title", js("Five generations of getting it everywhere")),
+            ("body", rich_value("Claret & Co. began behind a butcher's counter in Smithfield and has been making the West End wince ever since.")),
+            ("image", js(img_bottles)),
+        ]),
+        text_block("How it started", "In 1891 Josiah Gash, a butcher on Cowcross Street, agreed to supply a touring company with *something red* for a production of **Sweeney Todd**. What he supplied is not recorded. What the critics said is: *\"unpleasantly convincing\"*.\n\nBy 1903 the family had switched to sugar syrup, cochineal and a secret third thing, after a complaint from the Lord Chamberlain's office about the smell. The recipe for No. 1 has changed only twice since, both times for the better and once on the orders of a duchess.\n\n## Still in Smithfield\n\nWe mix in the same building, on the same floor, which has not been any colour but red since 1924. Visitors are welcome at [the Bleeding Room](/visit), our shop downstairs."),
+        component("stats", [("title", js("By the numbers")), ("entries", jlist([
+            figure_of("135", "years in the trade"), figure_of("40,000 l", "poured last season"),
+            figure_of("0", "stains we couldn't shift"), figure_of("1", "royal warrant, framed"),
+        ]))]),
+        component("people", [("title", js("The people with red hands")), ("intro", js("The four of us who write the journal, mix the shades and answer the telephone at three in the morning.")), ("people", jlist([js(barnaby), js(ottilie), js(ines), js(hector)]))]),
+        component("figure", [("image", js(img_floor)), ("caption", js("The mixing room at Smithfield. The floor has been this colour since 1924.")), ("wide", jb(true))]),
+    ], Seo { description: "The story of Claret & Co., makers of theatrical blood in Smithfield, London, since 1891." }, true)?
+
+    let visit = create_page(actor, "Visit the Bleeding Room", "/visit", "standard")?
+    visit.aliases = ["/shop"]
+    visit.fields = jobj([("nav_title", js("Visit")), ("order", jn(4))])
+    visit.seo = Seo { description: "Opening hours and directions for the Bleeding Room, the Claret & Co. shop in Smithfield." }
+    visit.components = [
+        component("hero", [
+            ("eyebrow", js("The shop")), ("title", js("The Bleeding Room")),
+            ("body", rich_value("Our shop on Cowcross Street, two minutes from Farringdon. Try any shade on the sample arm, buy a bottle or a drum, and mind the floor.")),
+            ("button_label", js("See the shades first")), ("button_url", js("/shades")),
+        ]),
+        text_block("Opening hours", "- Monday to Friday, 9 am to 6 pm\n- Saturday, 10 am to 4 pm\n- Sunday, by appointment, for productions in trouble\n- 31 October: open until midnight, God help us"),
+        component("faq", [("title", js("Getting here")), ("entries", jlist([
+            qa("Where are you?", "13 Cowcross Street, London EC1. Look for the red door; it was not always red."),
+            qa("Can I park?", "Not really. Farringdon station is two minutes away, and we deliver anything heavier than a bottle."),
+            qa("Can I bring a costume to test on?", "Please do. We will tell you which shade comes out of it, and how."),
+        ]))]),
+    ]
+    let saved_visit = save_page(actor, move visit)?
+    publish_page(actor, saved_visit.id, saved_visit.revision, .None, .None)?
+
+    // Journal articles.
+    let _ = demo_page(actor, "The viscosity question", "/journal/the-viscosity-question", "article",
+        article_fields("Why corn syrup still beats everything a laboratory has sent us, and the one time it didn't.", "2026-11-28", craft, barnaby, img_viscosity), [
+        text_block("", "Every few years a laboratory writes to us with a new thickener. It is always cheaper, always more stable, and always behaves on stage like cold gravy. We test every one, because Ottilie insists, and we go back to syrup, because it works.\n\n## Thin is a lie\n\nReal blood is only a little thicker than water, but on stage it has to *read* as thick. Under hot lights, from thirty rows back, a truthful blood looks like a spilled drink. So we cheat:\n\n- **Arterial** pours at about the speed of single cream.\n- **Venous** is closer to warm honey.\n- **Old Wound** does not pour at all, and should not be asked to.\n\n## The one time it didn't\n\nIn 2011 a heatwave took the rehearsal room to 34 degrees and No. 3 ran like water. We added a pinch of something we will not name, and it has been in the recipe ever since."),
+        quote_block("If you can see it move from the back of the circle, it is too thin. If you can't, it is too thick. There is a week of rehearsals between the two.", "Barnaby Clott", "Master Mixer"),
+    ], Seo {}, true)?
+
+    let _ = demo_page(actor, "A field guide to arterial spray", "/journal/a-field-guide-to-arterial-spray", "article",
+        article_fields("Pressure, distance and angle: three numbers that decide whether the front row gets a good show or a dry-cleaning bill.", "2026-11-12", on_set, ottilie, img_spray), [
+        text_block("", "An arterial spray is the most expensive second on stage. It needs a pump, a hidden line, an actor who can hit a mark and a front row that has signed something. Get the numbers right and the audience gasps. Get them wrong and the audience leaves wetter than the actor.\n\n## Pressure\n\nWe recommend one bar for a theatre, two for a film set, and never more than the hose was built for. Three bar is how you redecorate a lighting rig.\n\n## Distance and angle\n\nA spray carries roughly a metre for every half-bar, rising at about fifteen degrees. Point it up, not out: gravity is a better choreographer than you are."),
+        component("figure", [("image", js(img_spray)), ("caption", js("Two bar, fifteen degrees, one very patient wall."))]),
+        component("faq", [("title", js("Questions from rigging departments")), ("entries", jlist([
+            qa("Which shade sprays best?", "No. 1, Arterial. It is thin enough to atomise and thick enough to land in drops rather than mist."),
+            qa("Will it block my pump?", "Not if you flush it with warm water after each show. Old Wound will block anything; that is its job."),
+        ]))]),
+    ], Seo {}, true)?
+
+    let _ = demo_page(actor, "Getting it out of a wedding dress", "/journal/getting-it-out-of-a-wedding-dress", "article",
+        article_fields("Cold water, patience and absolutely no hot iron. A step-by-step for wardrobe departments with a horror film and a deposit to get back.", "2026-10-30", aftercare, ines, img_dress), [
+        text_block("", "Every horror film has a wedding dress, and every wedding dress is hired. Here is how we get our shades out of silk, satin and the patience of a costume house.\n\n## The method\n\n- Blot, never rub. Rubbing pushes it into the weave.\n- Rinse from the back with **cold** water. Hot water sets the dye.\n- Soak for an hour in cool water with a little washing-up liquid.\n- Rinse, blot and dry flat, away from radiators.\n\n## What not to do\n\nDo not iron it, bleach it or let an assistant director near it with a hairdryer. If a mark survives all of this, bring it to [the shop](/visit) and Ines will have a look."),
+        quote_block("I have returned forty-one wedding dresses to costume houses. Forty of them got the full deposit back. We do not talk about the forty-first.", "Ines Ferreira", "Aftercare & Wardrobe"),
+    ], Seo {}, true)?
+
+    let _ = demo_page(actor, "The great Fringe shortage of 1987", "/journal/the-great-fringe-shortage-of-1987", "article",
+        article_fields("Eleven productions, one van, and the August we ran out of red.", "2026-10-02", history, hector, img_fringe), [
+        text_block("", "In August 1987 eleven productions at the Edinburgh Fringe were running on Claret & Co. blood, and all of it travelled north in a single Bedford van driven by my uncle Rupert.\n\nThe van broke down outside Carlisle. For three days Edinburgh ran short of red, and the Fringe discovered what people will do for a convincing wound. One company used beetroot. Another used ketchup, and was reviewed accordingly.\n\n## What we learned\n\nWe now keep a depot in Edinburgh every August, and Rupert is no longer allowed to drive. The ketchup company went on to win an award, which we have never fully understood."),
+    ], Seo {}, true)?
+
+    let _ = demo_page(actor, "Mouth-safe is not a flavour", "/journal/mouth-safe-is-not-a-flavour", "article",
+        article_fields("What goes into No. 9, what we left out after the trials, and why actors keep asking for seconds.", "2026-09-18", craft, barnaby, img_mouth), [
+        text_block("", "No. 9 is the only shade we make that you may safely put in your mouth. It is made from food ingredients, coloured with beetroot and a touch of cochineal, and thickened so that it runs down a chin rather than off it.\n\n## The trials\n\nWe tried peppermint, which made every death scene look refreshing. We tried chocolate, which made actors linger. We settled on raspberry, faint enough that nobody notices and pleasant enough that nobody complains.\n\nIt still stains teeth for about ten minutes, which is roughly the length of a curtain call."),
+    ], Seo {}, true)?
+
+    let _ = demo_page(actor, "Notes from the dried-wound department", "/journal/notes-from-the-dried-wound-department", "article",
+        article_fields("Blood stops being red after about forty minutes. Old Wound exists for every scene set after the first act.", "2026-08-27", on_set, ottilie, img_wound), [
+        text_block("", "Continuity is the enemy of fresh blood. A wound from scene two should look older in scene nine, and audiences notice, even when they cannot say why.\n\n## Ageing a wound\n\nStart with a thin line of No. 1, let it set for five minutes, then press Old Wound into the edges with a sponge. The centre stays bright; the edges go brown and crusted, as they would after an hour.\n\nFor anything older than a day, skip the red entirely. **Nothing says Tuesday like a scab.**"),
+    ], Seo {}, true)?
+
+    // A draft that is still missing its teaser, date and picture.
+    let _ = demo_page(actor, "A Halloween survival kit", "/journal/a-halloween-survival-kit", "article", [("category", js(aftercare)), ("author", js(ines)), ("hide_in_menu", jb(true))], [
+        text_block("", "Notes for next October. Kit list so far:\n\n- Two litres of No. 1\n- One tube of Old Wound\n- Washing-up liquid, cold water, an understanding landlord"),
+    ], Seo {}, false)?
+
+    // The home page from the starter content.
+    let home = load_page(actor, "home")?
+    home.title = "Home"
+    home.fields = jobj([("hide_in_menu", jb(true)), ("order", jn(0))])
+    home.seo = Seo { title: "Claret & Co. · Fine theatrical blood since 1891", description: "Stage and film blood mixed by hand in Smithfield, London, since 1891. Five shades, trade accounts and a journal of useful mess.", image: .Some(img_hero.clone()) }
+    home.components = [
+        component("hero", [
+            ("eyebrow", js("Purveyors of fine theatrical blood · Est. 1891")), ("title", js("We put the art in arterial.")),
+            ("body", rich_value("Stage blood, film blood and the occasional bucket of something worse, mixed by hand in Smithfield for a hundred and thirty-five years. It pours like the real thing and washes out like it never happened.")),
+            ("button_label", js("See the shades")), ("button_url", js("/shades")), ("image", js(img_hero)),
+        ]),
+        component("shelf", [("title", js("The house shades")), ("intro", js("Five bloods for every occasion, from a paper cut to the last act of Titus Andronicus.")), ("shades", shade_values)]),
+        component("stats", [("entries", jlist([
+            figure_of("1891", "first bottle sold"), figure_of("40,000 l", "poured last season"),
+            figure_of("212", "productions this year"), figure_of("0", "stains we couldn't shift"),
+        ]))]),
+        component("listing", [("title", js("From the Journal")), ("source", js(journal.id)), ("template", js("article")), ("limit", jn(3))]),
+        quote_block("We used four hundred litres on the final night and the stalls were spotless by the interval. I have no idea how they do it, and I have decided not to ask.", "Dame Philippa Rook", "Director, The Duchess of Malfi"),
+        component("cards", [("title", js("Where to next")), ("cards", jlist([
+            jobj([("title", js("Read the Journal")), ("body", js("Spray angles, laundry and the summer Edinburgh ran out of red.")), ("link", js(journal.id))]),
+            jobj([("title", js("Meet the mixers")), ("body", js("Five generations, four authors and one floor that has never been clean.")), ("link", js(about.id))]),
+            jobj([("title", js("Visit the shop")), ("body", js("Try every shade on the sample arm, two minutes from Farringdon.")), ("link", js(saved_visit.id))]),
+        ]))]),
+        trade_callout(),
+    ]
+    let saved_home = save_page(actor, move home)?
+    publish_page(actor, saved_home.id, saved_home.revision, .None, .None)?
+
+    // Edits that are saved but not published yet.
+    let about_draft = load_page(actor, about.id)?
+    about_draft.components.insert(2, text_block("A new mixing room", "Next spring we open a second mixing room in Leeds, so that the north no longer depends on one van. Barnaby has already chosen the floor colour.")) ?? ()
+    let _ = save_page(actor, move about_draft)?
+}
+
+// Pictures: flat shapes in the house colours, smoothed by sampling each pixel nine times, and
+// written as PNG.
+
+const PAPER: u32 = 0xefe6d8
+const CLARET: u32 = 0x7a0e1c
+const ARTERIAL: u32 = 0xb3121f
+const INK: u32 = 0x1d1414
+
+priv struct Canvas { w: u64, h: u64, px: Vec<u8> }
+
+@derive(Copy)
+priv enum Shape {
+    Circle { x: f64, y: f64, r: f64 },
+    Ring { x: f64, y: f64, r: f64, width: f64 },
+    Ellipse { x: f64, y: f64, rx: f64, ry: f64 },
+    /// A teardrop with its round end at (x, y) and its point above.
+    Drop { x: f64, y: f64, r: f64 },
+    /// A drip hanging from `top`: a bar ending in a bulb.
+    Drip { x: f64, top: f64, len: f64, w: f64 },
+    Rect { x0: f64, y0: f64, x1: f64, y1: f64, r: f64 },
+}
+
+/// A small fixed generator, so the pictures come out the same every time.
+@derive(Copy)
+priv struct Rng { s: u64 }
+
+priv fn Rng.next(mut g: Rng) -> f64 {
+    let x = g.s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    g.s = x
+    (x >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn Rng.range(mut g: Rng, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * g.next() }
+
+priv fn Rng.seeded(seed: u64) -> Rng { Rng { s: 0x9E3779B97F4A7C15 ^ (seed * 2654435761 + 1) } }
+
+priv fn Canvas.new(w: u64, h: u64, bg: u32) -> Canvas {
+    let px: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for _ in 0..w * h {
+        px.push((bg >> 16).to_u8())
+        px.push(((bg >> 8) & 0xff).to_u8())
+        px.push((bg & 0xff).to_u8())
+    }
+    Canvas { w, h, px }
+}
+
+priv fn mix(old: u8, new: u32, a: f64) -> u8 {
+    let v = old.to_f64() * (1.0 - a) + new.to_f64() * a
+    std.f64.round(std.f64.min(255.0, std.f64.max(0.0, v))).to_u8()
+}
+
+priv fn Canvas.blend(mut cv: Canvas, x: u64, y: u64, c: u32, a: f64) {
+    let at = (y * cv.w + x) * 3
+    cv.px[at] = mix(cv.px[at], c >> 16, a)
+    cv.px[at + 1] = mix(cv.px[at + 1], (c >> 8) & 0xff, a)
+    cv.px[at + 2] = mix(cv.px[at + 2], c & 0xff, a)
+}
+
+priv fn inside(s: Shape, x: f64, y: f64) -> bool {
+    match s {
+        .Circle { x: cx, y: cy, r } => (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r,
+        .Ring { x: cx, y: cy, r, width } => {
+            let d = std.f64.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy))
+            d <= r && d >= r - width
+        },
+        .Ellipse { x: cx, y: cy, rx, ry } => ((x - cx) / rx) * ((x - cx) / rx) + ((y - cy) / ry) * ((y - cy) / ry) <= 1.0,
+        .Drop { x: cx, y: cy, r } => {
+            let dx = x - cx
+            let dy = y - cy
+            if dx * dx + dy * dy <= r * r { return true }
+            // The cone from the point, 2.6 radii above the centre, to where it touches the circle.
+            let d = r * 2.6
+            let ty = 0.0 - r * r / d
+            let tx = r * std.f64.sqrt(1.0 - (r * r) / (d * d))
+            if dy < 0.0 - d || dy > ty { return false }
+            std.f64.abs(dx) <= tx * (dy + d) / (ty + d)
+        },
+        .Drip { x: cx, top, len, w } => {
+            if std.f64.abs(x - cx) <= w / 2.0 && y >= top && y <= top + len { return true }
+            let r = w * 0.62
+            (x - cx) * (x - cx) + (y - top - len) * (y - top - len) <= r * r
+        },
+        .Rect { x0, y0, x1, y1, r } => {
+            if x < x0 || x > x1 || y < y0 || y > y1 { return false }
+            let nx = std.f64.max(x0 + r, std.f64.min(x, x1 - r))
+            let ny = std.f64.max(y0 + r, std.f64.min(y, y1 - r))
+            (x - nx) * (x - nx) + (y - ny) * (y - ny) <= r * r
+        },
+    }
+}
+
+/// The box a shape stays within, as (x0, y0, x1, y1).
+priv fn bounds(s: Shape) -> (f64, f64, f64, f64) {
+    match s {
+        .Circle { x, y, r } => (x - r, y - r, x + r, y + r),
+        .Ring { x, y, r, .. } => (x - r, y - r, x + r, y + r),
+        .Ellipse { x, y, rx, ry } => (x - rx, y - ry, x + rx, y + ry),
+        .Drop { x, y, r } => (x - r, y - r * 2.7, x + r, y + r),
+        .Drip { x, top, len, w } => (x - w, top, x + w, top + len + w),
+        .Rect { x0, y0, x1, y1, .. } => (x0, y0, x1, y1),
+    }
+}
+
+priv fn clamp_px(v: f64, max: u64) -> u64 {
+    if v <= 0.0 { return 0 }
+    let n = std.f64.floor(v).to_u64()
+    if n > max { max } else { n }
+}
+
+priv fn Canvas.fill(mut cv: Canvas, s: Shape, c: u32, alpha: f64) {
+    let (bx0, by0, bx1, by1) = bounds(s)
+    let x0 = clamp_px(bx0 - 1.0, cv.w)
+    let x1 = clamp_px(bx1 + 2.0, cv.w)
+    let y0 = clamp_px(by0 - 1.0, cv.h)
+    let y1 = clamp_px(by1 + 2.0, cv.h)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let hits: u64 = 0
+            for sy in 0..3 {
+                for sx in 0..3 {
+                    let fx = x.to_f64() + (sx.to_f64() + 0.5) / 3.0
+                    let fy = y.to_f64() + (sy.to_f64() + 0.5) / 3.0
+                    if inside(s, fx, fy) { hits += 1 }
+                }
+            }
+            if hits > 0 { cv.blend(x, y, c, alpha * hits.to_f64() / 9.0) }
+        }
+    }
+}
+
+priv fn crc32(bytes: [u8]) -> u32 {
+    let table: Vec<u32> = []
+    for n in 0..256 {
+        let c: u32 = n.to_u32()
+        for _ in 0..8 { c = if (c & 1) == 1 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 } }
+        table.push(c)
+    }
+    let crc: u32 = 0xFFFFFFFF
+    for b in bytes { crc = table[((crc ^ b.to_u32()) & 0xff).to_u64()] ^ (crc >> 8) }
+    crc ^ 0xFFFFFFFF
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+priv fn png_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    push_be32(mut out, data.len().to_u32())
+    let body: Vec<u8> = std.bytes.of_str(kind)
+    for b in data { body.push(b) }
+    for b in body { out.push(b) }
+    push_be32(mut out, crc32(body))
+}
+
+/// The canvas as a PNG, each row stored as differences from the pixel to its left.
+@overflow(wrap)
+priv fn Canvas.png(cv: Canvas) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(cv.h * (cv.w * 3 + 1))
+    let stride = cv.w * 3
+    for y in 0..cv.h {
+        raw.push(1)
+        let row = y * stride
+        for i in 0..stride {
+            let left: u8 = if i >= 3 { cv.px[row + i - 3] } else { 0 }
+            raw.push(cv.px[row + i] - left)
+        }
+    }
+    let out: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    let head: Vec<u8> = []
+    push_be32(mut head, cv.w.to_u32())
+    push_be32(mut head, cv.h.to_u32())
+    for b in [8u8, 2, 0, 0, 0] { head.push(b) }
+    png_chunk(mut out, "IHDR", head)
+    png_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    png_chunk(mut out, "IEND", [])
+    out
+}
+
+/// A drop falling into a small pool, with a crown of droplets.
+priv fn art_drop(w: u64, h: u64, seed: u64) -> Vec<u8> {
+    let g = Rng.seeded(seed)
+    let cv = Canvas.new(w, h, PAPER)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let cx = fw * g.range(0.55, 0.66)
+    let pool_y = fh * 0.8
+    cv.fill(.Ellipse { x: cx, y: pool_y + fh * 0.02, rx: fw * 0.27, ry: fh * 0.07 }, 0xdcd0bd, 1.0)
+    cv.fill(.Ellipse { x: cx, y: pool_y, rx: fw * 0.22, ry: fh * 0.055 }, CLARET, 1.0)
+    cv.fill(.Ellipse { x: cx - fw * 0.03, y: pool_y - fh * 0.012, rx: fw * 0.12, ry: fh * 0.022 }, ARTERIAL, 0.9)
+    for i in 0..9 {
+        let a = std.f64.PI * (0.08 + 0.84 * i.to_f64() / 8.0)
+        let reach = fw * g.range(0.16, 0.25)
+        let lift = fh * g.range(0.03, 0.12)
+        let px = cx - std.f64.cos(a) * reach
+        let py = pool_y - std.f64.sin(a) * lift - fh * 0.02
+        cv.fill(.Circle { x: px, y: py, r: fh * g.range(0.006, 0.016) }, ARTERIAL, 1.0)
+    }
+    let r = fh * 0.1
+    let dy = fh * 0.42
+    cv.fill(.Drop { x: cx, y: dy, r }, ARTERIAL, 1.0)
+    cv.fill(.Ellipse { x: cx - r * 0.38, y: dy - r * 0.25, rx: r * 0.16, ry: r * 0.3 }, 0xffffff, 0.45)
+    cv.fill(.Drop { x: cx + fw * 0.17, y: fh * 0.2, r: r * 0.28 }, ARTERIAL, 1.0)
+    cv.fill(.Drop { x: cx - fw * 0.2, y: fh * 0.28, r: r * 0.18 }, CLARET, 1.0)
+    cv.png()
+}
+
+priv fn art_swatches(w: u64, h: u64) -> Vec<u8> {
+    let cv = Canvas.new(w, h, 0xf3ece0)
+    let colours: [u32; 5] = [0xb3121f, 0x6e0b14, 0x3d1410, 0x9e1a2a, 0x5d8a3a]
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let r = fh * 0.24
+    for i in 0..5 {
+        let x = fw * 0.5 + (i.to_f64() - 2.0) * r * 1.15
+        let y = fh * 0.5 + (if i % 2 == 0 { 0.0 - fh * 0.04 } else { fh * 0.04 })
+        cv.fill(.Circle { x: x + 6.0, y: y + 10.0, r }, 0xd9ccb6, 0.7)
+        cv.fill(.Circle { x, y, r }, colours[i], 0.9)
+    }
+    cv.png()
+}
+
+priv fn art_bottles(w: u64, h: u64) -> Vec<u8> {
+    let cv = Canvas.new(w, h, INK)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let shelf = fh * 0.8
+    cv.fill(.Rect { x0: 0.0, y0: shelf, x1: fw, y1: fh, r: 0.0 }, 0x3a2620, 1.0)
+    cv.fill(.Rect { x0: 0.0, y0: shelf, x1: fw, y1: shelf + 6.0, r: 0.0 }, 0x5a3b2e, 1.0)
+    let reds: [u32; 3] = [0x6e0b14, 0xb3121f, 0x3d1410]
+    let xs: [f64; 3] = [0.28, 0.52, 0.75]
+    let heights: [f64; 3] = [0.42, 0.56, 0.36]
+    let widths: [f64; 3] = [0.15, 0.17, 0.13]
+    for i in 0..3 {
+        let x = fw * xs[i]
+        let bw = fw * widths[i]
+        let top = shelf - fh * heights[i]
+        let neck = bw * 0.32
+        cv.fill(.Rect { x0: x - neck / 2.0 - 4.0, y0: top - fh * 0.15, x1: x + neck / 2.0 + 4.0, y1: top - fh * 0.11, r: 4.0 }, 0x8a6a48, 1.0)
+        cv.fill(.Rect { x0: x - neck / 2.0, y0: top - fh * 0.11, x1: x + neck / 2.0, y1: top + 20.0, r: 3.0 }, 0x3b2a2a, 1.0)
+        cv.fill(.Rect { x0: x - bw / 2.0, y0: top, x1: x + bw / 2.0, y1: shelf, r: bw * 0.18 }, 0x3b2a2a, 1.0)
+        cv.fill(.Rect { x0: x - bw / 2.0 + 6.0, y0: top + fh * heights[i] * 0.22, x1: x + bw / 2.0 - 6.0, y1: shelf - 6.0, r: bw * 0.14 }, reds[i], 1.0)
+        cv.fill(.Rect { x0: x - bw * 0.36, y0: top + fh * heights[i] * 0.42, x1: x + bw * 0.36, y1: top + fh * heights[i] * 0.7, r: 3.0 }, 0xe8dcc4, 1.0)
+        cv.fill(.Rect { x0: x - bw * 0.3, y0: top + fh * heights[i] * 0.5, x1: x + bw * 0.3, y1: top + fh * heights[i] * 0.5 + 4.0, r: 0.0 }, CLARET, 1.0)
+        cv.fill(.Rect { x0: x - bw * 0.36, y0: top + 12.0, x1: x - bw * 0.28, y1: shelf - 16.0, r: 3.0 }, 0xffffff, 0.12)
+    }
+    cv.png()
+}
+
+/// Paint running down from a band along the top.
+priv fn art_drips(w: u64, h: u64, seed: u64) -> Vec<u8> {
+    let g = Rng.seeded(seed)
+    let cv = Canvas.new(w, h, PAPER)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let band = fh * 0.14
+    cv.fill(.Rect { x0: 0.0, y0: 0.0, x1: fw, y1: band, r: 0.0 }, CLARET, 1.0)
+    let x = g.range(10.0, 40.0)
+    while x < fw {
+        let dw = g.range(10.0, 34.0)
+        let len = fh * std.f64.pow(g.next(), 2.2) * 0.7 + 6.0
+        cv.fill(.Drip { x, top: band - 4.0, len, w: dw }, CLARET, 1.0)
+        if g.next() < 0.3 { cv.fill(.Drop { x, y: band + len + dw * 2.4 + g.range(10.0, 60.0), r: dw * 0.4 }, CLARET, 1.0) }
+        x += dw + g.range(8.0, 70.0)
+    }
+    cv.png()
+}
+
+/// A poured pool seen from above, in rings.
+priv fn art_rings(w: u64, h: u64) -> Vec<u8> {
+    let cv = Canvas.new(w, h, PAPER)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let colours: [u32; 6] = [0xe4d5c4, 0x6e0b14, 0x7a0e1c, 0x9b1424, 0xb3121f, 0xc8303a]
+    for i in 0..6 {
+        let k = 1.0 - i.to_f64() * 0.15
+        cv.fill(.Ellipse { x: fw * 0.5 + i.to_f64() * 6.0, y: fh * 0.56 + i.to_f64() * 3.0, rx: fw * 0.42 * k, ry: fh * 0.34 * k }, colours[i], 1.0)
+    }
+    cv.fill(.Ellipse { x: fw * 0.44, y: fh * 0.46, rx: fw * 0.05, ry: fh * 0.025 }, 0xffffff, 0.35)
+    cv.png()
+}
+
+/// A spray fanning out from the left, in big drops near the source and fine ones further on.
+priv fn art_splatter(w: u64, h: u64, seed: u64) -> Vec<u8> {
+    let g = Rng.seeded(seed)
+    let cv = Canvas.new(w, h, 0xeee7dc)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let sx = fw * 0.18
+    let sy = fh * 0.62
+    cv.fill(.Circle { x: sx, y: sy, r: fh * 0.09 }, ARTERIAL, 1.0)
+    for _ in 0..140 {
+        let a = g.range(-0.75, 0.3)
+        let d = fw * std.f64.pow(g.next(), 0.8) * 0.75
+        let r = std.f64.max(1.5, fh * 0.05 * (1.0 - d / (fw * 0.8)) * g.range(0.2, 1.0))
+        let x = sx + std.f64.cos(a) * d
+        let y = sy + std.f64.sin(a) * d
+        let c = if g.next() < 0.3 { CLARET } else { ARTERIAL }
+        cv.fill(.Circle { x, y, r }, c, 1.0)
+        if g.next() < 0.25 { cv.fill(.Drip { x, top: y, len: g.range(10.0, 70.0), w: r * 0.6 }, c, 1.0) }
+    }
+    cv.png()
+}
+
+/// Old drops: dark rims with paler, dried centres.
+priv fn art_dried(w: u64, h: u64, seed: u64) -> Vec<u8> {
+    let g = Rng.seeded(seed)
+    let cv = Canvas.new(w, h, 0xe9e0d0)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    for _ in 0..34 {
+        let x = g.range(0.0, fw)
+        let y = g.range(0.0, fh)
+        let r = fh * std.f64.pow(g.next(), 2.0) * 0.12 + 4.0
+        cv.fill(.Circle { x, y, r }, 0x4a1a14, 0.95)
+        cv.fill(.Circle { x: x + r * 0.1, y: y + r * 0.1, r: r * 0.72 }, 0x6b2a1e, 0.85)
+        cv.fill(.Ring { x, y, r: r * 0.95, width: std.f64.max(1.5, r * 0.08) }, 0x2a0d0a, 0.7)
+    }
+    cv.png()
+}
+
+/// A silhouette on a coloured ground, with a different hat or detail for each person.
+priv fn art_portrait(size: u64, who: u64) -> Vec<u8> {
+    let grounds: [u32; 4] = [CLARET, 0xb08d57, 0x3d4a52, 0x5c3a4e]
+    let cv = Canvas.new(size, size, grounds[(who - 1) % 4])
+    let s = size.to_f64()
+    let fg: u32 = PAPER
+    cv.fill(.Ellipse { x: s * 0.5, y: s * 1.04, rx: s * 0.38, ry: s * 0.3 }, fg, 1.0)
+    cv.fill(.Rect { x0: s * 0.44, y0: s * 0.55, x1: s * 0.56, y1: s * 0.8, r: 0.0 }, fg, 1.0)
+    cv.fill(.Ellipse { x: s * 0.5, y: s * 0.44, rx: s * 0.16, ry: s * 0.2 }, fg, 1.0)
+    if who == 1 {
+        // A bowler hat.
+        cv.fill(.Ellipse { x: s * 0.5, y: s * 0.29, rx: s * 0.24, ry: s * 0.035 }, INK, 1.0)
+        cv.fill(.Ellipse { x: s * 0.5, y: s * 0.24, rx: s * 0.15, ry: s * 0.11 }, INK, 1.0)
+    } else if who == 2 {
+        // Round spectacles.
+        cv.fill(.Ring { x: s * 0.44, y: s * 0.43, r: s * 0.055, width: s * 0.012 }, INK, 1.0)
+        cv.fill(.Ring { x: s * 0.56, y: s * 0.43, r: s * 0.055, width: s * 0.012 }, INK, 1.0)
+        cv.fill(.Rect { x0: s * 0.49, y0: s * 0.425, x1: s * 0.51, y1: s * 0.435, r: 0.0 }, INK, 1.0)
+    } else if who == 3 {
+        // Hair in a bun.
+        cv.fill(.Circle { x: s * 0.5, y: s * 0.2, r: s * 0.08 }, fg, 1.0)
+        cv.fill(.Ellipse { x: s * 0.5, y: s * 0.33, rx: s * 0.17, ry: s * 0.1 }, fg, 1.0)
+    } else {
+        // A top hat.
+        cv.fill(.Ellipse { x: s * 0.5, y: s * 0.28, rx: s * 0.24, ry: s * 0.03 }, INK, 1.0)
+        cv.fill(.Rect { x0: s * 0.37, y0: s * 0.06, x1: s * 0.63, y1: s * 0.28, r: 4.0 }, INK, 1.0)
+        cv.fill(.Rect { x0: s * 0.37, y0: s * 0.22, x1: s * 0.63, y1: s * 0.25, r: 0.0 }, ARTERIAL, 1.0)
+    }
+    // A single drop on the collar, as a signature.
+    cv.fill(.Drop { x: s * 0.66, y: s * 0.86, r: s * 0.028 }, ARTERIAL, 1.0)
+    cv.png()
+}
