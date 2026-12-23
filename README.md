@@ -76,7 +76,7 @@ A site that wants click-to-edit puts `data-sg-component="<component id>"` on eac
 
 - Blood's cryptography, including TLS and the Argon2id behind passwords, has had no outside audit.
 - A runtime error in Blood, such as an integer overflow, ends the process instead of one request. The CMS serves from several worker processes and starts one again when it stops, so such a bug fails the requests that worker holds, not the CMS. See [Workers](docs/deployment.md#workers).
-- Blood's HTTP server accepts at most 32 header lines and 8 KiB of headers per request, and answers 431 beyond that. A proxy that adds many headers can reach it.
+- SiteGore builds with a copy of Blood's HTTP package that accepts up to 100 header lines and 32 KiB of headers per request, instead of 32 lines and 8 KiB. See `vendor/http/PATCHES.md`.
 - Blood's PostgreSQL client connects over IPv4 only and refuses a certificate it cannot verify, hence `sslmode=disable` on private networks.
 - While other requests are in flight, a 10 MB upload can take several seconds and slow them down. The cause is in Blood's HTTP server.
 - Eight wrong passwords lock a username for ten minutes, for its owner too.
