@@ -67,7 +67,7 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 8, name: "media hash", up: MEDIA_HASH },
         sql.Migration { version: 9, name: "openid", up: OPENID },
         sql.Migration { version: 10, name: "devices", up: DEVICES },
-        sql.Migration { version: 11, name: "groups", up: GROUPS }])?
+        sql.Migration { version: 12, name: "groups", up: GROUPS }])?
 }
 
 const UNDO: str = """
