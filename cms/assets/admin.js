@@ -275,7 +275,7 @@
     if (type === "select") goTo(event.data.component, event.data.field, true, event.data.inPage);
     if (type === "edit") editFromPage(event.data);
     if (type === "paste") tell(now, { type: "insert", html: cleanHtml(event.data.html, event.data.text) });
-    if (type === "act") actFromPage(event.data.action, event.data.component);
+    if (type === "act") actFromPage(event.data);
   });
 
   // ---- Editing on the page ----
@@ -290,7 +290,8 @@
   const pageModel = () => {
     const fields = {};
     for (const box of $$("#editor [data-field]")) {
-      const kind = $(".rich-body", box) ? "rich" : $(":scope > textarea", box) ? "textarea" : $(":scope > input:not([type]):not([list])", box) ? "text" : "";
+      const kind = $(".rich-body", box) ? "rich" : $(":scope > textarea", box) ? "textarea" : $(":scope > input:not([type]):not([list])", box) ? "text"
+        : $('[data-media="image"]', box) ? "media" : "";
       if (!kind) continue;
       const own = /^c\.([^.]+)\.(.+)$/.exec(box.dataset.field);
       const [id, path] = own ? [own[1], own[2]] : ["", box.dataset.field.replace(/^f\./, "")];
@@ -336,11 +337,14 @@
   };
 
   /** A component tool pressed on the page: the same as its button in the form. */
-  const actFromPage = async (action, component) => {
+  const actFromPage = async ({ action, component, field, item }) => {
     const form = $("[data-autosave]");
     if (!form) return;
     if (action === "undo") { const undo = $("[data-undo]", form); return undo && !undo.disabled && submit(form, undo); }
     if (action === "parent") return goTo(component);
+    // A shared item opens beside the page, which stays as it is.
+    if (action === "item") return window.open(`/admin/items/${encodeURIComponent(item)}`, "_blank");
+    if (action === "media") { const box = $("[data-media]", fieldBox(component, field) ?? document.createElement("div")); return box && chooseMedia(box); }
     if (action !== "add") {
       const button = $(`button[name="do"][value="${CSS.escape(`${action}:${component}`)}"]`, form);
       return button && submit(form, button);
