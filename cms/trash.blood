@@ -47,10 +47,25 @@ pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.
     to
 }
 
+/// Deletes a page or item from the trash for good, before its time is up.
+pub fn purge_from_trash(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if sql"DELETE FROM trash WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+fn trash_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let id = f.get("id")
+    if f.get("do") == "purge" {
+        purge_from_trash(ctx.actor, id)?
+        return redirect("/admin/trash?done=purged")
+    }
+    redirect("${restore_from_trash(ctx.actor, id)?}?done=returned")
+}
+
 fn trash_screen(ctx: Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let rows = [kit.html"""
         <li class="line"><div><b>${r.title}</b><span class="path">${if r.kind == "page" { r.slug } else { "Shared content" }}</span></div><span class="meta">${when_html(r.deleted_at)}, ${r.deleted_by}</span>
-        <form method="post" action="/admin/trash">${token(ctx)}<button name="id" value="${r.id}">Restore</button></form></li>
+        <form class="row" method="post" action="/admin/trash">${token(ctx)}<input type="hidden" name="id" value="${r.id}"><button name="do" value="restore">Restore</button><button name="do" value="purge" class="quiet danger" data-confirm="Delete ${r.title} for good? Nobody can restore it afterwards.">${icon("trash")}Delete for good</button></form></li>
         """ for r in list_trash(ctx.actor)?]
     let empty = kit.html.when(rows.len() == 0, kit.html"<p class=\"empty\">Nothing was deleted in the last $TRASH_DAYS days.</p>")
     screen(ctx, "Deleted", "/admin", false, kit.html"""

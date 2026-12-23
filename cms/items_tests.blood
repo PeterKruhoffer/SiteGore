@@ -224,6 +224,11 @@ test "deletes refuse while something still uses the page, item or definition" {
                 let _ = restore_from_trash(boss(), lone.id)?
                 assert load_page(boss(), lone.id)?.title == "Lone" && live_content("/lone")? is .None
                 assert [r.id.clone() for r in list_trash(boss())?] == [taker.id.clone()]
+                // Deleting one for good leaves the trash without it, and takes an administrator.
+                let refused = try { purge_from_trash(Actor { id: "rita", name: "Rita", role: .Reviewer, paths: [] }, taker.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert refused && list_trash(boss())?.len() == 1
+                purge_from_trash(boss(), taker.id)?
+                assert list_trash(boss())?.len() == 0 && load_page(boss(), lone.id)?.title == "Lone"
                 assert event_kinds()?.contains("page.unpublished")
             }
         }
