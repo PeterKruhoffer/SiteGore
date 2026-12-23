@@ -49,7 +49,7 @@ fn respond(assets: Assets, kept: std.sync.Mutex<Answers>, req: http.Request, pat
 {
     if pattern == "/api/headless/component-types/{id}" { return register_component_type(req)?.with_header("Cache-Control", "no-store") }
     if pattern.starts_with("/api/headless/") { return headless(req, pattern[14..], kept)? }
-    if pattern.starts_with("/api/") || pattern == "/mcp" { return api(req, pattern)? }
+    if pattern.starts_with("/api/") || pattern.starts_with("/.well-known/") || pattern == "/mcp" { return api(req, pattern)? }
     if pattern.starts_with("/media/") { return serve_media(req.param(0) ?? "")? }
     if pattern == "/assets/{file}" { return assets.serve(req.param(0) ?? "") }
     if pattern == "/health" {

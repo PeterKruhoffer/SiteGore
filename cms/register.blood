@@ -4,7 +4,7 @@
 namespace sitegore
 
 pub fn register_component_type(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    let .Some(name) = key_name(req, "components")? else {
+    let .Some(name) = key_name(sha256_hex(req.bearer() ?? ""), "components")? else {
         return api_error(401, "send a key that registers component types as Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer")
     }
     let id = req.param(0) ?? ""

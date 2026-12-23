@@ -40,7 +40,7 @@ pub fn mcp(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, st
     if !same_origin(req) { return api_error(403, "requests from web pages on other sites are refused") }
     let .Some(agent) = agent_of(req)? else {
         return api_error(401, "send a SiteGore agent token as Authorization: Bearer <token>")
-            .with_header("WWW-Authenticate", "Bearer")
+            .with_header("WWW-Authenticate", "Bearer resource_metadata=\"${origin_of(req)}/.well-known/oauth-protected-resource\"")
     }
     let msg = std.json.Value.parse_bytes(req.body_bytes()) catch { _ => return rpc_error("null", -32700, "The body is not JSON") }
     if !msg.is_object() { return rpc_error("null", -32600, "Send one JSON-RPC message per request") }

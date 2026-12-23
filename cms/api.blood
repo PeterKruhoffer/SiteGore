@@ -1,7 +1,10 @@
-/// Routes for programs rather than people: MCP for agents, and moving content.
+/// Routes for programs rather than people: MCP, OAuth for agents, and moving content.
 namespace sitegore
 
-const API_PATHS: [str; 3] = ["/mcp", "/api/export", "/api/import"]
+const API_PATHS: [str; 8] = [
+    "/mcp", "/api/export", "/api/import", "/api/oauth/register", "/api/oauth/token", "/api/oauth/revoke",
+    "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server",
+]
 
 fn api(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if pattern == "/mcp" { return mcp(req)? }
