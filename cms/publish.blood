@@ -25,7 +25,7 @@ pub fn live_page(id: str) -> Option<LiveRow> needs { sql.Db } fails { sql.Error 
 /// The draft exactly as publishing would put it live. Fails while something required is missing.
 pub fn snapshot_page(page: Page, k: Known) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
     let live = page.clone()
-    live.components.retain({ c => !c.hidden })
+    live.components = visible_components(live.components)
     let problems = check_page(live, k)
     if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
     snapshot_unchecked(move live, k)?
@@ -33,7 +33,7 @@ pub fn snapshot_page(page: Page, k: Known) -> Snapshot needs { sql.Db } fails { 
 
 /// A snapshot of a draft that may still have gaps, for previews.
 fn snapshot_unchecked(move page: Page, k: Known) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
-    page.components.retain({ c => !c.hidden })
+    page.components = visible_components(page.components)
     let .Some(template) = k.template(page.template_id) else { fail .Bad { message: "The page's template no longer exists" } }
     let refs = page_refs(page, template, k.component_types)
     let used: Vec<ComponentType> = [t.clone() for t in k.component_types if page.components.any({ c => c.type_id == t.id })]

@@ -1,0 +1,102 @@
+/// Components inside components: how deep they sit, what goes live, and what check_page refuses.
+namespace sitegore
+
+/// `box` holds up to two `note`s or `box`es in its region `inside`; `pair` holds only notes.
+fn nest_known() -> Known {
+    Known {
+        component_types: [
+            ComponentType { id: "box", name: "Box", regions: [Region { name: "inside", allowed_component_types: ["box", "note"], max_components: 2 }] },
+            ComponentType { id: "pair", name: "Pair", regions: [Region { name: "inside", allowed_component_types: ["note"], max_components: 2 }] },
+            ComponentType { id: "note", name: "Note" },
+        ],
+        templates: [Template { id: "t", name: "T", regions: [Region { name: "main", allowed_component_types: ["box", "pair", "note"], max_components: 2 }] }],
+    }
+}
+
+fn nest_c(id: str, type_id: str, parent: str = "", slot: str = "inside", hidden: bool = false) -> Component {
+    if parent.len() == 0 { return Component { id: id.clone(), type_id: type_id.clone(), slot: "main", fields: std.json.Value.Null, hidden } }
+    Component { id: id.clone(), type_id: type_id.clone(), slot: slot.clone(), parent: .Some(parent.clone()), fields: std.json.Value.Null, hidden }
+}
+
+fn nest_page(move components: Vec<Component>) -> Page {
+    Page { id: "p", title: "P", slug: "/p", template_id: "t", components, fields: std.json.Value.Null, revision: 1 }
+}
+
+fn nest_problems(move components: Vec<Component>) -> Vec<str> {
+    [p.message.clone() for p in check_page(nest_page(components), nest_known())]
+}
+
+test "nesting depth counts levels from the page and refuses loops" {
+    let cs: Vec<Component> = [nest_c("a", "box"), nest_c("b", "box", "a"), nest_c("c", "note", "b"), nest_c("x", "box", "y"), nest_c("y", "box", "x")]
+    assert (nesting_depth(cs, "a") ?? 0) == 1
+    assert (nesting_depth(cs, "c") ?? 0) == 3
+    assert nesting_depth(cs, "x") is .None
+    assert nesting_depth(cs, "nobody") is .None
+    // Everything inside, at any depth, but not a sibling.
+    let more: Vec<Component> = [nest_c("a", "box"), nest_c("n", "note"), nest_c("c", "note", "b"), nest_c("b", "box", "a")]
+    assert inside_of(more, "a") == ["b", "c"]
+    assert inside_of(more, "n").len() == 0
+}
+
+test "hiding a component hides what is inside it, and orphans never go live" {
+    let cs: Vec<Component> = [
+        nest_c("a", "box"), nest_c("b", "box", "a", "inside", true), nest_c("c", "note", "b"), nest_c("d", "note", "a"),
+        nest_c("e", "note", "gone"), nest_c("f", "note"),
+    ]
+    assert [c.id.clone() for c in visible_components(cs)] == ["a", "d", "f"]
+}
+
+test "a valid nested page has no problems, and old pages without parents still check" {
+    assert nest_problems([nest_c("a", "box"), nest_c("b", "box", "a"), nest_c("c", "note", "b"), nest_c("d", "note", "a")]).len() == 0
+    assert nest_problems([nest_c("a", "note"), nest_c("b", "note")]).len() == 0
+}
+
+test "check_page refuses unknown parents, loops, a sixth level, wrong types and full regions" {
+    let orphan = nest_problems([nest_c("a", "note", "gone")])
+    assert orphan == ["Note is inside a component that no longer exists"]
+
+    let looped = nest_problems([nest_c("x", "box", "y"), nest_c("y", "box", "x")])
+    assert looped.len() == 2
+    assert looped.all({ m => m == "Box is inside itself" })
+
+    // Five levels are fine; the sixth is refused, on that component only.
+    let five: Vec<Component> = [nest_c("l1", "box"), nest_c("l2", "box", "l1"), nest_c("l3", "box", "l2"), nest_c("l4", "box", "l3"), nest_c("l5", "note", "l4")]
+    assert nest_problems(five).len() == 0
+    let six: Vec<Component> = [nest_c("l1", "box"), nest_c("l2", "box", "l1"), nest_c("l3", "box", "l2"), nest_c("l4", "box", "l3"), nest_c("l5", "box", "l4"), nest_c("l6", "note", "l5")]
+    assert nest_problems(six) == ["Components nest at most 5 levels deep, and Note is on level 6"]
+
+    // The parent's region decides: a pair takes notes, not boxes, and has no region "other".
+    assert nest_problems([nest_c("p", "pair"), nest_c("b", "box", "p")]) == ["Box is not allowed in inside"]
+    assert nest_problems([nest_c("p", "pair"), nest_c("n", "note", "p", "other")]) == ["Pair has no region called other. Move or remove Note"]
+
+    // The limit counts per parent and region: three notes in one box are too many, while two
+    // boxes with two notes each leave the page's own region at two.
+    let crowded = nest_problems([nest_c("a", "box"), nest_c("n1", "note", "a"), nest_c("n2", "note", "a"), nest_c("n3", "note", "a")])
+    assert crowded == ["inside in Box holds at most 2 components, and has 3"]
+    let spread: Vec<Component> = [nest_c("a", "box"), nest_c("b", "box"), nest_c("n1", "note", "a"), nest_c("n2", "note", "a"), nest_c("n3", "note", "b"), nest_c("n4", "note", "b")]
+    assert nest_problems(spread).len() == 0
+}
+
+test "a component type that another type's region allows cannot be deleted" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                save_component_type(boss(), ComponentType { id: "note", name: "Note", fields: [Field { name: "title", label: "Title", kind: .Text }] })?
+                let unknown = try { save_component_type(boss(), ComponentType { id: "box", name: "Box", fields: [Field { name: "title", label: "Title", kind: .Text }], regions: [Region { name: "inside", allowed_component_types: ["ghost"] }] })?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert unknown
+                save_component_type(boss(), ComponentType { id: "box", name: "Box", fields: [Field { name: "title", label: "Title", kind: .Text }], regions: [Region { name: "inside", allowed_component_types: ["box", "note"] }] })?
+                let refused = try { delete_component_type(boss(), "note")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert refused
+                // Allowing itself does not keep a type alive.
+                delete_component_type(boss(), "box")?
+                delete_component_type(boss(), "note")?
+            }
+        }
+    }
+}
