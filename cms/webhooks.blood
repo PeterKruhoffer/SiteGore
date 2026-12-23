@@ -9,6 +9,7 @@ pub struct Event {
     event: str,
     @std.Json(omit_empty: true) page_id: Option<str> = .None,
     @std.Json(omit_empty: true) item_id: Option<str> = .None,
+    @std.Json(omit_empty: true) component_id: Option<str> = .None,
     revision: Option<i64> = .None,
     slug: Option<str> = .None,
     /// Every path whose content changed.

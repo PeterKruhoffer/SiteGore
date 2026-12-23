@@ -173,6 +173,11 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
         unpublish_page(actor, id, "")?
         return redirect("$to?done=unpublished")
     }
+    if verb == "offline" {
+        remember_draft(page)?
+        unpublish_component(actor, id, page.revision, what)?
+        return redirect("$to?done=component-offline#c-$what")
+    }
     if verb == "expiry" {
         set_expiry(actor, id, f.time("live_until"))?
         return redirect("$to?done=expiry")
@@ -321,7 +326,11 @@ fn open_preview(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Cloc
 }
 
 /// What the outline of a page's components is drawn from.
-priv struct Outline { page: Page, k: Known, ch: Choices, problems: Vec<Problem> }
+priv struct Outline {
+    page: Page, k: Known, ch: Choices, problems: Vec<Problem>,
+    /// The components on the live page, when the member may take them off it.
+    live: Vec<str>,
+}
 
 /// A line that tells components of one type apart: the title, or the first text.
 priv fn excerpt_of(c: Component, def: Option<ComponentType>) -> str {
@@ -360,6 +369,7 @@ priv fn component_card(o: Outline, c: Component, def: Option<ComponentType>) -> 
     let body = match def { .Some(d) => inputs(d.fields, c.fields, "c.${c.id}.", o.ch), .None => kit.html"<p>Its type was deleted. Remove it before publishing.</p>" }
     let eye = if c.hidden { kit.html"<button name=\"do\" value=\"show:${c.id}\" class=\"quiet\">${icon("eye")}Show on the site</button>" }
         else { kit.html"<button name=\"do\" value=\"hide:${c.id}\" class=\"quiet\">${icon("hidden")}Hide</button>" }
+    let offline = kit.html.when(o.live.contains(c.id), kit.html"<button name=\"do\" value=\"offline:${c.id}\" class=\"quiet danger\" data-confirm=\"Take $name off the live page now? Your other edits stay unpublished.\">${icon("out")}Take offline now</button>")
     let outer = ancestors(o.page, c)
     let path = if outer.len() == 0 { kit.html.none() } else {
         let steps = [kit.html"<button type=\"button\" class=\"link\" data-go=\"${a.id}\" data-up>${type_name(o.k, a)}</button><span aria-hidden=\"true\">›</span>" for a in outer]
@@ -373,7 +383,7 @@ priv fn component_card(o: Outline, c: Component, def: Option<ComponentType>) -> 
         <input type="hidden" name="component" value="${c.id}"><input type="hidden" name="slot.${c.id}" value="${c.slot}" data-slot><input type="hidden" name="parent.${c.id}" value="${c.parent ?? ""}" data-parent-input>
         <div class="component-body">$path$body$note
         <div class="row tools"><button name="do" value="up:${c.id}" class="quiet" aria-label="Move up">${icon("up")}</button><button name="do" value="down:${c.id}" class="quiet" aria-label="Move down">${icon("down")}</button>
-        <button name="do" value="copy:${c.id}" class="quiet">${icon("copy")}Duplicate</button>$eye<button name="do" value="remove:${c.id}" class="quiet danger">${icon("trash")}Remove</button></div></div></details>
+        <button name="do" value="copy:${c.id}" class="quiet">${icon("copy")}Duplicate</button>$eye$offline<button name="do" value="remove:${c.id}" class="quiet danger">${icon("trash")}Remove</button></div></div></details>
         """
 }
 
@@ -430,7 +440,10 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
     let can_undo = sql"SELECT count(*) FROM undo WHERE page_id = $id".scalar<i64>()? > 0
 
     let regions: Vec<kit.html.Html> = []
-    let o = Outline { page: page.clone(), k: k.clone(), ch: ch.clone(), problems: problems.clone() }
+    let on_live = if ctx.actor.can_publish() {
+        sql.column<str>(sql"SELECT c ->> 'id' FROM snapshots, jsonb_array_elements(doc::jsonb -> 'page' -> 'components') c WHERE page_id = $id")?
+    } else { [] }
+    let o = Outline { page: page.clone(), k: k.clone(), ch: ch.clone(), problems: problems.clone(), live: on_live }
     let done = Set.new<str>()
     for r in template.regions { regions.push(region_block(o, r, .None, 1, mut done)) }
     // Components whose region or parent is gone would otherwise vanish from the form, and so
