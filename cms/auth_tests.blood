@@ -192,6 +192,41 @@ test "a new password forgets every browser but the one that changed it" {
     }
 }
 
+test "reset-admin makes a member an administrator again and clears what kept them out" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                create_member(boss(), "maria", "Maria", "editor", ["/blog"], "correct horse battery")?
+                let _ = sign_in_on("maria", "correct horse battery", "")?
+                let maria = editor(["/blog"])
+                maria.id = "maria"
+                let _ = create_agent_token(maria, "Claude", false, 30)?
+                for _ in 0..8 { let _ = (try sign_in("maria", "wrong password")).ok() }
+                assert try { reset_admin("maria", "short")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert try { reset_admin("two words", "a long enough password")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert sql"SELECT role FROM members WHERE id = 'maria'".scalar<str>()? == "editor"
+                reset_admin(" maria ", "a long enough password")?
+                assert sql"SELECT role FROM members WHERE id = 'maria'".scalar<str>()? == "admin"
+                assert sql"SELECT name FROM members WHERE id = 'maria'".scalar<str>()? == "Maria"
+                assert sql"SELECT count(*) FROM sessions WHERE member_id = 'maria'".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM agent_tokens WHERE member_id = 'maria'".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM devices WHERE member_id = 'maria'".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM login_failures WHERE username = 'maria'".scalar<i64>()? == 0
+                let _ = sign_in("maria", "a long enough password")?
+                // A username nobody has becomes a new administrator.
+                reset_admin("rescue", "another long password")?
+                assert sql"SELECT role FROM members WHERE id = 'rescue'".scalar<str>()? == "admin"
+                let _ = sign_in("rescue", "another long password")?
+            }
+        }
+    }
+}
+
 test "changing or resetting a password ends the member's other sessions" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?

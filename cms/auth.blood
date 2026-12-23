@@ -205,3 +205,23 @@ pub fn change_password(actor: Actor, current: str, password: str) -> str needs {
     let _ = sql"DELETE FROM devices WHERE member_id = ${actor.id}".exec()?
     start_session(actor.id)?
 }
+
+/// `sitegore reset-admin <username>`: makes `username` an administrator, adding them if needed,
+/// sets their password, ends their sessions, disconnects their agents, forgets their browsers and
+/// clears their failed sign-ins. For an operator with the database, when nobody can sign in.
+pub fn reset_admin(username: str, password: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let id = username.trim()
+    let ok = id.len() > 0 && id.len() <= 100
+    for i in 0..id.len() { if id.byte(i) <= 32 { ok = false } }
+    if !ok { fail .Bad { message: "A username has no spaces and up to 100 characters" } }
+    let hashed = new_password(password)?
+    let t = now()
+    let _ = sql"""
+        INSERT INTO members(id, name, role, paths, password, created_at) VALUES($id, $id, 'admin', '[]', $hashed, $t)
+        ON CONFLICT (id) DO UPDATE SET role = 'admin', password = excluded.password
+        """.exec()?
+    let _ = sql"DELETE FROM sessions WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM agent_tokens WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM devices WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM login_failures WHERE username = $id".exec()?
+}
