@@ -244,6 +244,13 @@
     }
   }, true);
 
+  // Shortcuts such as Ctrl+U do nothing where the field does not allow the format.
+  document.addEventListener("beforeinput", (event) => {
+    const format = { formatBold: "bold", formatItalic: "italic", formatUnderline: "underline" }[event.inputType];
+    const allowed = editing && formats[`${editing.id} ${editing.field}`]?.split(" ");
+    if (format && allowed && !allowed.includes(format)) event.preventDefault();
+  }, true);
+
   // A field takes only what it allows: plain text, or rich text the CMS has cleaned.
   document.addEventListener("paste", (event) => {
     if (!editing) return;
