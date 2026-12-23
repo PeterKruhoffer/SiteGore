@@ -41,8 +41,8 @@ fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.
     let problems = [kit.html"<li>${p.message}</li>" for p in check_item(item, def, k)]
     let shown = [kit.html"<li><a href=\"/admin/pages/${p.id}\">${p.title}</a> <span class=\"path\">${p.slug}</span></li>" for p in pages_showing(id)?]
     let users = if shown.len() == 0 { kit.html"<p class=\"hint\">No live page shows it.</p>" } else { kit.html"<ul>$shown</ul>" }
-    let publish = if ctx.actor.can_publish() { kit.html"<button name=\"do\" value=\"publish\" class=\"primary\" data-publish>Publish</button>" }
-        else { kit.html"<button name=\"do\" value=\"submit\" class=\"primary\" data-publish>Send for review</button>" }
+    let publish = if ctx.actor.can_publish() { kit.html"<button name=\"do\" value=\"publish\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Publish</button>" }
+        else { kit.html"<button name=\"do\" value=\"submit\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Send for review</button>" }
     let review = item_review_of(id)?
     let offline = kit.html.when(ctx.actor.can_publish() && item.published_revision is .Some(_), kit.html"<button name=\"do\" value=\"unpublish\" class=\"quiet danger\" data-confirm=\"Take ${item.name} offline? Pages that show it will leave it out.\">Take offline</button>")
     let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${item.name}? You can restore the draft for $TRASH_DAYS days, but not its history.\">${icon("trash")}Delete</button>")

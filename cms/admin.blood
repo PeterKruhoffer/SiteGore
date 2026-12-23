@@ -135,6 +135,9 @@ priv fn notice_text(done: str) -> str {
     ""
 }
 
+/// The drop in the browser tab.
+const TAB_ICON: str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23b3122b' d='M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z'/%3E%3C/svg%3E"
+
 /// The page around every signed-in screen.
 fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -> http.Response {
     let a = ctx.actor
@@ -156,7 +159,7 @@ fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -
     kit.html"""
         <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title · SiteGore</title>
         <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="csrf" content="${ctx.csrf}">
-        <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23b3122b' d='M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z'/%3E%3C/svg%3E">
+        <link rel="icon" href="$TAB_ICON">
         <link rel="stylesheet" href="/assets/admin.css"><script src="/assets/admin.js" defer></script><script src="/assets/find.js" defer></script></head>
         <body class="$layout"><a class="skip" href="#main">Skip to content</a>
         <nav class="side" aria-label="Main"><a class="brand" href="/admin"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z"/></svg><span>SiteGore</span></a>
@@ -186,7 +189,7 @@ fn when_html(at: i64) -> kit.html.Html {
 priv fn bare(title: str, body: kit.html.Html, status: u16) -> http.Response {
     kit.html"""
         <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title · SiteGore</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/assets/admin.css"></head>
+        <meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="$TAB_ICON"><link rel="stylesheet" href="/assets/admin.css"></head>
         <body class="bare"><main>$body</main></body></html>
         """.page(status).with_header("Cache-Control", "no-store")
 }

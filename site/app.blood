@@ -96,7 +96,12 @@ priv fn respond(config: Config, assets: Assets, cms: sitegore.kit.Cms, req: http
     let content = cms.content(path) catch {
         sitegore.kit.CmsError.NotFound { redirect } => {
             if redirect is .Some(to) { return moved(to, query) }
-            return not_found(config, cms.pages()?, base)
+            let pages = cms.pages()?
+            if path == "/" {
+                let title = if pages.len() == 0 { "Nothing is published yet" } else { "The start page is not published yet" }
+                return notice_page(config.asset_version, 404, title, "This site shows what SiteGore publishes. Open the CMS at ${config.public_url}/admin, choose Home, and press Publish. Then reload this page.")
+            }
+            return not_found(config, pages, base)
         },
         e => fail e,
     }
@@ -180,12 +185,13 @@ priv fn sitemap(pages: Vec<sitegore.kit.PageSummary>, base: str) -> sitegore.kit
 }
 
 priv fn not_found(config: Config, pages: Vec<sitegore.kit.PageSummary>, base: str) -> http.Response {
+    let journal = sitegore.kit.html.when(pages.any({ p => p.slug == "/journal" }), html"<a class=\"btn btn--ghost\" href=\"/journal\">Read the Journal</a>")
     let body = html"""
         <section class="lost wrap">
           <p class="eyebrow">Error 404</p>
           <h1 class="lost__title">This page has <em>bled out</em>.</h1>
           <p class="lede">Whatever was here has been mopped up, moved or was never poured in the first place.</p>
-          <p class="lost__actions"><a class="btn" href="/">Back to the shop front</a> <a class="btn btn--ghost" href="/journal">Read the Journal</a></p>
+          <p class="lost__actions"><a class="btn" href="/">Back to the shop front</a> $journal</p>
         </section>
         """
     let head = Head { title: "Page not found · $BRAND", description: "", canonical: "", image: "", kind: "website", robots: "noindex" }

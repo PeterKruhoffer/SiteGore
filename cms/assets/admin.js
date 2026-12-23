@@ -195,7 +195,11 @@
         return el("li", {}, go);
       }));
     }
+    const publish = $("[data-publish]", form);
+    if (publish) publish.disabled = saved.problems.length > 0;
     const wrong = new Set(saved.problems.map((p) => p.at));
+    const page = $("[data-page-dot]", form);
+    if (page) page.hidden = !wrong.has("");
     for (const c of $$("[data-component]", form)) $(".dot", c).hidden = !wrong.has(c.dataset.component);
     // Text typed on the page is already there; drawing the page again would move it under the cursor.
     if (loud) reloadPreview();
@@ -793,6 +797,13 @@
     const { target } = event;
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
     if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
+    // The template pages below the chosen one use, until somebody picks another.
+    if (target.name === "template_id") target.form.dataset.picked = "";
+    if (target.matches("[data-slug-parent]") && target.form.dataset.picked === undefined) {
+      const usual = $(`[name="template_id"][value="${CSS.escape(target.selectedOptions[0].dataset.template ?? "")}"]`, target.form);
+      if (usual) usual.checked = true;
+      return;
+    }
     if (target.matches("[data-refresh]")) return submit(target.form, el("button", { name: "do", value: "refresh" }));
     if (target.matches("[data-upload]") && !target.closest("dialog")) { if (await upload(target.files)) refreshLibrary(); return; }
     if (target.matches("[data-time]")) {

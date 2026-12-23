@@ -18,21 +18,53 @@ With Docker, from a checkout:
 docker compose up --build
 ```
 
-The admin is at `http://localhost:3000/admin` (`admin` / `change-this-password`) and the site at `http://localhost:3001`.
+The first start takes a few minutes, because it compiles both programs. Then:
 
-Without Docker, you need Clang, lld and PostgreSQL:
+1. Open the example site at `http://localhost:3001`. It shows a demo shop.
+2. Sign in at `http://localhost:3000/admin` as `admin` with the password `change-this-password`.
+3. Press **New page**, give it a title, add a **Text** and write something. The page beside the form shows it as you type.
+4. Press **Publish**, then **View live** to see it on the site.
+
+To start without the demo, run `SITEGORE_DEMO=false docker compose up --build`. If the demo is already there, run `docker compose down -v` first. That deletes everything in the CMS.
+
+### Show the content on your own site
+
+`js/examples/astro` and `js/examples/next-app` are small sites to start from. With the CMS above running and Node 22 or newer:
+
+```sh
+cd js/examples/astro
+npm ci && npm run build
+SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-change-me PORT=4321 npm start
+```
+
+The site is at `http://localhost:4321`, and shows Home once you have published it. The Next.js one needs the same variables for `npm run build` too. To edit on that site instead of the demo shop, put `SITEGORE_SITE_URL=http://localhost:4321` in a file called `.env` beside `compose.yaml` and run `docker compose up -d`. [JavaScript sites](#javascript-sites) explains the code, and [The headless API](#the-headless-api) what any other site needs.
+
+### Without Docker
+
+You need Clang, lld, curl, Git and PostgreSQL on an x86-64 machine with AVX2 or an arm64 one. On Debian or Ubuntu:
+
+```sh
+sudo apt-get install clang lld curl git postgresql
+sudo -u postgres psql -c "CREATE ROLE sitegore LOGIN PASSWORD 'password'" -c "CREATE DATABASE sitegore OWNER sitegore"
+```
+
+Then build and start the CMS:
 
 ```sh
 scripts/install-blood && export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
 blood build sitegore.main -o build/sitegore
-DATABASE_URL='postgres://user:password@127.0.0.1/sitegore?sslmode=disable' \
-  SITEGORE_ADMIN_PASSWORD='ten characters or more' SITEGORE_API_KEY='24 characters or more, for the site' \
-  SITEGORE_PREVIEW_URL=http://localhost:4000/preview SITEGORE_DEMO=true PORT=3000 build/sitegore
+DATABASE_URL='postgres://sitegore:password@127.0.0.1/sitegore?sslmode=disable' \
+  SITEGORE_ADMIN_PASSWORD=change-this-password SITEGORE_API_KEY=local-development-api-key-change-me \
+  SITEGORE_PREVIEW_URL=http://localhost:3001/preview SITEGORE_DEMO=true PORT=3000 build/sitegore
 ```
 
+And the example site, in another terminal:
+
 ```sh
+export PATH="$HOME/.blood/bin:$PATH"
 blood build site.main -o build/site
-SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 build/site
+SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-change-me PORT=3001 build/site
 ```
 
 [docs/deployment.md](docs/deployment.md) covers servers, Railway and Amp orbs.

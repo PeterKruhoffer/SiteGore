@@ -292,7 +292,7 @@ a.tag:hover { background: var(--claret); color: var(--paper); }
 .article__image { max-width: 1220px; margin: 0 auto; padding-inline: var(--gutter); }
 .article__image img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--radius); }
 .article__body .block { padding-block: clamp(28px, 4vw, 44px); }
-.article__body > .text:first-child .prose > p:first-child::first-letter {
+.article__body > .text:first-child .prose:not([data-sg-empty]) > p:first-child::first-letter {
   float: left; font: 400 4.6em/0.8 var(--display); font-variation-settings: "opsz" 144; color: var(--arterial); margin: 0.06em 0.1em 0 0;
 }
 .article__body .quote { margin-block: clamp(24px, 4vw, 48px); }

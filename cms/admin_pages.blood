@@ -41,13 +41,24 @@ fn pages_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, F
 
 fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    let templates: Vec<kit.html.Html> = []
-    for i in 0..k.templates.len() {
-        let t = k.templates[i].clone()
-        templates.push(kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", i == 0)}><b>${t.name}</b><span>${t.description}</span></label>")
+    let pages = list_pages(ctx.actor)?
+    // A new page most likely resembles the page beside it that was edited last, or else the one above it.
+    let usual = Map.new<str, PageRow>()
+    for p in pages {
+        if p.slug == "/" { continue }
+        let above = parent_path(p.slug)
+        let newer = match usual.get_view(above) { .Some(other) => p.updated_at > other.updated_at, .None => true }
+        if newer { usual.insert(above, p.clone()) }
     }
-    let parents = [option(p.slug, "${p.slug} ${p.title}", p.slug == below) for p in list_pages(ctx.actor)?]
+    let chosen = if k.templates.len() > 0 { k.templates[0].id.clone() } else { "" }
+    let parents: Vec<kit.html.Html> = []
+    for p in pages {
+        let template = match usual.get_view(p.slug) { .Some(beside) => beside.template_id.clone(), .None => p.template_id.clone() }
+        if p.slug == below || (below.len() == 0 && parents.len() == 0) { chosen = template.clone() }
+        parents.push(kit.html"<option value=\"${p.slug}\" data-template=\"$template\"${flag("selected", p.slug == below)}>${p.slug} ${p.title}</option>")
+    }
     for path in ctx.actor.paths { parents.push(option(path, path, path == below)) }
+    let templates = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", t.id == chosen)}><b>${t.name}</b><span>${t.description}</span></label>" for t in k.templates]
     screen(ctx, "New page", "/admin", false, kit.html"""
         <form class="narrow" method="post" action="/admin/pages/new">${token(ctx)}<h1>New page</h1>
         <label class="field"><span>Title</span><input name="title" required autofocus data-slug-source></label>
@@ -328,6 +339,8 @@ fn open_preview(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Cloc
 /// What the outline of a page's components is drawn from.
 priv struct Outline {
     page: Page, k: Known, ch: Choices, problems: Vec<Problem>,
+    /// How many regions the template has. A new page with one starts with its choices open.
+    regions: u64,
     /// The components on the live page, when the member may take them off it.
     live: Vec<str>,
 }
@@ -422,7 +435,7 @@ priv fn region_block(o: Outline, r: Region, parent: Option<Component>, depth: u6
     let menu = if depth > MAX_NESTING { kit.html"<p class=\"hint\">Nothing more fits this deep: components nest at most $MAX_NESTING levels.</p>" }
         else if full { kit.html.none() }
         else if adds.len() == 0 { kit.html"<p class=\"hint\">Nothing is allowed here yet. An administrator sets this under Structure.</p>" }
-        else { kit.html"<details class=\"add-menu\"><summary class=\"add\">${icon("plus")}$label</summary><div class=\"add-list\">$adds</div></details>" }
+        else { kit.html"<details class=\"add-menu\"${flag("open", o.page.components.len() == 0 && o.regions == 1)}><summary class=\"add\">${icon("plus")}$label</summary><div class=\"add-list\">$adds</div></details>" }
     kit.html"""
         <section class="region${if nested { " region--inside" } else { "" }}" data-region="${r.name}" data-parent="$pid" data-depth="$depth" data-allows="${std.text.join(r.allowed_component_types, " ")}" data-max="${r.max_components}">$head$empty<div class="components" data-components>$cards</div>$menu</section>
         """
@@ -443,7 +456,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
     let on_live = if ctx.actor.can_publish() {
         sql.column<str>(sql"SELECT c ->> 'id' FROM snapshots, jsonb_array_elements(doc::jsonb -> 'page' -> 'components') c WHERE page_id = $id")?
     } else { [] }
-    let o = Outline { page: page.clone(), k: k.clone(), ch: ch.clone(), problems: problems.clone(), live: on_live }
+    let o = Outline { page: page.clone(), k: k.clone(), ch: ch.clone(), problems: problems.clone(), regions: template.regions.len(), live: on_live }
     let done = Set.new<str>()
     for r in template.regions { regions.push(region_block(o, r, .None, 1, mut done)) }
     // Components whose region or parent is gone would otherwise vanish from the form, and so
@@ -480,7 +493,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         <span class="save-state" data-save-state role="status">Saved</span>
         <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}Undo</button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
         <div class="cols"><section class="panel">${banners(ctx, page, schedule, review, live)}
-        <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="content" aria-selected="true">Content</button><button type="button" role="tab" data-tab="details" aria-selected="false">Page</button><button type="button" role="tab" data-tab="search" aria-selected="false">Search</button><button type="button" role="tab" class="only-small" data-tab="preview" aria-selected="false">Preview</button><a href="/admin/pages/$id/history">History</a></div>
+        <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="content" aria-selected="true">Content</button><button type="button" role="tab" data-tab="details" aria-selected="false">Page<span class="dot" data-page-dot title="Something is missing"${flag("hidden", !problems.any({ p => p.at.len() == 0 }))}></span></button><button type="button" role="tab" data-tab="search" aria-selected="false">Search</button><button type="button" role="tab" class="only-small" data-tab="preview" aria-selected="false">Preview</button><a href="/admin/pages/$id/history">History</a></div>
         <div data-pane="content">$regions</div>
         <div data-pane="details" hidden>${details_pane(page, template, ch)}${page_tools(ctx, page, has_live, live)}</div>
         <div data-pane="search" hidden>${search_pane(page, ch)}</div></section>
@@ -567,6 +580,6 @@ priv fn publish_dialog(page: Page, problems: Vec<Problem>, publisher: bool, acti
         <fieldset class="picks"><legend>When</legend><label class="pick"><input type="radio" name="when" value="now" checked><b>${if publisher { "Now" } else { "As soon as it is approved" }}</b></label>
         <label class="pick"><input type="radio" name="when" value="later"><b>Later</b><input type="datetime-local" data-time="publish_at" aria-label="Goes live at"><input type="hidden" name="publish_at"></label></fieldset>
         <label class="check"><input type="checkbox" name="ends" value="true"><span>Take it offline by itself</span><input type="datetime-local" data-time="unpublish_at" aria-label="Goes offline at"><input type="hidden" name="unpublish_at"></label>
-        <div class="row"><button name="do" value="$act" class="primary" data-publish>$action</button><button type="button" class="quiet" data-close>Cancel</button></div></dialog>
+        <div class="row"><button name="do" value="$act" class="primary" data-publish${flag("disabled", problems.len() > 0)}>$action</button><button type="button" class="quiet" data-close>Cancel</button></div></dialog>
         """
 }
