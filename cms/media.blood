@@ -73,15 +73,29 @@ pub fn delete_media(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Er
 }
 
 @derive(sql.Row)
-struct BytesRow { content_type: str, filename: str, bytes: Vec<u8> }
+struct FileRow { content_type: str, filename: str, size: i64 }
+
+/// How much of a file one query reads. A pooled PostgreSQL connection keeps the buffer of the
+/// largest answer it ever got and pays for it on every later query, so one 10 MB read made the
+/// whole CMS about a hundred times slower until it restarted.
+pub const READ_SLICE: i64 = 64 * 1024
 
 /// `GET /media/{id}` and `/media/{id}/{filename}`. Files never change, so browsers keep them.
 pub fn serve_media(id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
-    let .Some(row) = sql"SELECT m.content_type, m.filename, b.bytes FROM media m JOIN media_bytes b ON b.media_id = m.id WHERE m.id = $id".query_opt<BytesRow>()? else {
+    let .Some(file) = sql"SELECT m.content_type, m.filename, length(b.bytes)::bigint AS size FROM media m JOIN media_bytes b ON b.media_id = m.id WHERE m.id = $id".query_opt<FileRow>()? else {
         return http.Response.text(404, "Not found")
     }
-    let BytesRow { content_type, filename, bytes } = move row
-    let res = http.Response.bytes(200, move bytes).with_content_type(content_type)
+    let body = std.bytes.Bytes.with_capacity(file.size.to_u64())
+    loop (from: i64 = 1) {
+        if from > file.size { break }
+        let .Some(part) = sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar_opt<Vec<u8>>()? else {
+            return http.Response.text(404, "Not found")
+        }
+        body.push_bytes(part)
+        continue(from + READ_SLICE)
+    }
+    let FileRow { content_type, filename, .. } = move file
+    let res = http.Response.bytes(200, std.bytes.Bytes.into_vec(move body)).with_content_type(content_type)
         .with_header("Cache-Control", "public, max-age=31536000, immutable")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
