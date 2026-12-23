@@ -20,6 +20,12 @@ priv fn content_type(name: str) -> str {
     else { "application/octet-stream" }
 }
 
+/// A short fingerprint of the stylesheet.
+pub fn Assets.version(a: Assets) -> str {
+    for file in a.files { if file.0 == "site.css" { return std.enc.hex_str(std.crypto.sha256(file.1)[0..6]) } }
+    "0"
+}
+
 pub fn Assets.serve(a: Assets, name: str) -> http.Response {
     for file in a.files {
         if file.0 == name {
@@ -111,10 +117,10 @@ priv fn preview(config: Config, cms: sitegore.kit.Cms, token: str, base: str) ->
         .Ok(h) => h.page(200),
         .Err(e) => match e {
             sitegore.kit.CmsError.Refused { status, message } => if status == 403 || status == 404 {
-                notice_page(403, "This preview has expired", "Preview links last an hour. Open the page in the CMS again for a fresh one.")
-            } else { notice_page(503, "The preview could not load", message) },
-            sitegore.kit.CmsError.Unreachable { message } => notice_page(503, "The preview could not load", message),
-            sitegore.kit.CmsError.NotFound { .. } => notice_page(404, "Nothing to preview", "The page may have been deleted."),
+                notice_page(config.asset_version, 403, "This preview has expired", "Preview links last an hour. Open the page in the CMS again for a fresh one.")
+            } else { notice_page(config.asset_version, 503, "The preview could not load", message) },
+            sitegore.kit.CmsError.Unreachable { message } => notice_page(config.asset_version, 503, "The preview could not load", message),
+            sitegore.kit.CmsError.NotFound { .. } => notice_page(config.asset_version, 404, "Nothing to preview", "The page may have been deleted."),
         },
     }
     sitegore.kit.preview_response(res, config.public_url)
@@ -147,7 +153,7 @@ priv fn not_found(config: Config, pages: Vec<sitegore.kit.PageSummary>, base: st
 }
 
 /// A standalone page for when there is no content to show: it needs nothing from the CMS.
-priv fn notice_page(status: u16, title: str, message: str) -> http.Response {
+priv fn notice_page(version: str, status: u16, title: str, message: str) -> http.Response {
     let doc = html"""
         <!doctype html>
         <html lang="en-GB">
@@ -157,7 +163,7 @@ priv fn notice_page(status: u16, title: str, message: str) -> http.Response {
         <meta name="robots" content="noindex">
         <title>$title · $BRAND</title>
         <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-        <link rel="stylesheet" href="/assets/site.css?v=$ASSET_VERSION">
+        <link rel="stylesheet" href="/assets/site.css?v=$version">
         </head>
         <body class="notice">
         <main class="notice__box">
@@ -172,6 +178,6 @@ priv fn notice_page(status: u16, title: str, message: str) -> http.Response {
 }
 
 priv fn down_page(config: Config) -> http.Response {
-    notice_page(503, "We are mopping up", "The shop's pages are taking a short break while we clean the floor. Try again in a minute; nothing you were looking at has been lost.")
+    notice_page(config.asset_version, 503, "We are mopping up", "The shop's pages are taking a short break while we clean the floor. Try again in a minute; nothing you were looking at has been lost.")
         .with_header("Retry-After", "30")
 }

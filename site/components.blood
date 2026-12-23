@@ -227,9 +227,9 @@ priv fn shelf(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
               $number
               <h3>${s.name}</h3>
               <p class="shade__tagline">${sitegore.kit.text(sf, "tagline")}</p>
+              ${sitegore.kit.html.when(badges.len() > 0, html"<p class=\"shade__badges\">$badges</p>")}
               <p class="shade__desc">${sitegore.kit.text(sf, "description")}</p>
               <dl class="shade__facts">$facts</dl>
-              ${sitegore.kit.html.when(badges.len() > 0, html"<p class=\"shade__badges\">$badges</p>")}
             </li>
             """)
     }
