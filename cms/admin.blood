@@ -62,7 +62,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/items/{id}/history/{entry}" { return item_entry_screen(ctx, id, entry_id(req)?)? }
     if pattern == "/admin/media" { return media_screen(ctx)? }
     if pattern == "/admin/media-picker" { return media_picker(std.url.query_param(query, "kind") ?? "image")? }
-    if pattern == "/admin/account" { return account_screen(ctx) }
+    if pattern == "/admin/account" { return account_screen(ctx, origin_of(req), .None)? }
     need_admin(ctx.actor)?
     if pattern == "/admin/structure" { return structure_screen(ctx)? }
     if pattern == "/admin/structure/component/{id}" { return component_type_screen(ctx, id)? }

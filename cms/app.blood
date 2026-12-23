@@ -9,6 +9,11 @@ const PATHS: [str; 11] = [
 pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..PATHS.len() { b.add(.Get, PATHS[i], i.to_u32())? }
+        for i in 0..API_PATHS.len() {
+            b.add(.Post, API_PATHS[i], 40 + 2 * i.to_u32())?
+            b.add(.Get, API_PATHS[i], 41 + 2 * i.to_u32())?
+        }
+        b.add(.Put, "/api/headless/component-types/{id}", 30)?
         let id: u32 = 100
         for path in ADMIN_PATHS {
             b.add(.Get, path, id)?
@@ -40,7 +45,9 @@ priv fn failure_page(pattern: str, status: u16, title: str, message: str) -> htt
 fn respond(assets: Assets, req: http.Request, pattern: str) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
+    if pattern == "/api/headless/component-types/{id}" { return register_component_type(req)?.with_header("Cache-Control", "no-store") }
     if pattern.starts_with("/api/headless/") { return headless(req, pattern[14..])?.with_header("Cache-Control", "no-store") }
+    if pattern.starts_with("/api/") || pattern.starts_with("/.well-known/") || pattern == "/mcp" { return api(req, pattern)? }
     if pattern.starts_with("/media/") { return serve_media(req.param(0) ?? "")? }
     if pattern == "/assets/{file}" { return assets.serve(req.param(0) ?? "") }
     if pattern == "/health" {

@@ -58,10 +58,23 @@ const TABLES: str = """
     """
 
 pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "tables", up: TABLES }, sql.Migration { version: 2, name: "undo", up: UNDO }])?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "tables", up: TABLES }, sql.Migration { version: 2, name: "undo", up: UNDO }, sql.Migration { version: 4, name: "agents", up: AGENTS }])?
 }
 
 const UNDO: str = """
     CREATE TABLE undo(id BIGSERIAL PRIMARY KEY, page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE, doc TEXT NOT NULL);
     CREATE INDEX undo_page ON undo(page_id, id DESC);
+    """
+
+/// Personal tokens and sign-ins of AI agents, and what each API key may do.
+const AGENTS: str = """
+    CREATE TABLE agent_tokens(
+        hash TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, kind TEXT NOT NULL, can_write BOOLEAN NOT NULL, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
+        last_used_at BIGINT);
+    CREATE INDEX agent_tokens_member ON agent_tokens(member_id);
+    CREATE TABLE agent_codes(
+        hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL,
+        member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, can_write BOOLEAN NOT NULL, expires_at BIGINT NOT NULL);
+    ALTER TABLE api_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'content';
     """
