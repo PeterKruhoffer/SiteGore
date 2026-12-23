@@ -15,7 +15,7 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.R
             if PATHS[i].starts_with("/media/") { b.add_with_plan(.Get, PATHS[i], i.to_u32(), .Worker {})? } else { b.add(.Get, PATHS[i], i.to_u32())? }
         }
         for i in 0..API_PATHS.len() {
-            b.add(.Post, API_PATHS[i], 40 + 2 * i.to_u32())?
+            if API_PATHS[i] == "/api/import/media/{id}" { b.add_with_plan(.Post, API_PATHS[i], 40 + 2 * i.to_u32(), .Worker {})? } else { b.add(.Post, API_PATHS[i], 40 + 2 * i.to_u32())? }
             b.add(.Get, API_PATHS[i], 41 + 2 * i.to_u32())?
         }
         b.add(.Put, "/api/headless/component-types/{id}", 30)?

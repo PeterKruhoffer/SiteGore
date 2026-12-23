@@ -142,7 +142,7 @@ pub layer FileRequests(pool: sql.pg.Pool): http.WorkerHandler
         let pattern: str = (req.route_pattern() ?? "").to_owned()
         let res = try {
             provide { sql.pg.Pooled(pool) } {
-                if req.method() == .Post { change(req, pattern)? } else { serve_media(req.param(0) ?? "")? }
+                if pattern.starts_with("/api/") { api(req, pattern)? } else if req.method() == .Post { change(req, pattern)? } else { serve_media(req.param(0) ?? "")? }
             }
         } catch {
             // As in [[Cms]]'s `handle`.
