@@ -121,7 +121,8 @@
 
   let dirty = false;
   let stuck = false; // a save was refused; typing again tries once more
-  let quietSave = false; // the latest change was typed on the page itself; typing in the form clears it
+  let fromPage = false; // a change is being copied in from typing on the page
+  let redraw = false; // something not typed on the page waits to be saved, so the preview must be drawn again
   let running = null;
   let timer;
 
@@ -139,12 +140,15 @@
     if (!form || !dirty) return Promise.resolve();
     running = (async () => {
       dirty = false;
+      const loud = redraw;
+      redraw = false;
       saveState("Saving…");
       try {
         const res = await send(form, "do", "save", "application/json");
         if (!res.ok) {
           const why = errorIn(parse(await res.text()));
           stuck = true;
+          redraw ||= loud;
           saveState("Not saved", true);
           toast(why, true);
           return;
@@ -153,10 +157,11 @@
         const saved = await res.json();
         const changed = form.elements.revision.value !== String(saved.revision);
         form.elements.revision.value = saved.revision;
-        if (changed) afterSave(form, saved);
+        if (changed) afterSave(form, saved, loud);
         saveState("Saved");
       } catch {
         dirty = true;
+        redraw ||= loud;
         saveState("No connection, trying again", true);
         timer = setTimeout(save, 5000);
         return;
@@ -174,7 +179,7 @@
     if (dirty) await save();
   };
 
-  const afterSave = (form, saved) => {
+  const afterSave = (form, saved, loud) => {
     const undo = $("[data-undo]", form);
     if (undo) undo.disabled = !saved.undo;
     const live = $(".head .chip.live, .bar .chip.live", form);
@@ -193,13 +198,14 @@
     const wrong = new Set(saved.problems.map((p) => p.at));
     for (const c of $$("[data-component]", form)) $(".dot", c).hidden = !wrong.has(c.dataset.component);
     // Text typed on the page is already there; drawing the page again would move it under the cursor.
-    if (!quietSave) reloadPreview();
+    if (loud) reloadPreview();
   };
 
   const isContent = (target) => target.closest("[data-autosave]") && !target.closest("dialog, .banner, fieldset.box, [data-add-item], .rich-tools") && target.type !== "file";
   const touched = (target) => {
     if (!isContent(target)) return;
     dirty = true;
+    if (!fromPage) redraw = true;
     saveState(stuck ? "Not saved" : "Editing…", stuck);
     clearTimeout(timer);
     timer = setTimeout(save, 700);
@@ -211,7 +217,6 @@
     if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
     if (target.matches("[data-filter]")) filter(target);
     if (target.matches(".rich-body")) writeRich(target);
-    if (event.isTrusted) quietSave = false;
     const card = target.closest("[data-component]");
     if (card && target.name === `c.${card.dataset.component}.title`) $(".excerpt", card).textContent = target.value;
     touched(target);
@@ -321,12 +326,13 @@
   const editFromPage = ({ component, field, value }) => {
     const box = fieldBox(component, field);
     if (!box) return;
-    quietSave = true;
     const body = $(".rich-body", box);
     const control = body ?? $(":scope > input, :scope > textarea", box);
     if (body) body.replaceChildren(...cleanBlocks(value).map(nodeOf));
     else control.value = value;
+    fromPage = true;
     control.dispatchEvent(new Event("input", { bubbles: true }));
+    fromPage = false;
   };
 
   /** A component tool pressed on the page: the same as its button in the form. */
@@ -700,7 +706,6 @@
 
   document.addEventListener("change", async (event) => {
     const { target } = event;
-    if (event.isTrusted) quietSave = false;
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
     if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
     if (target.matches("[data-refresh]")) return submit(target.form, el("button", { name: "do", value: "refresh" }));
