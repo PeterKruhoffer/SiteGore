@@ -24,6 +24,36 @@ pub fn sniff(bytes: [u8]) -> Option<str> {
     .None
 }
 
+/// Adds a file from another installation under its own ID, checked as an upload is. A file
+/// with that ID already here must be the same bytes, because files never change.
+pub fn import_media(actor: Actor, m: Media, bytes: [u8]) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    check_import_id(m.id)?
+    if bytes.len() > MAX_UPLOAD { fail .Bad { message: "${m.filename} is larger than 10 MB" } }
+    if sql"SELECT id FROM media WHERE id = ${m.id}".scalar_opt<str>()? is .Some(_) {
+        let hash = sql"SELECT encode(sha256(bytes), 'hex') FROM media_bytes WHERE media_id = ${m.id}".scalar<str>()?
+        if hash != std.enc.hex_str(std.crypto.sha256(bytes)) { fail .Conflict { message: "Another file already has the ID ${m.id}" } }
+        return false
+    }
+    if bytes.len() == 0 { fail .Bad { message: "${m.filename} is empty" } }
+    let .Some(content_type) = sniff(bytes) else { fail .Bad { message: "${m.filename} is not a PNG, JPEG, GIF, WebP or AVIF image, or a PDF" } }
+    let name = clean_filename(m.filename)
+    if content_type == "application/pdf" && !std.text.lower(name).ends_with(".pdf") { name.push(".pdf") }
+    let at = now()
+    let _ = sql"INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at) VALUES(${m.id}, $name, $content_type, ${bytes.len().to_i64()}, ${m.alt.trim()}, ${m.folder.trim()}, ${actor.id}, $at)".exec()?
+    let _ = sql"INSERT INTO media_bytes(media_id, bytes) VALUES(${m.id}, ${bytes.to_vec()})".exec()?
+    true
+}
+
+/// An ID from outside: 1 to 200 letters, digits, hyphens and underscores.
+pub fn check_import_id(id: str) -> () fails { Fault } {
+    let ok = id.len() > 0 && id.len() <= 200
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { ok = false }
+    }
+    if !ok { fail .Bad { message: "\"$id\" is not a valid ID. IDs use letters, numbers, hyphens and underscores" } }
+}
+
 pub fn add_media(actor: Actor, filename: str, bytes: [u8]) -> Media needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if bytes.len() == 0 { fail .Bad { message: "The file is empty" } }
     let .Some(content_type) = sniff(bytes) else { fail .Bad { message: "Upload a PNG, JPEG, GIF, WebP or AVIF image, or a PDF" } }

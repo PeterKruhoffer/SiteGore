@@ -1,0 +1,136 @@
+/// Export and import between two installations, here two schemas of one database.
+namespace sitegore
+
+fn page_count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM pages".scalar<i64>()? }
+
+fn changed(p: Plan) -> Vec<str> { [ "${c.change} ${c.kind} ${c.name}" for c in p.changes ] }
+
+test "an export carries pages, items and files to another installation, all or nothing" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let source = fresh_schema()?
+            defer drop_schema(source)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let pic = add_media(boss(), "ann.png", b"\x89PNG\r\n\x1a\nann's face")?
+                describe_media(boss(), pic.id, "Ann smiling", "People")?
+                let bea = person("Bea", "")?
+                let ann = person("Ann", bea.id)?
+                let p = profile("/people/ann", ann.id)?
+                p.seo.image = .Some(pic.id.clone())
+                let p = save_page(boss(), move p)?
+                publish_now(p)?
+                let _ = page_at("Elsewhere", "/elsewhere")?
+                let text = std.json.encode<Bundle>(export_bundle(boss(), parse_parts("")?, "/people")?)
+                assert try { let _ = export_bundle(editor(["/"]), parse_parts("")?, "")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+
+                let target = fresh_schema()?
+                defer drop_schema(target)
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                // Checking writes nothing.
+                let check = run_import(boss(), read_bundle(text)?, false, false)?
+                assert !check.applied
+                assert changed(check).contains("add page /people/ann")
+                assert changed(check).contains("add item Bea")
+                assert changed(check).contains("add media ann.png")
+                assert changed(check).contains("add template Profile")
+                assert !changed(check).any({ c => c.contains("Elsewhere") })
+                assert page_count()? == 1
+                assert known()?.template("profile") is .None
+
+                let done = run_import(boss(), read_bundle(text)?, true, false)?
+                assert done.applied && done.changes.len() == check.changes.len()
+                let page = load_page(boss(), p.id)?
+                assert page.revision == 1 && page.published_revision is .None
+                assert page.seo.image == .Some(pic.id.clone())
+                assert live_content("/people/ann")? is .None
+                assert load_item(ann.id)?.fields == ann.fields
+                let .Bytes(bytes) = serve_media(pic.id)?.body else { assert false; return }
+                assert bytes == b"\x89PNG\r\n\x1a\nann's face".to_vec()
+                assert list_media()?[0].alt == "Ann smiling"
+
+                // The same file again changes nothing.
+                let again = run_import(boss(), read_bundle(text)?, true, false)?
+                assert again.changes.len() == 0 && again.unchanged > 0
+                assert load_page(boss(), p.id)?.revision == 1
+
+                // An edited page gets the next revision here; a broken file changes nothing at all.
+                let edited = read_bundle(text)?
+                edited.pages[0].title = "Ann, edited"
+                edited.items.push(Item { id: "ghost", type_id: "person", name: "Ghost", fields: refers_to("friend", "nobody"), revision: 0 })
+                let broken = try { let _ = run_import(boss(), move edited, true, false)?; false } catch { Fault.Bad { .. } | Fault.Conflict { .. } => true, _ => ? }
+                assert broken
+                assert load_page(boss(), p.id)?.title == "Profile"
+                assert sql"SELECT count(*) FROM items WHERE id = 'ghost'".scalar<i64>()? == 0
+                let fixed = read_bundle(text)?
+                fixed.pages[0].title = "Ann, edited"
+                let _ = run_import(boss(), move fixed, true, false)?
+                assert load_page(boss(), p.id)?.revision == 2
+
+                // A path another page holds here is refused.
+                let clash = read_bundle(text)?
+                clash.pages[0].id = "someone-else"
+                let refused = try { let _ = run_import(boss(), move clash, true, false)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert refused
+            }
+        }
+    }
+}
+
+test "structure goes through Git as a file: pages may swap paths, and pruning spares what is used" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let source = fresh_schema()?
+            defer drop_schema(source)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                save_template(boss(), Template { id: "article", name: "Article", regions: [Region { name: "main", allowed_component_types: ["text"] }] })?
+                let a = page_at("A", "/a")?
+                let b = page_at("B", "/b")?
+                let structure = std.json.encode<Bundle>(export_bundle(boss(), parse_parts("structure")?, "")?)
+                assert !structure.contains("\"pages\"")
+                let content = export_bundle(boss(), parse_parts("content")?, "")?
+                content.pages = [Page { slug: "/b", ..load_page(boss(), a.id)? }, Page { slug: "/a", ..load_page(boss(), b.id)? }]
+
+                let target = fresh_schema()?
+                defer drop_schema(target)
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                let _ = page_at("A", "/a")?
+                save_component_type(boss(), ComponentType { id: "unused", name: "Unused", fields: [Field { name: "t", label: "T", kind: .Text }] })?
+                save_template(boss(), Template { id: "local", name: "Local" })?
+                let _ = create_page(boss(), "Local page", "/local", "local")?
+                // The local template is used, so a pruning import refuses as a whole.
+                let used = try { let _ = run_import(boss(), read_bundle(structure)?, true, true)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert used
+                assert known()?.template("article") is .None
+                assert known()?.component_type("unused") is .Some(_)
+                // Without pruning it adds and keeps; once nothing uses them, pruning deletes them.
+                let _ = run_import(boss(), read_bundle(structure)?, true, false)?
+                assert known()?.template("article") is .Some(_) && known()?.template("local") is .Some(_)
+                let local = sql"SELECT id FROM pages WHERE slug = '/local'".scalar<str>()?
+                delete_page(boss(), local)?
+                let pruned = run_import(boss(), read_bundle(structure)?, true, true)?
+                assert changed(pruned) == ["delete template Local", "delete component_type Unused"]
+                assert known()?.template("local") is .None
+
+                // The file's pages swap paths; the one here at /a is a different page, so first it moves away.
+                let here = sql"SELECT id FROM pages WHERE slug = '/a'".scalar<str>()?
+                let away = load_page(boss(), here)?
+                away.slug = "/old-a"
+                let _ = save_page(boss(), move away)?
+                let _ = run_import(boss(), move content, true, false)?
+                assert load_page(boss(), a.id)?.slug == "/b"
+                assert load_page(boss(), b.id)?.slug == "/a"
+            }
+        }
+    }
+}

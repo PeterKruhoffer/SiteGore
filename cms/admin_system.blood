@@ -140,7 +140,7 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
     }
     let log = kit.html.when(sent.len() > 0, kit.html"<details><summary>Recent deliveries</summary><ul class=\"lines\">$sent</ul></details>")
     screen(ctx, "Connected site", "/admin/connect", false, kit.html"""
-        <header class="head"><h1>Connected site</h1></header>$shown
+        <header class="head"><h1>Connected site</h1><a class="button" href="/admin/transfer">Export and import</a></header>$shown
         <section class="box"><h2>Preview</h2><form method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Your site's preview page</span><input name="preview_url" type="url" value="${setting("preview_url")?}" placeholder="https://www.example.com/preview"></label>
         <p class="hint">SiteGore opens it with ?token=…&amp;slug=… and your site asks for the draft with that token.</p><button name="do" value="preview">Save</button></form></section>
         <section class="box"><h2>API keys</h2><p class="hint">A site sends its key to read published content: <code>GET /api/headless/content?slug=/about</code> with <code>Authorization: Bearer</code> and the key.</p><ul class="lines">$keys</ul>
