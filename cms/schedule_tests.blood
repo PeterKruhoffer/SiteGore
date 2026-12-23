@@ -232,7 +232,7 @@ test "a new alt text does not block approval, a changed image does" {
                 p.seo.image = .Some(one.id.clone())
                 let p = save_page(ed, move p)?
                 submit_page(ed, p.id, p.revision, .None, .None)?
-                describe_media(one.id, "A new description", "Folder")?
+                describe_media(ed, one.id, "A new description", "Folder")?
                 let .Some(r) = review_of(p.id)? else { assert false; return }
                 decide_review(reviewer(), p.id, r.submission_id, true, "")?
                 let .Some(live) = live_content("/blog/post")? else { assert false; return }

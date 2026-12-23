@@ -4,7 +4,8 @@ namespace sitegore
 @derive(sql.Row)
 pub struct KeyRow { id: str, name: str, hint: str, created_by: str, created_at: i64, last_used_at: Option<i64> }
 
-pub fn list_keys() -> Vec<KeyRow> needs { sql.Db } fails { sql.Error } {
+pub fn list_keys(actor: Actor) -> Vec<KeyRow> needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     sql"SELECT id, name, hint, created_by, created_at, last_used_at FROM api_keys ORDER BY created_at DESC".query_as<KeyRow>()?
 }
 

@@ -35,7 +35,7 @@ fn history_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { s
     let page = load_page(ctx.actor, id)?
     screen(ctx, "History of ${page.title}", "/admin", false, kit.html"""
         <header class="head"><a class="back" href="/admin/pages/$id" aria-label="Back to the page">${icon("back")}</a><h1>History of ${page.title}</h1></header>
-        ${history_list(page_history(id)?, "/admin/pages/$id")}
+        ${history_list(page_history(ctx.actor, id)?, "/admin/pages/$id")}
         """)
 }
 
@@ -106,7 +106,7 @@ fn version_screen(ctx: Ctx, title: str, section: str, back: str, revision: i64, 
 
 fn history_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let page = load_page(ctx.actor, id)?
-    let old = history_snapshot(id, entry)?
+    let old = history_snapshot(ctx.actor, id, entry)?
     let ch = choices()?
     let k = known()?
     let about: Vec<kit.html.Html> = [

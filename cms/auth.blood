@@ -98,7 +98,8 @@ pub fn ensure_admin(password: str) -> bool needs { sql.Db, std.sys.Clock, std.sy
     true
 }
 
-pub fn list_members() -> Vec<MemberRow> needs { sql.Db } fails { sql.Error } {
+pub fn list_members(actor: Actor) -> Vec<MemberRow> needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     sql"SELECT id, name, role, paths, created_at FROM members ORDER BY lower(name)".query_as<MemberRow>()?
 }
 

@@ -173,6 +173,6 @@ fn media_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs 
         delete_media(ctx.actor, id)?
         return redirect("/admin/media?done=deleted")
     }
-    describe_media(id, f.get("alt"), f.get("folder"))?
+    describe_media(ctx.actor, id, f.get("alt"), f.get("folder"))?
     redirect("/admin/media?done=saved")
 }

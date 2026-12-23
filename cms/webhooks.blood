@@ -36,11 +36,13 @@ struct DueRow { id: i64, url: str, secret: str, event_id: str, payload: str, att
 
 const MAX_ATTEMPTS: i64 = 10
 
-pub fn list_webhooks() -> Vec<WebhookRow> needs { sql.Db } fails { sql.Error } {
+pub fn list_webhooks(actor: Actor) -> Vec<WebhookRow> needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     sql"SELECT id, url, created_at FROM webhooks ORDER BY created_at".query_as<WebhookRow>()?
 }
 
-pub fn list_deliveries() -> Vec<DeliveryRow> needs { sql.Db } fails { sql.Error } {
+pub fn list_deliveries(actor: Actor) -> Vec<DeliveryRow> needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
     sql"SELECT d.id, w.url, d.event, d.created_at, d.attempts, d.next_at, d.delivered_at, d.error FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id ORDER BY d.id DESC LIMIT 50".query_as<DeliveryRow>()?
 }
 

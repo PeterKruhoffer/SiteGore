@@ -261,11 +261,13 @@ priv fn review_form(snap: Snapshot) -> str {
     "${std.json.encode<Snapshot>(bare)} $ids"
 }
 
-pub fn page_history(id: str) -> Vec<HistoryRow> needs { sql.Db } fails { sql.Error } {
+pub fn page_history(actor: Actor, id: str) -> Vec<HistoryRow> needs { sql.Db } fails { sql.Error, Fault } {
+    let _ = load_page(actor, id)?
     sql"SELECT id, event, revision, title, slug, by_member, at, note, doc IS NOT NULL AS has_doc FROM history WHERE page_id = $id ORDER BY id DESC LIMIT 200".query_as<HistoryRow>()?
 }
 
-pub fn history_snapshot(page_id: str, entry: i64) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
+pub fn history_snapshot(actor: Actor, page_id: str, entry: i64) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
+    let _ = load_page(actor, page_id)?
     let .Some(doc) = sql"SELECT doc FROM history WHERE id = $entry AND page_id = $page_id".scalar_opt<str>()? else { fail .Missing }
     from_doc<Snapshot>(doc)?
 }
@@ -273,7 +275,7 @@ pub fn history_snapshot(page_id: str, entry: i64) -> Snapshot needs { sql.Db } f
 /// Copies a published version's content into the draft. The path and aliases stay as they are.
 pub fn restore_page(actor: Actor, id: str, entry: i64) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let page = load_page(actor, id)?
-    let Snapshot { page: old, .. } = history_snapshot(id, entry)?
+    let Snapshot { page: old, .. } = history_snapshot(actor, id, entry)?
     page.title = old.title.clone()
     page.template_id = old.template_id.clone()
     page.components = old.components.clone()

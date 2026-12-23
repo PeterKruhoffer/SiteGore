@@ -12,7 +12,7 @@ test "preview tokens read one page until they expire, and refuse any change" {
                 start_clock()
                 seed()?
                 let p = page_at("Secret", "/secret")?
-                let token = preview_token(p.id, false)?
+                let token = preview_token(boss(), p.id, false)?
                 let .Some(ok) = read_preview_token(token)? else { assert false; return }
                 assert ok.page_id == p.id
                 assert !ok.editing
@@ -26,7 +26,7 @@ test "preview tokens read one page until they expire, and refuse any change" {
                 assert read_preview_token("")? is .None
                 // An ordinary token does not show item drafts; an editing one does.
                 assert !item_drafts(token)?
-                assert item_drafts(preview_token(p.id, true)?)?
+                assert item_drafts(preview_token(boss(), p.id, true)?)?
                 advance(3601)
                 assert read_preview_token(token)? is .None
                 let expired = try { let _ = item_drafts(token)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }

@@ -47,7 +47,7 @@ test "an answer kept in memory gives way to every change that has settled" {
             assert ask(key, "content?slug=/news").status == 404
             assert !says(ask(key, "query?under=/"), "Second")
 
-            let id = list_keys()?[0].id.clone()
+            let id = list_keys(boss())?[0].id.clone()
             assert ask(key, "pages").status == 200
             delete_key(boss(), id)?
             settle()
@@ -65,7 +65,7 @@ test "a shared item shows its new text on pages that were already in memory, and
             defer drop_schema(schema)
             seed()?
             let key = create_key(boss(), "site")?
-            save_item_type(ItemType { id: "author", name: "Author" })?
+            save_item_type(boss(), ItemType { id: "author", name: "Author" })?
             let item = create_item(boss(), "author", "Ada")?
             publish_item(boss(), item.id, item.revision)?
             settle()
@@ -77,7 +77,7 @@ test "a shared item shows its new text on pages that were already in memory, and
             assert says(ask(key, "items/${item.id}"), "Grace")
 
             let page = page_at("Draft one", "/draft")?
-            let token = preview_token(page.id, true)?
+            let token = preview_token(boss(), page.id, true)?
             let shown = ask(key, "preview?token=$token")
             assert says(shown, "Draft one") && shown.header("Cache-Control") == .Some("no-store")
             let draft = load_page(boss(), page.id)?
