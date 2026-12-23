@@ -1,0 +1,251 @@
+/// Structure: the component types, templates and kinds of shared content editors build with.
+/// Buttons that add, move or drop a row show the changed form again; only Save stores it.
+namespace sitegore
+
+fn structure_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    let components = [structure_line("component", t.id, t.name, t.description, t.fields.len(), "fields") for t in k.component_types]
+    let templates = [structure_line("template", t.id, t.name, t.description, t.regions.len(), "regions") for t in k.templates]
+    let kinds = [structure_line("item", t.id, t.name, t.description, t.fields.len(), "fields") for t in k.item_types]
+    let none = kit.html.when(kinds.len() == 0, kit.html"<p class=\"empty\">None yet. Add one for things that appear on many pages, such as authors or products.</p>")
+    screen(ctx, "Structure", "/admin/structure", false, kit.html"""
+        <header class="head"><h1>Structure</h1></header>
+        <section><header class="head"><h2>Component types</h2><a class="button" href="/admin/structure/component/new">New component type</a></header><ul class="lines">$components</ul></section>
+        <section><header class="head"><h2>Templates</h2><a class="button" href="/admin/structure/template/new">New template</a></header><ul class="lines">$templates</ul></section>
+        <section><header class="head"><h2>Kinds of shared content</h2><a class="button" href="/admin/structure/item/new">New kind</a></header>$none<ul class="lines">$kinds</ul></section>
+        """)
+}
+
+priv fn structure_line(kind: str, id: str, name: str, description: str, count: u64, what: str) -> kit.html.Html {
+    kit.html"<li class=\"line\"><a href=\"/admin/structure/$kind/$id\"><b>$name</b><span class=\"path\">$id</span></a><span class=\"meta\">$description</span><span class=\"meta\">$count $what</span></li>"
+}
+
+fn kind_id(k: Kind) -> str {
+    let quoted = std.json.encode<Kind>(k)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .Text => "Text", .Textarea => "Long text", .Url => "Link", .Richtext => "Rich text", .Media => "Image", .File => "File",
+        .Boolean => "Yes or no", .Number => "Number", .Date => "Date", .Select => "Choice", .Page => "Page", .Group => "Repeating group",
+        .Item => "One shared item", .Items => "List of shared items",
+    }
+}
+
+priv fn kind_of(raw: str) -> Kind {
+    for k in KINDS { if kind_id(k) == raw { return k } }
+    .Text
+}
+
+/// The field definitions the form holds under `prefix`.
+priv fn read_fields(f: Form, prefix: str) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for n in f.all("$prefix.entry") {
+        let at = "$prefix.$n"
+        let label = f.get("$at.label").trim()
+        let name = f.get("$at.name").trim()
+        if name.len() == 0 { name = std.text.replace(slugify(label), "-", "_") }
+        let kind = kind_of(f.get("$at.kind"))
+        let field = Field { name, label, kind, required: f.has("$at.required") && kind != .Boolean }
+        if kind == .Select {
+            for line in f.lines("$at.options") {
+                let cut = (try line.find("=")).ok()
+                let value = match cut { .Some(i) => line[0..i].trim(), .None => slugify(line) }
+                let shown = match cut { .Some(i) => line[i + 1..].trim(), .None => line.clone() }
+                field.options.push(Choice { value, label: shown })
+            }
+        }
+        if kind == .Group { field.fields = read_fields(f, "$at.sub") }
+        if kind == .Item || kind == .Items { field.item_types = f.all("$at.types") }
+        out.push(field)
+    }
+    out
+}
+
+priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, in_group: bool) -> kit.html.Html {
+    let rows: Vec<kit.html.Html> = []
+    let last = fields.len()
+    for i in 0..last {
+        let d = fields[i].clone()
+        let at = "$prefix.$i"
+        let kinds: Vec<kit.html.Html> = []
+        for kind in KINDS { if !(in_group && kind == .Group) { kinds.push(option(kind_id(kind), kind_name(kind), kind == d.kind)) } }
+        let more = kit.html.none()
+        if d.kind == .Select {
+            let lines = [ "${o.value} = ${o.label}" for o in d.options ]
+            more = kit.html"<label class=\"field\"><span>Options</span><textarea name=\"$at.options\" rows=\"3\" placeholder=\"left = On the left\">${std.text.join(lines, "\n")}</textarea><small>One per line: the stored value, =, and what editors see.</small></label>"
+        }
+        if d.kind == .Item || d.kind == .Items {
+            let types = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$at.types\" value=\"${t.id}\"${flag("checked", d.item_types.contains(t.id))}><span>${t.name}</span></label>" for t in k.item_types]
+            more = if types.len() == 0 { kit.html"<p class=\"hint\">Add a kind of shared content first.</p>" } else { kit.html"<fieldset class=\"checks\"><legend>Accepts</legend>$types</fieldset>" }
+        }
+        if d.kind == .Group { more = kit.html"<div class=\"sub-fields\">${field_rows(d.fields, "$at.sub", k, true)}</div>" }
+        let required = kit.html.when(d.kind != .Boolean, kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$at.required\" value=\"true\"${flag("checked", d.required)}><span>Required</span></label>")
+        rows.push(kit.html"""
+            <li class="def-row"><input type="hidden" name="$prefix.entry" value="$i"><div class="def-main"><label class="field"><span>Label</span><input name="$at.label" value="${d.label}"></label>
+            <label class="field"><span>Name in the API</span><input name="$at.name" value="${d.name}" placeholder="from the label" autocapitalize="none"></label>
+            <label class="field"><span>Kind</span><select name="$at.kind" data-refresh>$kinds</select></label>$required
+            <span class="def-tools"><button name="do" value="up:$at" class="icon" aria-label="Move ${d.label} up"${flag("disabled", i == 0)}>${icon("up")}</button><button name="do" value="down:$at" class="icon" aria-label="Move ${d.label} down"${flag("disabled", i + 1 == last)}>${icon("down")}</button><button name="do" value="drop:$at" class="icon" aria-label="Remove ${d.label}">${icon("trash")}</button></span></div>$more</li>
+            """)
+    }
+    kit.html"<ol class=\"def-rows\">$rows</ol><button name=\"do\" value=\"add:$prefix\" class=\"add\">${icon("plus")}Add field</button>"
+}
+
+/// Applies `add:d`, `up:d.2` or `drop:d.2.sub.0` to the fields.
+priv fn change_fields(mut fields: Vec<Field>, act: str) {
+    let parts = std.text.split(act, ":")
+    if parts.len() < 2 { return }
+    let path = std.text.split(parts[1], ".")
+    if path[0] != "d" { return }
+    let at = if path.len() > 1 { std.num.parse_u64(path[1]) ?? 0 } else { 0 }
+    if path.len() > 2 {
+        if at >= fields.len() { return }
+        let inner = fields[at].fields.clone()
+        change_row_list(mut inner, parts[0], if path.len() > 3 { std.num.parse_u64(path[3]) ?? 0 } else { 0 })
+        fields[at].fields = inner
+        return
+    }
+    change_row_list(mut fields, parts[0], at)
+}
+
+priv fn change_row_list(mut fields: Vec<Field>, verb: str, at: u64) {
+    if verb == "add" { fields.push(Field { name: "", label: "", kind: .Text }) }
+    if at >= fields.len() { return }
+    if verb == "drop" { let _ = try fields.remove(at) }
+    if verb == "up" && at > 0 { fields.swap(at, at - 1) }
+    if verb == "down" && at + 1 < fields.len() { fields.swap(at, at + 1) }
+}
+
+/// The form around a definition. `id` is "new" until the first save.
+priv fn definition_screen(ctx: Ctx, kind: str, id: str, title: str, name: str, description: str, extra: kit.html.Html, rows: kit.html.Html) -> http.Response {
+    let fresh = id == "new"
+    let id_field = if fresh { kit.html"<label class=\"field\"><span>ID in the API</span><input name=\"id\" placeholder=\"from the name\" autocapitalize=\"none\"></label>" } else { kit.html"<p class=\"hint\">ID in the API: <code>$id</code></p>" }
+    let remove = kit.html.when(!fresh, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete $name?\">${icon("trash")}Delete</button>")
+    let shown = if fresh { title } else { name }
+    screen(ctx, shown, "/admin/structure", false, kit.html"""
+        <form class="definition" method="post" action="/admin/structure/$kind/$id">${token(ctx)}<button name="do" value="save" hidden></button>
+        <header class="head"><a class="back" href="/admin/structure" aria-label="Structure">${icon("back")}</a><h1>$shown</h1><button name="do" value="save" class="primary">Save</button></header>
+        <div class="two"><label class="field"><span>Name</span><input name="name" value="$name"></label>$id_field</div>
+        <label class="field"><span>Description for editors</span><input name="description" value="$description"></label>$extra
+        <h2>Fields</h2>$rows<div class="row tools">$remove</div></form>
+        """)
+}
+
+priv fn definition_id(id: str, f: Form, taken: str -> bool) -> str fails { Fault } {
+    if id != "new" { return id.clone() }
+    let typed = f.get("id").trim()
+    let made = if typed.len() > 0 { typed } else { slugify(f.get("name")) }
+    if made == "new" || made.len() == 0 { fail .Bad { message: "Give it a name" } }
+    if taken(made) { fail .Conflict { message: "The ID $made is already used" } }
+    made
+}
+
+fn component_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    if id == "new" { return show_component_type(ctx, id, ComponentType { id: "", name: "", fields: [Field { name: "title", label: "Title", kind: .Text }] }, k) }
+    let .Some(def) = k.component_type(id) else { fail .Missing }
+    show_component_type(ctx, id, def, k)
+}
+
+priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known) -> http.Response {
+    let extra = kit.html"<label class=\"field short\"><span>Renderer</span><input name=\"renderer\" value=\"${def.renderer}\"><small>What your site calls the code that draws it.</small></label>"
+    definition_screen(ctx, "component", id, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
+}
+
+fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let act = f.get("do")
+    if act == "delete" {
+        delete_component_type(id)?
+        return redirect("/admin/structure?done=deleted")
+    }
+    let k = known()?
+    let renderer = f.get("renderer").trim()
+    let def = ComponentType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), renderer: if renderer.len() > 0 { renderer } else { "external" }, fields: read_fields(f, "d") }
+    if act != "save" {
+        change_fields(mut def.fields, act)
+        return show_component_type(ctx, id, def, k)
+    }
+    def.id = definition_id(id, f, { made => k.component_type(made) is .Some(_) })?
+    save_component_type(def)?
+    redirect("/admin/structure/component/${def.id}?done=saved")
+}
+
+fn item_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    if id == "new" { return show_item_type(ctx, id, ItemType { id: "", name: "" }, k) }
+    let .Some(def) = k.item_type(id) else { fail .Missing }
+    show_item_type(ctx, id, def, k)
+}
+
+priv fn show_item_type(ctx: Ctx, id: str, def: ItemType, k: Known) -> http.Response {
+    definition_screen(ctx, "item", id, "New kind of shared content", def.name, def.description, kit.html.none(), field_rows(def.fields, "d", k, false))
+}
+
+fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let act = f.get("do")
+    if act == "delete" {
+        delete_item_type(id)?
+        return redirect("/admin/structure?done=deleted")
+    }
+    let k = known()?
+    let def = ItemType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), fields: read_fields(f, "d") }
+    if act != "save" {
+        change_fields(mut def.fields, act)
+        return show_item_type(ctx, id, def, k)
+    }
+    def.id = definition_id(id, f, { made => k.item_type(made) is .Some(_) })?
+    save_item_type(def)?
+    redirect("/admin/structure/item/${def.id}?done=saved")
+}
+
+fn template_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    if id == "new" {
+        let all = [t.id.clone() for t in k.component_types]
+        return show_template(ctx, id, Template { id: "", name: "", regions: [Region { name: "main", allowed_component_types: all }] }, k)
+    }
+    let .Some(def) = k.template(id) else { fail .Missing }
+    show_template(ctx, id, def, k)
+}
+
+priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known) -> http.Response {
+    let regions: Vec<kit.html.Html> = []
+    for i in 0..def.regions.len() {
+        let r = def.regions[i].clone()
+        let types = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"r.$i.types\" value=\"${t.id}\"${flag("checked", r.allowed_component_types.contains(t.id))}><span>${t.name}</span></label>" for t in k.component_types]
+        regions.push(kit.html"""
+            <li class="def-row"><input type="hidden" name="r.entry" value="$i"><div class="def-main"><label class="field"><span>Region</span><input name="r.$i.name" value="${r.name}"></label>
+            <label class="field short"><span>Holds at most</span><input type="number" min="1" name="r.$i.max" value="${r.max_components}"></label><span class="def-tools"><button name="do" value="drop-region:$i" class="icon" aria-label="Remove ${r.name}">${icon("trash")}</button></span></div>
+            <fieldset class="checks"><legend>Allowed components</legend>$types</fieldset></li>
+            """)
+    }
+    let extra = kit.html"<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p><ol class=\"def-rows\">$regions</ol><button name=\"do\" value=\"add-region\" class=\"add\">${icon("plus")}Add region</button>"
+    definition_screen(ctx, "template", id, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
+}
+
+fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let act = f.get("do")
+    if act == "delete" {
+        delete_template(id)?
+        return redirect("/admin/structure?done=deleted")
+    }
+    let k = known()?
+    let regions: Vec<Region> = []
+    for n in f.all("r.entry") {
+        regions.push(Region { name: f.get("r.$n.name").trim(), allowed_component_types: f.all("r.$n.types"), max_components: std.num.parse_u64(f.get("r.$n.max")) ?? 0 })
+    }
+    let def = Template { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), regions, fields: read_fields(f, "d") }
+    if act != "save" {
+        if act == "add-region" { def.regions.push(Region { name: "" }) }
+        if act.starts_with("drop-region:") {
+            let at = std.num.parse_u64(act[12..]) ?? 0
+            if at < def.regions.len() { let _ = try def.regions.remove(at) }
+        }
+        change_fields(mut def.fields, act)
+        return show_template(ctx, id, def, k)
+    }
+    def.id = definition_id(id, f, { made => k.template(made) is .Some(_) })?
+    save_template(def)?
+    redirect("/admin/structure/template/${def.id}?done=saved")
+}

@@ -1,0 +1,144 @@
+/// Members, the connected site and the signed-in member's own account.
+namespace sitegore
+
+fn account_screen(ctx: Ctx) -> http.Response {
+    let a = ctx.actor
+    let reach = if a.role == .Editor { if a.paths.len() == 0 { "You have no pages to edit yet." } else { "You can edit pages at and below ${std.text.join(a.paths, ", ")}, and submit them for review." } }
+        else if a.role == .Reviewer { "You can edit, review and publish every page." } else { "You can do everything, including managing members and structure." }
+    screen(ctx, "Your account", "/admin/account", false, kit.html"""
+        <header class="head"><h1>${a.name}</h1><span class="meta">${a.id}</span></header><p class="lead">$reach</p>
+        <form class="narrow box" method="post" action="/admin/account">${token(ctx)}<h2>Change your password</h2>
+        <label class="field"><span>Current password</span><input type="password" name="current" autocomplete="current-password" required></label>
+        <label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. You are signed out everywhere else.</small></label>
+        <button class="primary">Change password</button></form>
+        """)
+}
+
+fn account_action(ctx: Ctx, req: http.Request, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let session = change_password(ctx.actor, f.get("current"), f.get("password"))?
+    redirect("/admin/account?done=password").with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
+}
+
+priv fn role_inputs(role: str) -> kit.html.Html {
+    let roles: [(str, str, str); 3] = [
+        ("editor", "Editor", "Edits pages under chosen paths and submits them for review"),
+        ("reviewer", "Reviewer", "Edits, reviews and publishes every page"),
+        ("admin", "Administrator", "Everything, including members and structure"),
+    ]
+    let out = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"role\" value=\"${r.0}\"${flag("checked", r.0 == role)}><b>${r.1}</b><span>${r.2}</span></label>" for r in roles]
+    kit.html"<fieldset class=\"picks\"><legend>Role</legend>$out</fieldset>"
+}
+
+priv fn paths_input(paths: Vec<str>) -> kit.html.Html {
+    kit.html"<label class=\"field\"><span>Paths an editor may edit</span><textarea name=\"paths\" rows=\"3\" placeholder=\"/news\">${std.text.join(paths, "\n")}</textarea><small>One per line. Each includes the pages below it, and / means the whole site.</small></label>"
+}
+
+fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let rows: Vec<kit.html.Html> = []
+    for m in list_members()? {
+        let paths = std.json.decode<Vec<str>>(m.paths) ?? []
+        let reach = if m.role == "editor" { if paths.len() == 0 { "No paths yet" } else { std.text.join(paths, ", ") } } else { "" }
+        rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a><span class=\"chip\">${m.role}</span><span class=\"meta\">$reach</span></li>")
+    }
+    screen(ctx, "Members", "/admin/members", false, kit.html"""
+        <header class="head"><h1>Members</h1></header><ul class="lines">$rows</ul>
+        <details class="box"><summary>Add a member</summary><form class="narrow" method="post" action="/admin/members">${token(ctx)}
+        <div class="two"><label class="field"><span>Username</span><input name="id" autocapitalize="none" autocomplete="off" required></label><label class="field"><span>Name</span><input name="name" autocomplete="off"></label></div>
+        ${role_inputs("editor")}${paths_input([])}<label class="field"><span>First password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. They can change it under their name.</small></label>
+        <button class="primary">Add member</button></form></details>
+        """)
+}
+
+fn create_member_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    create_member(ctx.actor, f.get("id").trim(), f.get("name"), f.get("role"), f.lines("paths"), f.get("password"))?
+    redirect("/admin/members?done=created")
+}
+
+fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(m) = list_members()?.find({ m => m.id == id }) else { fail .Missing }
+    let paths = std.json.decode<Vec<str>>(m.paths) ?? []
+    let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
+    screen(ctx, m.name, "/admin/members", false, kit.html"""
+        <header class="head"><a class="back" href="/admin/members" aria-label="All members">${icon("back")}</a><h1>${m.name}</h1><span class="meta">${m.id}</span></header>
+        <form class="narrow" method="post">${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${role_inputs(m.role)}${paths_input(paths)}
+        <div class="row"><button name="do" value="save" class="primary">Save</button>$remove</div></form>
+        <form class="narrow box" method="post">${token(ctx)}<h2>Set a new password</h2><label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>This signs them out everywhere.</small></label>
+        <button name="do" value="password">Set password</button></form>
+        """)
+}
+
+fn member_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let act = f.get("do")
+    if act == "delete" {
+        delete_member(ctx.actor, id)?
+        return redirect("/admin/members?done=removed")
+    }
+    if act == "password" {
+        reset_password(ctx.actor, id, f.get("password"))?
+        return redirect("/admin/members?done=password")
+    }
+    update_member(ctx.actor, id, f.get("name"), f.get("role"), f.lines("paths"))?
+    redirect("/admin/members?done=saved")
+}
+
+/// A key or signing secret that is shown once, right after it was made.
+struct Secret { title: str, value: str }
+
+fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let shown = match fresh {
+        .Some(s) => kit.html"<div class=\"banner secret\" role=\"status\"><p><b>${s.title}</b> Copy it now. It is not shown again.</p><code data-copy>${s.value}</code></div>",
+        .None => kit.html.none(),
+    }
+    let keys: Vec<kit.html.Html> = []
+    for k in list_keys()? {
+        let used = match k.last_used_at { .Some(at) => kit.html"last used ${when_html(at)}", .None => kit.html"never used" }
+        keys.push(kit.html"<li class=\"line\"><div><b>${k.name}</b><span class=\"path\">…${k.hint}</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${k.id}\"><button name=\"do\" value=\"delete-key\" class=\"quiet danger\" data-confirm=\"Delete the key for ${k.name}? The site stops getting content at once.\">Delete</button></form></li>")
+    }
+    let hooks = [kit.html"<li class=\"line\"><b class=\"wrap\">${w.url}</b><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${w.id}\"><button name=\"do\" value=\"delete-webhook\" class=\"quiet danger\" data-confirm=\"Delete this webhook?\">Delete</button></form></li>" for w in list_webhooks()?]
+    let sent: Vec<kit.html.Html> = []
+    for d in list_deliveries()? {
+        let state = match d.delivered_at {
+            .Some(at) => kit.html"<span class=\"chip live\">Delivered</span><span class=\"meta\">${when_html(at)}</span>",
+            .None => if d.next_at is .Some(next) { kit.html"<span class=\"chip timed\">Waiting</span><span class=\"meta\">Attempt ${d.attempts}. ${d.error} ${when_html(next)}</span>" }
+                else { kit.html"<span class=\"chip back\">Failed</span><span class=\"meta\">${d.error}, after ${d.attempts} attempts</span>" },
+        }
+        let again = kit.html"<form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${d.id}\"><button name=\"do\" value=\"resend\" class=\"quiet\">Send again</button></form>"
+        sent.push(kit.html"<li class=\"line\"><div><b>${d.event}</b><span class=\"path\">${d.url}</span></div>$state$again</li>")
+    }
+    let log = kit.html.when(sent.len() > 0, kit.html"<details><summary>Recent deliveries</summary><ul class=\"lines\">$sent</ul></details>")
+    screen(ctx, "Connected site", "/admin/connect", false, kit.html"""
+        <header class="head"><h1>Connected site</h1></header>$shown
+        <section class="box"><h2>Preview</h2><form method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Your site's preview page</span><input name="preview_url" type="url" value="${setting("preview_url")?}" placeholder="https://www.example.com/preview"></label>
+        <p class="hint">SiteGore opens it with ?token=…&amp;slug=… and your site asks for the draft with that token.</p><button name="do" value="preview">Save</button></form></section>
+        <section class="box"><h2>API keys</h2><p class="hint">A site sends its key to read published content: <code>GET /api/headless/content?slug=/about</code> with <code>Authorization: Bearer</code> and the key.</p><ul class="lines">$keys</ul>
+        <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Site or app</span><input name="name" required></label><button name="do" value="create-key">Create key</button></form></section>
+        <section class="box"><h2>Webhooks</h2><p class="hint">SiteGore calls these addresses when something goes live or offline, so your site can refresh its cache. Every call is signed.</p><ul class="lines">$hooks</ul>
+        <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Address</span><input name="url" type="url" required placeholder="https://www.example.com/hooks/sitegore"></label><button name="do" value="create-webhook">Add webhook</button></form>$log</section>
+        """)
+}
+
+fn connect_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let act = f.get("do")
+    let id = f.get("id")
+    if act == "create-key" {
+        let key = create_key(ctx.actor, f.get("name"))?
+        return connect_screen(ctx, .Some(Secret { title: "The key for ${f.get("name").trim()}.", value: key }))?.with_header("Cache-Control", "no-store")
+    }
+    if act == "create-webhook" {
+        let secret = create_webhook(ctx.actor, f.get("url").trim())?
+        return connect_screen(ctx, .Some(Secret { title: "The secret that signs this webhook's calls.", value: secret }))?.with_header("Cache-Control", "no-store")
+    }
+    if act == "preview" {
+        let url = f.get("preview_url").trim()
+        if url.len() > 0 && (!(url.starts_with("https://") || url.starts_with("http://")) || !kit.is_safe_url(url)) { fail .Bad { message: "Enter a full http:// or https:// address" } }
+        set_setting("preview_url", url)?
+        return redirect("/admin/connect?done=saved")
+    }
+    if act == "delete-key" { delete_key(ctx.actor, id)? }
+    if act == "delete-webhook" { delete_webhook(ctx.actor, id)? }
+    if act == "resend" {
+        resend_delivery(ctx.actor, std.num.parse_i64(id) ?? 0)?
+        return redirect("/admin/connect?done=resent")
+    }
+    redirect("/admin/connect?done=deleted")
+}

@@ -1,0 +1,454 @@
+/// The page list and the page editor.
+namespace sitegore
+
+fn state_chips(p: PageRow) -> kit.html.Html {
+    let out: Vec<kit.html.Html> = []
+    if p.published_revision is .Some(live) {
+        out.push(kit.html"<span class=\"chip live\">Live</span>")
+        if live != p.revision { out.push(kit.html"<span class=\"chip edited\">Unpublished edits</span>") }
+    } else { out.push(kit.html"<span class=\"chip draft\">Draft</span>") }
+    if p.publish_at is .Some(at) { out.push(kit.html"<span class=\"chip timed\">${icon("clock")}Goes live ${when_html(at)}</span>") }
+    if p.unpublish_at is .Some(at) { out.push(kit.html"<span class=\"chip timed\">${icon("clock")}Ends ${when_html(at)}</span>") }
+    if p.review is .Some(status) {
+        out.push(if status == "submitted" { kit.html"<span class=\"chip review\">In review</span>" } else { kit.html"<span class=\"chip back\">Changes requested</span>" })
+    }
+    kit.html"$out"
+}
+
+priv fn depth_of(slug: str) -> u64 {
+    if slug == "/" { return 0 }
+    std.text.split(slug, "/").len() - 1
+}
+
+fn pages_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let pages = list_pages(ctx.actor)?
+    let names = known()?
+    let rows: Vec<kit.html.Html> = []
+    for p in pages {
+        let template = match names.template(p.template_id) { .Some(t) => t.name, .None => "Missing template" }
+        rows.push(kit.html"""
+            <li class="page-row" data-find="${p.title} ${p.slug}" style="--depth:${depth_of(p.slug)}"><a href="/admin/pages/${p.id}"><b>${p.title}</b><span class="path">${p.slug}</span></a>
+            <span class="chips">${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${p.updated_by}</span>
+            <a class="icon" href="/admin/pages/new?below=${p.slug}" title="Add a page below ${p.slug}" aria-label="Add a page below ${p.slug}">${icon("plus")}</a></li>
+            """)
+    }
+    let empty = kit.html.when(pages.len() == 0, kit.html"<p class=\"empty\">You have no pages yet. An administrator decides which paths you can edit.</p>")
+    screen(ctx, "Pages", "/admin", false, kit.html"""
+        <header class="head"><h1>Pages</h1><input type="search" placeholder="Find a page" aria-label="Find a page" data-filter=".page-row"><a class="button primary" href="/admin/pages/new">New page</a></header>
+        <ul class="pages">$rows</ul>$empty
+        """)
+}
+
+fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    let templates: Vec<kit.html.Html> = []
+    for i in 0..k.templates.len() {
+        let t = k.templates[i].clone()
+        templates.push(kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", i == 0)}><b>${t.name}</b><span>${t.description}</span></label>")
+    }
+    let parents = [option(p.slug, "${p.slug} ${p.title}", p.slug == below) for p in list_pages(ctx.actor)?]
+    for path in ctx.actor.paths { parents.push(option(path, path, path == below)) }
+    screen(ctx, "New page", "/admin", false, kit.html"""
+        <form class="narrow" method="post" action="/admin/pages/new">${token(ctx)}<h1>New page</h1>
+        <label class="field"><span>Title</span><input name="title" required autofocus data-slug-source></label>
+        <div class="two"><label class="field"><span>Below</span><select name="parent" data-slug-parent>$parents</select></label>
+        <label class="field"><span>Last part of the address</span><input name="segment" data-slug placeholder="from the title"></label></div>
+        <fieldset class="picks"><legend>Template</legend>$templates</fieldset>
+        <div class="row"><button class="primary">Create page</button><a class="button quiet" href="/admin">Cancel</a></div></form>
+        """)
+}
+
+fn create_page_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let title = f.get("title")
+    let typed = f.get("segment").trim()
+    let segment = if typed.len() > 0 { slugify(typed) } else { slugify(title) }
+    let parent = f.get("parent")
+    if segment.len() == 0 { fail .Bad { message: "Give the page an address, such as about-us" } }
+    let slug = if parent == "/" || parent.len() == 0 { "/$segment" } else { "$parent/$segment" }
+    let page = create_page(ctx.actor, title, slug, f.get("template_id"))?
+    redirect("/admin/pages/${page.id}")
+}
+
+/// Keeps the draft as it is now, so that Undo can bring it back. The last 50 are kept.
+fn remember_draft(page: Page) -> () needs { sql.Db } fails { sql.Error } {
+    let doc = std.json.encode<Page>(page)
+    let _ = sql"INSERT INTO undo(page_id, doc) VALUES(${page.id}, $doc)".exec()?
+    let _ = sql"DELETE FROM undo WHERE page_id = ${page.id} AND id NOT IN (SELECT id FROM undo WHERE page_id = ${page.id} ORDER BY id DESC LIMIT 50)".exec()?
+}
+
+/// Puts the draft back to what it was before the last save.
+fn undo(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let now_page = load_page(actor, id)?
+    let .Some(row) = sql"DELETE FROM undo WHERE id = (SELECT max(id) FROM undo WHERE page_id = $id) RETURNING doc".returning_opt<DocRow>()? else {
+        fail .Conflict { message: "There is nothing to undo" }
+    }
+    let old = from_doc<Page>(row.doc)?
+    old.revision = now_page.revision
+    let _ = save_page(actor, move old)?
+}
+
+/// The page as the form describes it: the draft with the form's values and component order.
+priv fn page_from_form(page: Page, f: Form, k: Known) -> Page fails { Fault } {
+    let out = page.clone()
+    out.title = f.get("title").trim()
+    out.slug = f.get("slug").trim()
+    out.aliases = f.lines("aliases")
+    let image = f.get("seo.image")
+    out.seo = Seo { title: f.get("seo.title").trim(), description: f.get("seo.description").trim(), image: if image.len() > 0 { .Some(image) } else { .None } }
+    if k.template(page.template_id) is .Some(t) { out.fields = f.values(t.fields, "f.")? }
+    let order = f.all("component")
+    let components: Vec<Component> = []
+    for id in order {
+        let .Some(old) = page.components.find({ c => c.id == id }) else { continue }
+        let slot = f.get("slot.$id")
+        if slot.len() > 0 { old.slot = slot }
+        if k.component_type(old.type_id) is .Some(def) { old.fields = f.values(def.fields, "c.$id.")? }
+        components.push(old)
+    }
+    out.components = components
+    out
+}
+
+@derive(std.Json)
+struct Saved { revision: i64, saved: bool, problems: Vec<SavedProblem>, undo: bool }
+
+@derive(std.Json)
+struct SavedProblem { at: str, field: str, message: str }
+
+fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let act = f.get("do")
+    let parts = std.text.split(act, ":")
+    let verb = parts[0].clone()
+    let what: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let to = "/admin/pages/$id"
+    let actor = ctx.actor
+    if verb == "undo" {
+        undo(actor, id)?
+        return redirect("$to?done=undone")
+    }
+    if verb == "delete" {
+        delete_page(actor, id)?
+        return redirect("/admin?done=deleted")
+    }
+    let page = load_page(actor, id)?
+    // Buttons outside the editor's form send no content, only the revision they were shown with.
+    let typed_revision = std.num.parse_i64(f.get("revision")) ?? page.revision
+    if f.has("title") {
+        if typed_revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
+        let k = known()?
+        let next = page_from_form(page, f, k)?
+        let anchor = change_components(mut next, k, verb, parts)?
+        if next != page {
+            remember_draft(page)?
+            page = save_page(actor, move next)?
+        }
+        if anchor.len() > 0 { return redirect("$to#$anchor") }
+        if quick {
+            let problems = [SavedProblem { at: p.at.clone(), field: p.field.clone(), message: p.message.clone() } for p in check_page(page, k)]
+            return http.Response.json<Saved>(200, Saved { revision: page.revision, saved: true, problems, undo: true })
+        }
+    } else if typed_revision != page.revision { fail .Conflict { message: "The page changed after you opened it. Reload to see the latest version" } }
+
+    let later = f.get("when") == "later"
+    let publish_at: Option<i64> = if later { f.time("publish_at") } else { .None }
+    if later && publish_at is .None { fail .Bad { message: "Choose when the page goes live" } }
+    let unpublish_at: Option<i64> = if f.has("ends") { f.time("unpublish_at") } else { .None }
+    if verb == "publish" {
+        publish_page(actor, id, page.revision, publish_at, unpublish_at)?
+        return redirect("$to?done=${if later { "scheduled" } else { "published" }}")
+    }
+    if verb == "submit" {
+        submit_page(actor, id, page.revision, publish_at, unpublish_at)?
+        return redirect("$to?done=submitted")
+    }
+    if verb == "approve" || verb == "reject" {
+        decide_review(actor, id, what, verb == "approve", f.get("feedback"))?
+        return redirect("$to?done=${if verb == "approve" { "approved" } else { "rejected" }}")
+    }
+    if verb == "unpublish" {
+        unpublish_page(actor, id, "")?
+        return redirect("$to?done=unpublished")
+    }
+    if verb == "expiry" {
+        set_expiry(actor, id, f.time("live_until"))?
+        return redirect("$to?done=expiry")
+    }
+    if verb == "cancel-schedule" {
+        cancel_schedule(actor, id)?
+        return redirect("$to?done=cancelled")
+    }
+    if verb == "duplicate" {
+        let copy = duplicate_page(actor, id)?
+        return redirect("/admin/pages/${copy.id}?done=copied")
+    }
+    redirect("$to?done=saved")
+}
+
+/// Applies a component button to `page`. Returns the anchor of the component to show, or "" when
+/// the button is not about components.
+priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) -> str needs { std.sys.Random } fails { Fault } {
+    let target: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if verb == "add" {
+        // add:<region>:<component type>
+        if parts.len() < 3 { fail .Bad { message: "Choose a component to add" } }
+        let .Some(template) = k.template(page.template_id) else { fail .Bad { message: "The page's template no longer exists" } }
+        let .Some(place) = template.regions.find({ r => r.name == target }) else { fail .Bad { message: "The template has no region called $target" } }
+        let count: u64 = 0
+        for c in page.components { if c.slot == target { count += 1 } }
+        if count >= place.max_components { fail .Bad { message: "$target is full: it holds at most ${place.max_components} components" } }
+        if !place.allowed_component_types.contains(parts[2]) { fail .Bad { message: "That component is not allowed in $target" } }
+        let id = random_hex(6)
+        page.components.push(Component { id: id.clone(), type_id: parts[2].clone(), slot: target, fields: empty_fields() })
+        return "c-$id"
+    }
+    if verb.starts_with("entry-") {
+        // entry-add:c.<id>.<group>, and the others with .<number> after it.
+        let path = std.text.split(target, ".")
+        let index: Option<u64> = if verb == "entry-add" { .None } else { (try std.num.parse_u64(path[path.len() - 1])).ok() }
+        if path[0] == "f" && path.len() >= 2 { page.fields = change_entries(page.fields, verb, path[1], index) }
+        if path[0] == "c" && path.len() >= 3 {
+            if page.components.find_index({ c => c.id == path[1] }) is .Some(i) {
+                page.components[i].fields = change_entries(page.components[i].fields, verb, path[2], index)
+                return "c-${path[1]}"
+            }
+        }
+        return "main"
+    }
+    if verb != "remove" && verb != "copy" && verb != "up" && verb != "down" && verb != "hide" && verb != "show" { return "" }
+    let .Some(at) = page.components.find_index({ c => c.id == target }) else { fail .Bad { message: "That component is gone. Reload the page" } }
+    if verb == "remove" {
+        let _ = try page.components.remove(at)
+        return "main"
+    }
+    if verb == "copy" {
+        let copy = page.components[at].clone()
+        copy.id = random_hex(6)
+        let anchor = "c-${copy.id}"
+        page.components.push(copy)
+        let i = page.components.len() - 1
+        while i > at + 1 {
+            page.components.swap(i, i - 1)
+            i -= 1
+        }
+        return anchor
+    }
+    if verb == "hide" || verb == "show" { page.components[at].hidden = verb == "hide" }
+    let slot = page.components[at].slot.clone()
+    if verb == "up" {
+        let i = at
+        while i > 0 {
+            i -= 1
+            if page.components[i].slot == slot {
+                page.components.swap(at, i)
+                break
+            }
+        }
+    }
+    if verb == "down" {
+        for i in (at + 1)..page.components.len() {
+            if page.components[i].slot == slot {
+                page.components.swap(at, i)
+                break
+            }
+        }
+    }
+    "c-$target"
+}
+
+/// The site's preview of the draft, or `.None` when no site is connected.
+fn preview_link(page: Page, editing: bool) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let base = setting("preview_url")?
+    if base.len() == 0 { return .None }
+    let url = base.clone()
+    let mark = if base.contains("?") { "&" } else { "?" }
+    let slug = ""
+    std.url.encode_component(mut slug, page.slug)
+    .Some("$url${mark}token=${preview_token(page.id, editing)?}&slug=$slug")
+}
+
+/// A link people can share: it shows the draft with its shared content as it is live.
+fn open_preview(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let page = load_page(ctx.actor, id)?
+    let .Some(url) = preview_link(page, false)? else { fail .Bad { message: "Connect your site first, under Connected site" } }
+    redirect(url)
+}
+
+priv fn component_card(c: Component, def: Option<ComponentType>, ch: Choices, problems: Vec<Problem>) -> kit.html.Html {
+    let name = match def { .Some(d) => d.name, .None => "Unknown component" }
+    let title = ""
+    if def is .Some(d) {
+        title = text_of(c.fields, "title").trim()
+        for field in d.fields {
+            if title.len() > 0 { break }
+            if field.kind == .Text { title = text_of(c.fields, field.name).trim() }
+            if field.kind == .Richtext || field.kind == .Textarea { title = kit.rich_text_plain(text_of(c.fields, field.name)) }
+        }
+    }
+    let wrong = problems.any({ p => p.at == c.id })
+    let body = match def { .Some(d) => inputs(d.fields, c.fields, "c.${c.id}.", ch), .None => kit.html"<p>Its type was deleted. Remove it before publishing.</p>" }
+    let eye = if c.hidden { kit.html"<button name=\"do\" value=\"show:${c.id}\" class=\"quiet\">${icon("eye")}Show on the site</button>" }
+        else { kit.html"<button name=\"do\" value=\"hide:${c.id}\" class=\"quiet\">${icon("hidden")}Hide</button>" }
+    kit.html"""
+        <details class="component${if c.hidden { " is-hidden" } else { "" }}" id="c-${c.id}" data-component="${c.id}" data-type="${c.type_id}">
+        <summary><span class="grip" data-grip title="Drag to move">${icon("drag")}</span><b>$name</b><span class="excerpt">$title</span>${kit.html.when(c.hidden, kit.html"<span class=\"chip draft\">Hidden</span>")}<span class="dot" title="Something is missing"${flag("hidden", !wrong)}></span></summary>
+        <input type="hidden" name="component" value="${c.id}"><input type="hidden" name="slot.${c.id}" value="${c.slot}" data-slot>
+        <div class="component-body">$body
+        <div class="row tools"><button name="do" value="up:${c.id}" class="quiet" aria-label="Move up">${icon("up")}</button><button name="do" value="down:${c.id}" class="quiet" aria-label="Move down">${icon("down")}</button>
+        <button name="do" value="copy:${c.id}" class="quiet">${icon("copy")}Duplicate</button>$eye<button name="do" value="remove:${c.id}" class="quiet danger">${icon("trash")}Remove</button></div></div></details>
+        """
+}
+
+priv fn region_block(r: Region, page: Page, k: Known, ch: Choices, problems: Vec<Problem>, only: bool) -> kit.html.Html {
+    let cards: Vec<kit.html.Html> = []
+    for c in page.components { if c.slot == r.name { cards.push(component_card(c, k.component_type(c.type_id), ch, problems)) } }
+    let adds: Vec<kit.html.Html> = []
+    for id in r.allowed_component_types {
+        if k.component_type(id) is .Some(t) {
+            adds.push(kit.html"<button name=\"do\" value=\"add:${r.name}:$id\"><b>${t.name}</b><span>${t.description}</span></button>")
+        }
+    }
+    let n = cards.len()
+    let head = kit.html.when(!only || n > 0, kit.html"<h2 class=\"region-name\">${r.name}<small>$n of ${r.max_components}</small></h2>")
+    let empty = kit.html.when(n == 0, kit.html"<p class=\"empty\">Nothing here yet.</p>")
+    let menu = if adds.len() == 0 { kit.html"<p class=\"hint\">The template allows no components here. An administrator sets this under Structure.</p>" }
+        else { kit.html"<details class=\"add-menu\"><summary class=\"add\">${icon("plus")}Add component</summary><div class=\"add-list\">$adds</div></details>" }
+    kit.html"<section class=\"region\" data-region=\"${r.name}\" data-allows=\"${std.text.join(r.allowed_component_types, " ")}\" data-max=\"${r.max_components}\">$head$empty<div class=\"components\" data-components>$cards</div>$menu</section>"
+}
+
+fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let page = load_page(ctx.actor, id)?
+    let k = known()?
+    let ch = choices()?
+    let problems = check_page(page, k)
+    let template = k.template(page.template_id) ?? Template { id: "", name: "Missing template" }
+    let live = live_page(id)?
+    let schedule = schedule_of(id)?
+    let review = review_of(id)?
+    let can_undo = sql"SELECT count(*) FROM undo WHERE page_id = $id".scalar<i64>()? > 0
+
+    let regions: Vec<kit.html.Html> = []
+    let only = template.regions.len() == 1
+    for r in template.regions { regions.push(region_block(r, page, k, ch, problems, only)) }
+    // Components whose region is gone would otherwise vanish from the form, and so from the page.
+    for c in page.components {
+        if !template.regions.any({ r => r.name == c.slot }) { regions.push(component_card(c, k.component_type(c.type_id), ch, problems)) }
+    }
+
+    let state: Vec<kit.html.Html> = []
+    let has_live = live is .Some(_)
+    match live {
+        .Some(l) => {
+            state.push(kit.html"<span class=\"chip live\">Live</span>")
+            if l.revision != page.revision { state.push(kit.html"<span class=\"chip edited\" data-edited>Unpublished edits</span>") }
+        }
+        .None => state.push(kit.html"<span class=\"chip draft\">Draft</span>"),
+    }
+    let canvas = match preview_link(page, true)? {
+        .Some(url) => kit.html"""
+            <div class="canvas-bar"><div class="seg" role="group" aria-label="Preview width"><button type="button" data-width="100%" aria-pressed="true">Full</button><button type="button" data-width="820px" aria-pressed="false">Tablet</button><button type="button" data-width="390px" aria-pressed="false">Phone</button></div>
+            <span class="hint">Click something in the page to edit it</span><a class="button quiet" href="/admin/pages/$id/preview" target="_blank" rel="noopener">${icon("open")}Open</a></div>
+            <div class="canvas-frame"><iframe title="Preview of ${page.title}" src="$url" data-preview></iframe></div>
+            """,
+        .None => kit.html"<div class=\"canvas-none\"><h2>No site is connected</h2><p>Give SiteGore the address of your site's preview page, and the draft shows here as your site renders it.</p><p><a class=\"button\" href=\"/admin/connect\">Connect your site</a></p></div>",
+    }
+    let live_link = match live { .Some(l) => site_url(l.slug)?, .None => "" }
+    let view_live = kit.html.when(live_link.len() > 0, kit.html"<a class=\"button quiet\" href=\"$live_link\" target=\"_blank\" rel=\"noopener\">${icon("open")}View live</a>")
+    let publisher = ctx.actor.can_publish()
+    let main_action = if publisher { "Publish" } else { "Submit for review" }
+    screen(ctx, page.title, "/admin", true, kit.html"""
+        <form id="editor" class="editor" method="post" action="/admin/pages/$id" data-autosave data-page="$id">${token(ctx)}
+        <button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${page.revision}">
+        <header class="bar"><a class="back" href="/admin" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
+        <span class="save-state" data-save-state role="status">Saved</span>
+        <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}Undo</button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
+        <div class="cols"><section class="panel">${banners(ctx, page, schedule, review, live)}
+        <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="content" aria-selected="true">Content</button><button type="button" role="tab" data-tab="details" aria-selected="false">Page</button><button type="button" role="tab" data-tab="search" aria-selected="false">Search</button><button type="button" role="tab" class="only-small" data-tab="preview" aria-selected="false">Preview</button><a href="/admin/pages/$id/history">History</a></div>
+        <div data-pane="content">$regions</div>
+        <div data-pane="details" hidden>${details_pane(page, template, ch)}${page_tools(ctx, page, has_live, live)}</div>
+        <div data-pane="search" hidden>${search_pane(page, ch)}</div></section>
+        <section class="canvas">$canvas</section></div>
+        ${publish_dialog(page, problems, publisher, main_action)}
+        ${paths_list(ch)}</form>
+        """)
+}
+
+fn site_url(slug: str) -> str needs { sql.Db } fails { sql.Error } {
+    let base = setting("preview_url")?
+    let u = std.url.parse(base) catch { _ => return "" }
+    "${u.origin()}$slug"
+}
+
+fn paths_list(ch: Choices) -> kit.html.Html {
+    let paths = [kit.html"<option value=\"${p.slug}\">${p.title}</option>" for p in ch.pages]
+    kit.html"<datalist id=\"site-paths\">$paths</datalist>"
+}
+
+priv fn details_pane(page: Page, template: Template, ch: Choices) -> kit.html.Html {
+    kit.html"""
+        <label class="field" data-field="title"><span>Title</span><input name="title" value="${page.title}" data-title-input></label>
+        <label class="field" data-field="slug"><span>Address</span><input name="slug" value="${page.slug}"${flag("readonly", page.slug == "/")}><small>Changing it also moves the pages below. The live address changes when you publish.</small></label>
+        <label class="field"><span>Old addresses that lead here</span><textarea name="aliases" rows="2" placeholder="/summer-sale">${std.text.join(page.aliases, "\n")}</textarea><small>One per line. Visitors are redirected once you publish.</small></label>
+        ${inputs(template.fields, page.fields, "f.", ch)}<p class="hint">Template: ${template.name}</p>
+        """
+}
+
+priv fn search_pane(page: Page, ch: Choices) -> kit.html.Html {
+    let image = media_input(.Media, "seo.image", page.seo.image ?? "", kit.html"Image when shared", ch)
+    kit.html"""
+        <label class="field"><span>Title in search results</span><input name="seo.title" value="${page.seo.title}" placeholder="${page.title}"></label>
+        <label class="field"><span>Description</span><textarea name="seo.description" rows="3">${page.seo.description}</textarea><small>About 150 characters show in search results.</small></label>$image
+        """
+}
+
+priv fn page_tools(ctx: Ctx, page: Page, is_live: bool, live: Option<LiveRow>) -> kit.html.Html {
+    let until = match live { .Some(l) => if l.unpublish_at is .Some(t) { "$t" } else { "" }, .None => "" }
+    let offline = kit.html.when(is_live && ctx.actor.can_publish(), kit.html"""
+        <fieldset class="box"><legend>Live version</legend><label class="field"><span>Take offline at</span><input type="datetime-local" data-time="live_until"><input type="hidden" name="live_until" value="$until"></label>
+        <div class="row"><button name="do" value="expiry" class="quiet">Save end date</button><button name="do" value="unpublish" class="quiet danger" data-confirm="Take ${page.title} offline now? The draft stays.">Take offline now</button></div></fieldset>
+        """)
+    let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${page.title} and its history? This cannot be undone.\">${icon("trash")}Delete page</button>")
+    kit.html"$offline<div class=\"row tools\"><button name=\"do\" value=\"duplicate\" class=\"quiet\">${icon("copy")}Duplicate page</button>$remove</div>"
+}
+
+/// What a person needs to know before editing: a pending review, a request for changes, a schedule.
+priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option<Review>, live: Option<LiveRow>) -> kit.html.Html {
+    let out: Vec<kit.html.Html> = []
+    if review is .Some(r) {
+        if r.status == "submitted" {
+            let stale = r.revision != page.revision
+            let decide = if !ctx.actor.can_publish() { kit.html.none() }
+                else if stale { kit.html"<p>The page changed after it was submitted, so this submission can no longer be approved.</p>" }
+                else {
+                    kit.html"""
+                        <label class="field"><span>Feedback</span><textarea name="feedback" rows="2"></textarea></label>
+                        <div class="row"><button name="do" value="approve:${r.submission_id}" class="primary">Approve and publish</button><button name="do" value="reject:${r.submission_id}">Request changes</button></div>
+                        """
+                }
+            out.push(kit.html"<div class=\"banner\"><p><b>${r.submitted_by}</b> asked for a review ${when_html(r.submitted_at)}.</p>$decide</div>")
+        }
+        if r.status == "changes_requested" {
+            out.push(kit.html"<div class=\"banner warn\"><p><b>${r.reviewed_by ?? ""}</b> asked for changes: ${r.feedback}</p></div>")
+        }
+    }
+    if schedule is .Some(s) {
+        let cancel = kit.html.when(ctx.actor.can_publish(), kit.html"<button name=\"do\" value=\"cancel-schedule\" class=\"quiet\">Cancel</button>")
+        out.push(if s.error.len() > 0 { kit.html"<div class=\"banner warn\"><p>The page did not go live as scheduled. ${s.error}</p>$cancel</div>" }
+            else { kit.html"<div class=\"banner\"><p>Revision ${s.revision} goes live ${when_html(s.publish_at)}. Later edits are not part of it.</p>$cancel</div>" })
+    }
+    if live is .Some(l) {
+        if l.unpublish_at is .Some(at) { out.push(kit.html"<div class=\"banner\"><p>The live page goes offline ${when_html(at)}.</p></div>") }
+    }
+    kit.html"$out"
+}
+
+priv fn publish_dialog(page: Page, problems: Vec<Problem>, publisher: bool, action: str) -> kit.html.Html {
+    let issues = [kit.html"<li><button type=\"button\" class=\"link\" data-go=\"${p.at}\" data-go-field=\"${p.field}\">${p.message}</button></li>" for p in problems]
+    let act = if publisher { "publish" } else { "submit" }
+    kit.html"""
+        <dialog id="publish"><h2>$action</h2><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Fix these first:</p><ul>$issues</ul></div>
+        <fieldset class="picks"><legend>When</legend><label class="pick"><input type="radio" name="when" value="now" checked><b>${if publisher { "Now" } else { "As soon as it is approved" }}</b></label>
+        <label class="pick"><input type="radio" name="when" value="later"><b>Later</b><input type="datetime-local" data-time="publish_at" aria-label="Goes live at"><input type="hidden" name="publish_at"></label></fieldset>
+        <label class="check"><input type="checkbox" name="ends" value="true"><span>Take it offline by itself</span><input type="datetime-local" data-time="unpublish_at" aria-label="Goes offline at"><input type="hidden" name="unpublish_at"></label>
+        <div class="row"><button name="do" value="$act" class="primary" data-publish>$action</button><button type="button" class="quiet" data-close>Cancel</button></div></dialog>
+        """
+}

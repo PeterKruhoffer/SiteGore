@@ -1,0 +1,172 @@
+/// Earlier versions, what changed since, and the review queue.
+namespace sitegore
+
+priv fn event_name(event: str) -> str {
+    let known: [(str, str); 9] = [
+        ("published", "Published"), ("unpublished", "Taken offline"), ("scheduled", "Scheduled"), ("schedule_cancelled", "Schedule cancelled"),
+        ("expiry_changed", "End date changed"), ("submitted", "Sent for review"), ("changes_requested", "Changes requested"),
+        ("approved", "Approved"), ("restored", "Restored"),
+    ]
+    for pair in known { if pair.0 == event { return pair.1.clone() } }
+    event.clone()
+}
+
+/// The note of a history row in words. Times are stored as they were written, in RFC 3339.
+priv fn note_html(row: HistoryRow) -> kit.html.Html {
+    if row.note.len() == 0 { return kit.html.none() }
+    if row.event == "scheduled" || row.event == "expiry_changed" { return kit.html"<p>For <time datetime=\"${row.note}\">${row.note}</time></p>" }
+    if row.note == "schedule" { return kit.html"<p>By schedule</p>" }
+    if row.note == "review" { return kit.html"<p>After approval</p>" }
+    if row.note == "expiry" { return kit.html"<p>Its end date passed</p>" }
+    kit.html"<p>${row.note}</p>"
+}
+
+fn history_list(rows: Vec<HistoryRow>, base: str) -> kit.html.Html {
+    if rows.len() == 0 { return kit.html"<p class=\"empty\">Nothing has been published yet. Every version you publish is kept here.</p>" }
+    let out: Vec<kit.html.Html> = []
+    for r in rows {
+        let open = kit.html.when(r.has_doc, kit.html"<a class=\"button quiet\" href=\"$base/history/${r.id}\">Look at this version</a>")
+        out.push(kit.html"<li class=\"event ${r.event}\"><div><b>${event_name(r.event)}</b> <span class=\"meta\">revision ${r.revision}, by ${r.by_member}, ${when_html(r.at)}</span>${note_html(r)}</div>$open</li>")
+    }
+    kit.html"<ol class=\"events\">$out</ol>"
+}
+
+fn history_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let page = load_page(ctx.actor, id)?
+    screen(ctx, "History of ${page.title}", "/admin", false, kit.html"""
+        <header class="head"><a class="back" href="/admin/pages/$id" aria-label="Back to the page">${icon("back")}</a><h1>History of ${page.title}</h1></header>
+        ${history_list(page_history(id)?, "/admin/pages/$id")}
+        """)
+}
+
+/// A value in words, for comparing versions.
+priv fn value_text(def: Field, values: std.json.Value, ch: Choices) -> str {
+    let raw = text_of(values, def.name)
+    match def.kind {
+        .Richtext => kit.rich_text_plain(raw),
+        .Boolean => if values.get_view(def.name) is .Some(v) { if v.as_bool() ?? false { "Yes" } else { "No" } } else { "No" },
+        .Number => if values.get_view(def.name) is .Some(v) { if v.is_number() { v.encode() } else { "" } } else { "" },
+        .Page => if ch.pages.find({ p => p.id == raw }) is .Some(p) { p.title } else { raw },
+        .Item => if ch.items.find({ i => i.id == raw }) is .Some(i) { i.name } else { raw },
+        .Media | .File => if ch.media.find({ m => m.id == raw }) is .Some(m) { m.filename } else { raw },
+        .Items => {
+            let names: Vec<str> = []
+            if values.get_view(def.name) is .Some(list) {
+                for n in 0..list.len() {
+                    let id = if list.at_view(n) is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let name: str = if ch.items.find({ i => i.id == id }) is .Some(i) { i.name.clone() } else { id.clone() }
+                    names.push(name)
+                }
+            }
+            std.text.join(names, ", ")
+        },
+        .Group => {
+            let entries: Vec<str> = []
+            if values.get_view(def.name) is .Some(list) {
+                for n in 0..list.len() {
+                    if list.at_view(n) is .Some(entry) {
+                        let parts = [value_text(f, entry, ch) for f in def.fields]
+                        parts.retain({ p => p.len() > 0 })
+                        entries.push(std.text.join(parts, ", "))
+                    }
+                }
+            }
+            std.text.join(entries, "\n")
+        },
+        .Text | .Textarea | .Url | .Date | .Select => raw,
+    }
+}
+
+priv fn change_row(label: str, then: str, current: str) -> kit.html.Html {
+    if then == current { return kit.html.none() }
+    let gone = if then.len() == 0 { kit.html"<i>Empty</i>" } else { kit.html"$then" }
+    let new = if current.len() == 0 { kit.html"<i>Empty</i>" } else { kit.html"$current" }
+    kit.html"<tr><th scope=\"row\">$label</th><td>$gone</td><td>$new</td></tr>"
+}
+
+priv fn change_rows(defs: Vec<Field>, then: std.json.Value, current: std.json.Value, ch: Choices) -> Vec<kit.html.Html> {
+    [change_row(d.label, value_text(d, then, ch), value_text(d, current, ch)) for d in defs]
+}
+
+/// A section of the comparison, or nothing when no row says anything.
+priv fn change_section(title: str, rows: Vec<kit.html.Html>) -> kit.html.Html {
+    let any = rows.any({ r => r.as_str().len() > 0 })
+    kit.html.when(any, kit.html"<section class=\"diff\"><h2>$title</h2><table><thead><tr><th></th><th>In this version</th><th>In the draft now</th></tr></thead><tbody>$rows</tbody></table></section>")
+}
+
+fn version_screen(ctx: Ctx, title: str, section: str, back: str, revision: i64, sections: Vec<kit.html.Html>) -> http.Response {
+    let any = sections.any({ s => s.as_str().len() > 0 })
+    let same = kit.html.when(!any, kit.html"<p class=\"empty\">The draft is the same as this version.</p>")
+    let restore = kit.html.when(any, kit.html"<form method=\"post\">${token(ctx)}<button class=\"primary\">Copy this version into the draft</button></form>")
+    screen(ctx, title, section, false, kit.html"""
+        <header class="head"><a class="back" href="$back" aria-label="Back">${icon("back")}</a><h1>$title</h1><span class="meta">Revision $revision</span>$restore</header>
+        $same$sections
+        """)
+}
+
+fn history_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let page = load_page(ctx.actor, id)?
+    let old = history_snapshot(id, entry)?
+    let ch = choices()?
+    let k = known()?
+    let about: Vec<kit.html.Html> = [
+        change_row("Title", old.page.title, page.title),
+        change_row("Title in search results", old.page.seo.title, page.seo.title),
+        change_row("Description", old.page.seo.description, page.seo.description),
+    ]
+    for r in change_rows(old.template.fields, old.page.fields, page.fields, ch) { about.push(r.clone()) }
+    let sections: Vec<kit.html.Html> = [change_section("Page", about)]
+    let order_then: Vec<str> = []
+    let order_now: Vec<str> = []
+    for c in old.page.components {
+        let def = old.component_types.find({ t => t.id == c.type_id }) ?? ComponentType { id: "", name: "Component" }
+        let current = page.components.find({ n => n.id == c.id })
+        let fields = if current is .Some(n) { n.fields } else { empty_fields() }
+        let name = if current is .None { "${def.name} (no longer in the draft)" } else { def.name }
+        if current is .Some(_) { order_then.push(c.id.clone()) }
+        sections.push(change_section(name, change_rows(def.fields, c.fields, fields, ch)))
+    }
+    for c in page.components {
+        if c.hidden { continue }
+        if old.page.components.any({ o => o.id == c.id }) {
+            order_now.push(c.id.clone())
+            continue
+        }
+        let def = k.component_type(c.type_id) ?? ComponentType { id: "", name: "Component" }
+        sections.push(change_section("${def.name} (added since)", change_rows(def.fields, empty_fields(), c.fields, ch)))
+    }
+    if order_then != order_now { sections.push(kit.html"<p class=\"banner\">The components are in another order now, or some are hidden.</p>") }
+    version_screen(ctx, "Earlier version of ${page.title}", "/admin", "/admin/pages/$id/history", old.page.revision, sections)
+}
+
+fn item_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let item = load_item(id)?
+    let .Some(doc) = sql"SELECT doc FROM history WHERE id = $entry AND item_id = $id".scalar_opt<str>()? else { fail .Missing }
+    let old = from_doc<ItemSnapshot>(doc)?
+    let rows: Vec<kit.html.Html> = [change_row("Name", old.item.name, item.name)]
+    for r in change_rows(old.item_type.fields, old.item.fields, item.fields, choices()?) { rows.push(r.clone()) }
+    version_screen(ctx, "Earlier version of ${item.name}", "/admin/items", "/admin/items/$id", old.item.revision, [change_section(old.item_type.name, rows)])
+}
+
+@derive(sql.Row)
+struct ReviewRow { page_id: str, slug: str, title: str, status: str, submitted_by: str, submitted_at: i64, feedback: str, stale: bool }
+
+fn reviews_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let rows = sql"""
+        SELECT r.page_id, p.slug, p.title, r.status, r.submitted_by, r.submitted_at, r.feedback, r.revision <> p.revision AS stale
+        FROM reviews r JOIN pages p ON p.id = r.page_id WHERE r.status <> 'approved' ORDER BY r.submitted_at
+        """.query_as<ReviewRow>()?
+    rows.retain({ r => ctx.actor.can_edit(r.slug) })
+    let waiting: Vec<kit.html.Html> = []
+    let back: Vec<kit.html.Html> = []
+    for r in rows {
+        let line = kit.html"<a href=\"/admin/pages/${r.page_id}\"><b>${r.title}</b><span class=\"path\">${r.slug}</span></a><span class=\"meta\">From ${r.submitted_by}, ${when_html(r.submitted_at)}</span>"
+        if r.status == "submitted" {
+            let changed = kit.html.when(r.stale, kit.html"<span class=\"chip edited\">Changed since</span>")
+            waiting.push(kit.html"<li class=\"line\">$line$changed</li>")
+        } else { back.push(kit.html"<li class=\"line\">$line<p>${r.feedback}</p></li>") }
+    }
+    let none = kit.html.when(waiting.len() == 0, kit.html"<p class=\"empty\">No page is waiting for a review.</p>")
+    let returned = kit.html.when(back.len() > 0, kit.html"<h2>Changes requested</h2><ul class=\"lines\">$back</ul>")
+    screen(ctx, "Reviews", "/admin/reviews", false, kit.html"<header class=\"head\"><h1>Reviews</h1></header>$none<ul class=\"lines\">$waiting</ul>$returned")
+}

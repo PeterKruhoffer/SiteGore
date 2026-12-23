@@ -1,0 +1,607 @@
+// The admin without this script is plain forms and links. This adds what a browser has to do:
+// saving while you type, swapping pages in place, rich text, dragging, uploads and the preview.
+(() => {
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const csrf = () => $('meta[name="csrf"]').content;
+  const el = (tag, props = {}, ...children) => {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children);
+    return node;
+  };
+
+  // ---- Messages ----
+
+  let toastTimer;
+  const toast = (text, bad = false) => {
+    $(".toast")?.remove();
+    const note = el("p", { className: bad ? "toast bad" : "toast", role: bad ? "alert" : "status", textContent: text });
+    document.body.append(note);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => note.remove(), bad ? 9000 : 4000);
+  };
+
+  /** Shows a dialog made of `content` and resolves with the value it closes with. */
+  const modal = (content, className = "") => new Promise((resolve) => {
+    const dialog = el("dialog", { className }, content);
+    document.body.append(dialog);
+    dialog.addEventListener("close", () => { dialog.remove(); resolve(dialog.returnValue); });
+    dialog.showModal();
+  });
+
+  const ask = async (question) => {
+    const form = el("form", { method: "dialog" }, el("p", { textContent: question }),
+      el("div", { className: "row" }, el("button", { value: "yes", className: "primary", textContent: "Yes, continue" }), el("button", { value: "", className: "quiet", textContent: "Cancel" })));
+    return (await modal(form, "ask")) === "yes";
+  };
+
+  const parse = (html) => new DOMParser().parseFromString(html, "text/html");
+  const errorIn = (doc) => $("[data-error]", doc)?.textContent ?? "The CMS did not answer. Try again in a moment.";
+
+  // ---- Swapping in the page a form post led to ----
+
+  const openIds = () => new Set($$("details[id][open]").map((d) => d.id));
+
+  const swap = (doc, url) => {
+    const samePage = location.pathname === new URL(url).pathname;
+    const editor = $("#editor");
+    const next = $("#editor", doc);
+    const opened = openIds();
+    const known = new Set($$("[data-component]").map((c) => c.dataset.component));
+    const tab = $('[role="tab"][aria-selected="true"]')?.dataset.tab;
+    const scroll = $(".panel")?.scrollTop ?? 0;
+    const top = window.scrollY;
+    const note = $(".toast", doc);
+    note?.remove();
+
+    if (samePage && editor && next) {
+      // The preview stays in place, so that it can load behind the page it replaces.
+      for (const part of [".bar", ".panel", "#publish"]) $(part, editor).replaceWith($(part, next));
+      editor.elements.revision.value = next.elements.revision.value;
+      const frame = $("[data-preview]", next);
+      if (frame) reloadPreview(frame.getAttribute("src"));
+    } else {
+      $("#main").replaceWith($("#main", doc));
+      $("nav.side").replaceWith($("nav.side", doc));
+      document.body.className = doc.body.className;
+    }
+    document.title = doc.title;
+    if (!samePage) history.pushState(null, "", new URL(url).pathname);
+    start(document);
+    if (samePage) {
+      for (const id of opened) document.getElementById(id)?.setAttribute("open", "");
+      if (tab) showTab(tab);
+      if ($(".panel")) $(".panel").scrollTop = scroll;
+      window.scrollTo(0, top);
+      const added = $$("[data-component]").find((c) => known.size + 1 === $$("[data-component]").length && !known.has(c.dataset.component));
+      if (added) reveal(added);
+    } else window.scrollTo(0, 0);
+    if (note) toast(note.textContent);
+  };
+
+  const send = (form, name, value, accept) => {
+    const body = new URLSearchParams(new FormData(form));
+    if (name) body.set(name, value);
+    return fetch(form.getAttribute("action") || location.pathname, { method: "POST", body, headers: { Accept: accept, "X-CSRF": csrf() } });
+  };
+
+  const submit = async (form, button) => {
+    if (button?.dataset.confirm && !(await ask(button.dataset.confirm))) return;
+    if (form.matches("[data-autosave]")) {
+      if (!button || button.value === "save") { dirty = true; return save(); }
+      await settle();
+    }
+    if (button) button.disabled = true;
+    try {
+      const res = await send(form, button?.name, button?.value, "text/html");
+      const doc = parse(await res.text());
+      if (!res.ok || !$("#main", doc) || !$('meta[name="csrf"]', doc)) return toast(errorIn(doc), true);
+      dirty = false;
+      stuck = false;
+      swap(doc, res.url);
+    } catch {
+      toast("No connection to the CMS. Nothing was changed.", true);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  };
+
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (event.defaultPrevented || form.method !== "post" || form.action.endsWith("/admin/logout")) return;
+    event.preventDefault();
+    submit(form, event.submitter);
+  });
+  window.addEventListener("popstate", () => location.reload());
+
+  // ---- Saving while you type ----
+
+  let dirty = false;
+  let stuck = false; // a save was refused; typing again tries once more
+  let running = null;
+  let timer;
+
+  const saveState = (text, bad = false) => {
+    const state = $("[data-save-state]");
+    if (!state) return;
+    state.textContent = text;
+    state.classList.toggle("bad", bad);
+  };
+
+  const save = () => {
+    clearTimeout(timer);
+    if (running) return running;
+    const form = $("[data-autosave]");
+    if (!form || !dirty) return Promise.resolve();
+    running = (async () => {
+      dirty = false;
+      saveState("Saving…");
+      try {
+        const res = await send(form, "do", "save", "application/json");
+        if (!res.ok) {
+          const why = errorIn(parse(await res.text()));
+          stuck = true;
+          saveState("Not saved", true);
+          toast(why, true);
+          return;
+        }
+        stuck = false;
+        const saved = await res.json();
+        const changed = form.elements.revision.value !== String(saved.revision);
+        form.elements.revision.value = saved.revision;
+        if (changed) afterSave(form, saved);
+        saveState("Saved");
+      } catch {
+        dirty = true;
+        saveState("No connection, trying again", true);
+        timer = setTimeout(save, 5000);
+        return;
+      } finally {
+        running = null;
+      }
+      if (dirty) await save();
+    })();
+    return running;
+  };
+
+  /** Waits until everything typed is stored. */
+  const settle = async () => {
+    if (running) await running;
+    if (dirty) await save();
+  };
+
+  const afterSave = (form, saved) => {
+    const undo = $("[data-undo]", form);
+    if (undo) undo.disabled = !saved.undo;
+    const live = $(".head .chip.live, .bar .chip.live", form);
+    if (live && !$("[data-edited]", form)) live.after(el("span", { className: "chip edited", textContent: "Unpublished edits" }));
+    live?.nextElementSibling?.setAttribute("data-edited", "");
+    const issues = $("[data-issues]", form);
+    if (issues) {
+      issues.hidden = saved.problems.length === 0;
+      $("ul", issues).replaceChildren(...saved.problems.map((p) => {
+        const go = el("button", { type: "button", className: "link", textContent: p.message });
+        go.dataset.go = p.at;
+        go.dataset.goField = p.field;
+        return el("li", {}, go);
+      }));
+    }
+    const wrong = new Set(saved.problems.map((p) => p.at));
+    for (const c of $$("[data-component]", form)) $(".dot", c).hidden = !wrong.has(c.dataset.component);
+    reloadPreview();
+  };
+
+  const isContent = (target) => target.closest("[data-autosave]") && !target.closest("dialog, .banner, fieldset.box, [data-add-item], .rich-tools") && target.type !== "file";
+  const touched = (target) => {
+    if (!isContent(target)) return;
+    dirty = true;
+    saveState(stuck ? "Not saved" : "Editing…", stuck);
+    clearTimeout(timer);
+    timer = setTimeout(save, 700);
+  };
+
+  document.addEventListener("input", (event) => {
+    const { target } = event;
+    if (target.matches("[data-title-input]")) $("[data-title]").textContent = target.value;
+    if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
+    if (target.matches("[data-filter]")) filter(target);
+    if (target.matches(".rich-body")) writeRich(target);
+    touched(target);
+  });
+
+  window.addEventListener("beforeunload", (event) => { if (dirty || running) event.preventDefault(); });
+  document.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "s" && $("[data-autosave]")) { event.preventDefault(); dirty = true; save(); }
+  });
+
+  // ---- The preview ----
+
+  let previewY = 0;
+  const frame = () => $("[data-preview]");
+  const tell = (target, message) => target?.contentWindow?.postMessage({ sitegore: true, ...message }, new URL(target.src).origin);
+
+  /** Loads the preview again behind the current one, then puts it in front at the same place. */
+  const reloadPreview = (src) => {
+    const old = frame();
+    if (!old) return;
+    $$(".canvas-frame iframe.next").forEach((f) => f.remove());
+    const next = el("iframe", { title: old.title, src: src ?? old.src, className: "next" });
+    next.style.width = old.style.width;
+    next.addEventListener("load", () => {
+      tell(next, { type: "scroll", y: previewY });
+      setTimeout(() => {
+        if (!next.isConnected) return;
+        next.dataset.preview = "";
+        next.classList.remove("next");
+        old.remove();
+        highlight(false);
+      }, 60);
+    });
+    old.after(next);
+  };
+
+  const highlight = (scroll) => {
+    const open = $$("[data-component][open]").at(-1);
+    tell(frame(), { type: "highlight", component: open?.dataset.component ?? "", scroll });
+  };
+
+  window.addEventListener("message", (event) => {
+    const now = frame();
+    if (!event.data?.sitegore || event.source !== now?.contentWindow || event.origin !== new URL(now.src).origin) return;
+    if (event.data.type === "scrolled") previewY = event.data.y;
+    if (event.data.type === "ready") tell(now, { type: "scroll", y: previewY });
+    if (event.data.type === "select") goTo(event.data.component, event.data.field, true);
+  });
+
+  // ---- Finding the place to edit ----
+
+  const showTab = (name) => {
+    for (const tab of $$('[role="tab"]')) tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+    const editor = $("#editor");
+    if (!editor) return;
+    editor.dataset.view = name;
+    if (name !== "preview") for (const pane of $$("[data-pane]")) pane.hidden = pane.dataset.pane !== name;
+  };
+
+  const reveal = (component) => {
+    component.open = true;
+    component.scrollIntoView({ block: "start", behavior: "smooth" });
+  };
+
+  const goTo = (component, field, quietly) => {
+    const card = component && document.getElementById(`c-${component}`);
+    const name = component ? `c.${component}.${field}` : `f.${field}`;
+    const find = (n) => document.querySelector(`[data-field="${CSS.escape(n)}"]`);
+    const box = field ? find(name) ?? (component ? null : find(field)) : null;
+    const place = box ?? card;
+    if (!place) return;
+    showTab(place.closest("[data-pane]")?.dataset.pane ?? "content");
+    if (card && quietly) for (const other of $$("[data-component][open]")) if (other !== card) other.open = false;
+    for (let up = place; up; up = up.parentElement) if (up.matches("details")) up.open = true;
+    place.scrollIntoView({ block: box ? "center" : "start", behavior: "smooth" });
+    box?.querySelector('input:not([type="hidden"]), textarea:not([hidden]), select, [contenteditable]')?.focus({ preventScroll: true });
+  };
+
+  document.addEventListener("toggle", (event) => {
+    if (event.target.matches?.("[data-component]")) highlight(event.target.open);
+  }, true);
+
+  // ---- Rich text: the editor's HTML to Tiptap's JSON and back ----
+
+  const MARKS = { STRONG: "bold", B: "bold", EM: "italic", I: "italic", U: "underline", S: "strike", DEL: "strike", STRIKE: "strike" };
+  const isSafe = (href) => /^(https?:\/\/|mailto:|tel:|#|\/(?!\/))\S*$/i.test(href);
+
+  const inlineOf = (node, marks) => {
+    if (node.nodeType === 3) {
+      const text = node.data.replace(/[ \n\t]+/g, " ");
+      return text ? [{ type: "text", ...(marks.length && { marks }), text }] : [];
+    }
+    if (node.nodeType !== 1) return [];
+    if (node.tagName === "BR") return [{ type: "hardBreak" }];
+    let next = marks;
+    const mark = MARKS[node.tagName];
+    if (mark && !marks.some((m) => m.type === mark)) next = [...marks, { type: mark }];
+    if (node.tagName === "A" && isSafe(node.getAttribute("href") ?? "")) next = [...marks.filter((m) => m.type !== "link"), { type: "link", attrs: { href: node.getAttribute("href") } }];
+    return [...node.childNodes].flatMap((child) => inlineOf(child, next));
+  };
+
+  const BLOCKS = "P,H1,H2,H3,H4,H5,H6,UL,OL,LI,BLOCKQUOTE,DIV,SECTION,ARTICLE,TABLE,TBODY,TR,TD,PRE,HEADER,MAIN,FOOTER".split(",");
+  const isBlock = (node) => node.nodeType === 1 && (BLOCKS.includes(node.tagName) || [...node.children].some(isBlock));
+
+  const blocksOf = (parent, flat) => {
+    const out = [];
+    let line = [];
+    const flush = () => {
+      if (line.at(-1)?.type === "hardBreak") line.pop();
+      if (line.some((n) => n.type !== "text" || n.text.trim())) out.push({ type: "paragraph", content: line });
+      line = [];
+    };
+    for (const node of parent.childNodes) {
+      if (["STYLE", "SCRIPT", "TITLE", "META"].includes(node.nodeName)) continue;
+      if (!isBlock(node)) { line.push(...inlineOf(node, [])); continue; }
+      flush();
+      const heading = /^H([1-6])$/.exec(node.tagName);
+      if (heading && !flat) {
+        const content = inlineOf(node, []).filter((n) => n.type === "text");
+        if (content.length) out.push({ type: "heading", attrs: { level: Number(heading[1]) > 2 ? 3 : 2 }, content });
+      } else if (node.tagName === "UL" || node.tagName === "OL") {
+        const items = [...node.children].map((li) => ({ type: "listItem", content: blocksOf(li, true) })).filter((li) => li.content.length);
+        if (items.length) out.push({ type: node.tagName === "UL" ? "bulletList" : "orderedList", content: items });
+      } else if (node.tagName === "BLOCKQUOTE" && !flat) {
+        const content = blocksOf(node, true);
+        if (content.length) out.push({ type: "blockquote", content });
+      } else out.push(...blocksOf(node, flat));
+    }
+    flush();
+    return out;
+  };
+
+  const TAGS = { paragraph: "p", bulletList: "ul", orderedList: "ol", listItem: "li", blockquote: "blockquote", hardBreak: "br", bold: "strong", italic: "em", underline: "u", strike: "s" };
+  const nodeOf = (json) => {
+    if (json.type === "text") {
+      return (json.marks ?? []).reduceRight((inner, mark) => {
+        const wrap = el(mark.type === "link" ? "a" : TAGS[mark.type]);
+        if (mark.type === "link") wrap.setAttribute("href", mark.attrs.href);
+        wrap.append(inner);
+        return wrap;
+      }, document.createTextNode(json.text));
+    }
+    return el(json.type === "heading" ? `h${json.attrs.level}` : TAGS[json.type], {}, ...(json.content ?? []).map(nodeOf));
+  };
+
+  const writeRich = (body) => {
+    const content = blocksOf(body, false);
+    $("textarea", body.parentElement).value = content.length ? JSON.stringify({ type: "doc", content }) : "";
+  };
+  const richEdit = (body, command, value) => {
+    body.focus();
+    document.execCommand("styleWithCSS", false, false);
+    document.execCommand(command, false, value);
+    writeRich(body);
+    touched(body);
+  };
+
+  document.addEventListener("paste", (event) => {
+    const body = event.target.closest?.(".rich-body");
+    if (!body) return;
+    event.preventDefault();
+    const html = event.clipboardData.getData("text/html");
+    if (!html) return richEdit(body, "insertText", event.clipboardData.getData("text/plain"));
+    const box = el("div", {}, ...blocksOf(parse(html).body, false).map(nodeOf));
+    const single = box.children.length === 1 && box.firstChild.tagName === "P";
+    richEdit(body, "insertHTML", single ? box.firstChild.innerHTML : box.innerHTML);
+  });
+
+  document.addEventListener("selectionchange", () => {
+    const node = document.getSelection()?.anchorNode;
+    const body = (node?.nodeType === 1 ? node : node?.parentElement)?.closest(".rich-body");
+    if (!body) return;
+    const tools = $(".rich-tools", body.parentElement);
+    for (const button of $$("[data-cmd]", tools)) button.setAttribute("aria-pressed", String(document.queryCommandState(button.dataset.cmd)));
+    const block = document.queryCommandValue("formatBlock").toLowerCase();
+    $("[data-block]", tools).value = ["h2", "h3", "blockquote"].includes(block) ? block : "p";
+  });
+
+  const chooseLink = async (body) => {
+    const selection = document.getSelection();
+    if (!selection.rangeCount || !body.contains(selection.anchorNode)) return toast("Select the text to link first.");
+    const range = selection.getRangeAt(0);
+    const current = selection.anchorNode.parentElement.closest("a");
+    if (range.collapsed && !current) return toast("Select the text to link first.");
+    const input = el("input", { value: current?.getAttribute("href") ?? "", placeholder: "/about or https://…" });
+    input.setAttribute("list", "site-paths");
+    const form = el("form", { method: "dialog" }, el("label", { className: "field" }, el("span", { textContent: "Link to" }), input),
+      el("div", { className: "row" }, el("button", { value: "set", className: "primary", textContent: "Link" }), el("button", { value: "remove", className: "quiet", textContent: "Remove link" })));
+    const choice = await modal(form, "ask");
+    if (!choice) return;
+    if (current && range.collapsed) range.selectNodeContents(current);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const href = input.value.trim();
+    if (choice === "remove" || !href) return richEdit(body, "unlink");
+    if (!isSafe(href)) return toast("Use a path such as /about, or a full https:// address.", true);
+    body.focus();
+    richEdit(body, "createLink", href);
+  };
+
+  // ---- Media ----
+
+  const upload = async (files) => {
+    let last = null;
+    for (const file of files) {
+      if (file.size > 10 * 1024 * 1024) { toast(`${file.name} is larger than 10 MB.`, true); continue; }
+      toast(`Uploading ${file.name}…`);
+      try {
+        const res = await fetch(`/admin/media?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file, headers: { "X-CSRF": csrf(), Accept: "application/json", "Content-Type": "application/octet-stream" } });
+        if (!res.ok) { toast(errorIn(parse(await res.text())), true); continue; }
+        last = await res.json();
+        toast(`Uploaded ${file.name}.`);
+      } catch { toast(`${file.name} was not uploaded: no connection.`, true); }
+    }
+    return last;
+  };
+
+  const refreshLibrary = async () => {
+    const doc = parse(await (await fetch("/admin/media")).text());
+    $("#main").replaceWith($("#main", doc));
+    start(document);
+  };
+
+  const setMedia = (box, id, thumb) => {
+    $("input", box).value = id;
+    $(".media-now", box).replaceChildren(thumb);
+    $("[data-clear-media]", box).hidden = !id;
+    touched($("input", box));
+  };
+
+  const chooseMedia = async (box) => {
+    const res = await fetch(`/admin/media-picker?kind=${box.dataset.media}`);
+    if (!res.ok) return toast(errorIn(parse(await res.text())), true);
+    const content = el("div");
+    content.append(...parse(await res.text()).body.childNodes);
+    const pick = (id, thumb) => { setMedia(box, id, thumb); content.closest("dialog").close(); };
+    content.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-pick]");
+      if (button) pick(button.dataset.pick, $(".thumb", button).firstElementChild.cloneNode(true));
+    });
+    content.addEventListener("change", async (event) => {
+      if (!event.target.matches("[data-upload]")) return;
+      event.stopPropagation();
+      const media = await upload(event.target.files);
+      if (!media) return;
+      const pdf = media.content_type === "application/pdf";
+      if (pdf && box.dataset.media !== "file") return toast("Choose an image here, not a PDF.", true);
+      pick(media.id, pdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}`, alt: "" }));
+    });
+    modal(content, "library");
+  };
+
+  for (const type of ["dragover", "dragleave", "drop"]) {
+    document.addEventListener(type, async (event) => {
+      const zone = event.target.closest?.("[data-drop]");
+      if (!zone || !event.dataTransfer.types.includes("Files")) return;
+      event.preventDefault();
+      zone.classList.toggle("over", type === "dragover");
+      if (type === "drop" && (await upload([...event.dataTransfer.files]))) refreshLibrary();
+    });
+  }
+
+  // ---- Dragging components ----
+
+  document.addEventListener("pointerdown", (event) => {
+    const grip = event.target.closest("[data-grip]");
+    if (!grip || event.button !== 0) return;
+    event.preventDefault();
+    const card = grip.closest("[data-component]");
+    const from = card.closest("[data-components]");
+    const before = card.nextElementSibling;
+    let moved = false;
+    const move = (e) => {
+      if (!moved && Math.abs(e.clientY - event.clientY) < 5) return;
+      moved = true;
+      card.classList.add("dragging");
+      const panel = $(".panel");
+      const edge = panel.getBoundingClientRect();
+      if (e.clientY < edge.top + 50) panel.scrollBy(0, -14);
+      if (e.clientY > edge.bottom - 50) panel.scrollBy(0, 14);
+      const region = document.elementFromPoint(edge.left + edge.width / 2, e.clientY)?.closest("[data-region]");
+      if (!region) return;
+      const list = $("[data-components]", region);
+      if (list !== card.parentElement && (!region.dataset.allows.split(" ").includes(card.dataset.type) || list.children.length >= Number(region.dataset.max))) return;
+      const after = [...list.children].find((c) => c !== card && e.clientY < c.getBoundingClientRect().top + c.firstElementChild.offsetHeight / 2);
+      if (after !== card.nextElementSibling || list !== card.parentElement) list.insertBefore(card, after ?? null);
+    };
+    const end = (e) => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", end);
+      document.removeEventListener("pointercancel", end);
+      card.classList.remove("dragging");
+      if (e.type === "pointercancel") from.insertBefore(card, before);
+      if (!moved || (card.parentElement === from && card.nextElementSibling === before)) return;
+      $("[data-slot]", card).value = card.closest("[data-region]").dataset.region;
+      touched($("[data-slot]", card));
+      save();
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", end);
+    document.addEventListener("pointercancel", end);
+  });
+
+  // ---- Clicks and choices ----
+
+  const filter = (input) => {
+    const root = input.closest("dialog") ?? $("#main");
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const folder = $("[data-folders]", root)?.value ?? "";
+    for (const row of $$(input.dataset.filter, root)) {
+      const text = (row.dataset.find ?? row.textContent).toLowerCase();
+      row.hidden = !words.every((w) => text.includes(w)) || (folder !== "" && row.dataset.folder !== folder);
+    }
+  };
+
+  const slugify = (text) => text.toLowerCase().replace(/['’]/g, "").replace(/æ|ä/g, "ae").replace(/ø|ö/g, "oe").replace(/å/g, "aa").replace(/ü/g, "ue")
+    .normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
+
+  // Pressing a toolbar button must not take the selection out of the text.
+  document.addEventListener("mousedown", (event) => { if (event.target.closest(".rich-tools button")) event.preventDefault(); });
+
+  document.addEventListener("click", async (event) => {
+    const hit = (selector) => event.target.closest(selector);
+    let t;
+    if (hit("[data-grip]")) return event.preventDefault();
+    if ((t = hit("[data-tab]"))) return showTab(t.dataset.tab);
+    if ((t = hit("[data-open]"))) { await settle(); if (!stuck) document.getElementById(t.dataset.open).showModal(); return; }
+    if ((t = hit("[data-close]"))) return t.closest("dialog").close();
+    if ((t = hit("[data-go]"))) { t.closest("dialog")?.close(); return goTo(t.dataset.go, t.dataset.goField); }
+    if ((t = hit("[data-cmd]"))) return richEdit($(".rich-body", t.closest(".rich")), t.dataset.cmd);
+    if ((t = hit("[data-link]"))) return chooseLink($(".rich-body", t.closest(".rich")));
+    if ((t = hit("[data-choose-media]"))) return chooseMedia(t.closest("[data-media]"));
+    if ((t = hit("[data-clear-media]"))) return setMedia(t.closest("[data-media]"), "", el("span", { className: "none", textContent: "Nothing chosen" }));
+    if ((t = hit("[data-remove-item]"))) { const list = t.closest("[data-items]"); t.closest("li").remove(); return touched(list); }
+    if ((t = hit("[data-width]"))) {
+      for (const b of $$("[data-width]")) b.setAttribute("aria-pressed", String(b === t));
+      for (const f of $$(".canvas-frame iframe")) f.style.width = t.dataset.width;
+      return;
+    }
+    if ((t = hit("a[href]")) && (dirty || running) && !t.target && !event.metaKey && !event.ctrlKey) {
+      event.preventDefault();
+      await settle();
+      if (!dirty && !stuck) location.href = t.href;
+    }
+  });
+
+  document.addEventListener("change", async (event) => {
+    const { target } = event;
+    if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
+    if (target.matches("[data-folders]")) return filter($("[data-filter]", $("#main")));
+    if (target.matches("[data-refresh]")) return submit(target.form, el("button", { name: "do", value: "refresh" }));
+    if (target.matches("[data-upload]") && !target.closest("dialog")) { if (await upload(target.files)) refreshLibrary(); return; }
+    if (target.matches("[data-time]")) {
+      target.nextElementSibling.value = target.value ? Math.floor(new Date(target.value).getTime() / 1000) : "";
+      const choice = target.closest("label")?.querySelector('input[type="radio"], input[type="checkbox"]');
+      if (choice && target.value) choice.checked = true;
+      return;
+    }
+    if (target.matches("[data-add-item]") && target.value) {
+      const box = target.closest("[data-items]");
+      const name = target.selectedOptions[0].textContent;
+      const remove = el("button", { type: "button", className: "icon", textContent: "×" });
+      remove.dataset.removeItem = "";
+      remove.setAttribute("aria-label", `Remove ${name}`);
+      $(".picked", box).append(el("li", {}, el("input", { type: "hidden", name: box.dataset.items, value: target.value }), el("span", { textContent: name }), remove));
+      target.value = "";
+      touched(box);
+    }
+  });
+
+  // ---- Once per page ----
+
+  const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+  const timeText = (date) => {
+    const minutes = (date - Date.now()) / 60000;
+    const far = Math.abs(minutes);
+    if (far < 1) return "just now";
+    if (far < 60) return relative.format(Math.round(minutes), "minute");
+    if (far < 60 * 12) return relative.format(Math.round(minutes / 60), "hour");
+    const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+    return date.toLocaleString("en-GB", { day: "numeric", month: "short", year, hour: "2-digit", minute: "2-digit" });
+  };
+
+  const start = (root) => {
+    for (const time of $$("time[datetime]", root)) {
+      const date = new Date(time.getAttribute("datetime"));
+      time.textContent = timeText(date);
+      time.title = date.toLocaleString("en-GB", { dateStyle: "full", timeStyle: "short" });
+    }
+    for (const input of $$("[data-time]", root)) {
+      const seconds = Number(input.nextElementSibling.value);
+      if (seconds) input.value = new Date(seconds * 1000 - new Date(seconds * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    }
+  };
+
+  document.execCommand("defaultParagraphSeparator", false, "p");
+  start(document);
+  const note = $("#main .toast");
+  if (note) { note.remove(); toast(note.textContent); history.replaceState(null, "", location.pathname + location.hash); }
+  if (location.hash.startsWith("#c-")) { const card = document.getElementById(location.hash.slice(1)); if (card) reveal(card); }
+})();

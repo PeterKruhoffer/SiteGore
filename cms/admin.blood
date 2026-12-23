@@ -1,6 +1,220 @@
+/// The admin: server-rendered pages and forms. Every change is a form post that ends in a
+/// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
-const ADMIN_PATHS: [str; 2] = ["/admin", "/admin/login"]
-fn error_page(status: u16, title: str, message: str) -> http.Response { http.Response.text(status, "$title: $message") }
+
+const ADMIN_PATHS: [str; 23] = [
+    "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
+    "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
+    "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
+    "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
+    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview",
+]
+
+/// Who is asking, and what every admin page needs to know.
+pub struct Ctx {
+    actor: Actor,
+    csrf: str,
+    /// The token in the hidden field or header of a post, checked before anything changes.
+    path: str,
+    notice: str,
+    waiting: i64,
+}
+
 fn admin(req: http.Request, pattern: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    http.Response.text(200, "admin")
+    let post = req.method() == .Post
+    if pattern == "/admin/login" { return login(req, post)? }
+    let .Some(session) = session_of(req)? else {
+        if post { return error_page(401, "You are signed out", "Sign in again in another tab, then come back and try once more.") }
+        return redirect("/admin/login")
+    }
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let ctx = Ctx {
+        actor: session.actor, csrf: session.csrf, path: std.bytes.to_str(req.path()) ?? "/admin",
+        notice: notice_text(std.url.query_param(query, "done") ?? ""),
+        waiting: if post { 0 } else { sql"SELECT count(*) FROM reviews WHERE status = 'submitted'".scalar<i64>()? },
+    }
+    let id = req.param(0) ?? ""
+    if post {
+        // An upload's body is the file, so its token comes in a header.
+        let sent = req.header("x-csrf") ?? ""
+        let f = if pattern == "/admin/media" { Form { pairs: [] } } else { Form.read(req) }
+        if sent.len() == 0 { sent = f.get("csrf") }
+        if !std.crypto.ct_eq(sent, ctx.csrf) { fail .Forbidden { message: "The form is out of date. Reload the page and try again" } }
+        let quick = (req.header("accept") ?? "") == "application/json"
+        return post_admin(ctx, req, pattern, id, f, quick)?
+    }
+    let res = get_admin(ctx, req, pattern, id, query)?
+    res.with_header("Cache-Control", "no-store").with_header("X-Frame-Options", "DENY")
+}
+
+priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str) -> http.Response
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault }
+{
+    if pattern == "/admin" { return pages_screen(ctx)? }
+    if pattern == "/admin/pages/new" { return new_page_screen(ctx, std.url.query_param(query, "below") ?? "/")? }
+    if pattern == "/admin/pages/{id}" { return page_editor(ctx, id)? }
+    if pattern == "/admin/pages/{id}/preview" { return open_preview(ctx, id)? }
+    if pattern == "/admin/pages/{id}/history" { return history_screen(ctx, id)? }
+    if pattern == "/admin/pages/{id}/history/{entry}" { return history_entry_screen(ctx, id, entry_id(req)?)? }
+    if pattern == "/admin/reviews" { return reviews_screen(ctx)? }
+    if pattern == "/admin/items" { return items_screen(ctx)? }
+    if pattern == "/admin/items/{id}" { return item_editor(ctx, id)? }
+    if pattern == "/admin/items/{id}/history/{entry}" { return item_entry_screen(ctx, id, entry_id(req)?)? }
+    if pattern == "/admin/media" { return media_screen(ctx)? }
+    if pattern == "/admin/media-picker" { return media_picker(std.url.query_param(query, "kind") ?? "image")? }
+    if pattern == "/admin/account" { return account_screen(ctx) }
+    need_admin(ctx.actor)?
+    if pattern == "/admin/structure" { return structure_screen(ctx)? }
+    if pattern == "/admin/structure/component/{id}" { return component_type_screen(ctx, id)? }
+    if pattern == "/admin/structure/template/{id}" { return template_screen(ctx, id)? }
+    if pattern == "/admin/structure/item/{id}" { return item_type_screen(ctx, id)? }
+    if pattern == "/admin/members" { return members_screen(ctx)? }
+    if pattern == "/admin/members/{id}" { return member_screen(ctx, id)? }
+    if pattern == "/admin/connect" { return connect_screen(ctx, .None)? }
+    fail .Missing
+}
+
+priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, quick: bool) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    if pattern == "/admin/logout" {
+        if session_token(req) is .Some(token) { sign_out(token)? }
+        return redirect("/admin/login").with_added_header("Set-Cookie", session_cookie("", is_secure(req), 0))
+    }
+    if pattern == "/admin/pages/new" { return create_page_action(ctx, f)? }
+    if pattern == "/admin/pages/{id}" { return page_action(ctx, id, f, quick)? }
+    if pattern == "/admin/pages/{id}/history/{entry}" {
+        let page = load_page(ctx.actor, id)?
+        remember_draft(page)?
+        let _ = restore_page(ctx.actor, id, entry_id(req)?)?
+        return redirect("/admin/pages/$id?done=restored")
+    }
+    if pattern == "/admin/items" { return create_item_action(ctx, f)? }
+    if pattern == "/admin/items/{id}" { return item_action(ctx, id, f, quick)? }
+    if pattern == "/admin/items/{id}/history/{entry}" {
+        let _ = restore_item(ctx.actor, id, entry_id(req)?)?
+        return redirect("/admin/items/$id?done=restored")
+    }
+    if pattern == "/admin/media" { return upload_action(ctx, req)? }
+    if pattern == "/admin/media/{id}" { return media_action(ctx, id, f, quick)? }
+    if pattern == "/admin/account" { return account_action(ctx, req, f)? }
+    need_admin(ctx.actor)?
+    if pattern == "/admin/structure/component/{id}" { return component_type_action(ctx, id, f)? }
+    if pattern == "/admin/structure/template/{id}" { return template_action(ctx, id, f)? }
+    if pattern == "/admin/structure/item/{id}" { return item_type_action(ctx, id, f)? }
+    if pattern == "/admin/members" { return create_member_action(ctx, f)? }
+    if pattern == "/admin/members/{id}" { return member_action(ctx, id, f)? }
+    if pattern == "/admin/connect" { return connect_action(ctx, f)? }
+    fail .Missing
+}
+
+priv fn entry_id(req: http.Request) -> i64 fails { Fault } {
+    std.num.parse_i64(req.param(1) ?? "") catch { _ => fail .Missing }
+}
+
+/// Whether the browser reached us over HTTPS. The proxy in front says so; a visitor who lies about
+/// it only changes their own cookie.
+fn is_secure(req: http.Request) -> bool { (req.header("x-forwarded-proto") ?? "").starts_with("https") }
+
+priv fn notice_text(done: str) -> str {
+    let known: [(str, str); 18] = [
+        ("published", "Published. It is live now."), ("scheduled", "Scheduled."), ("unpublished", "Taken offline."), ("saved", "Saved."),
+        ("submitted", "Sent for review."), ("approved", "Approved."), ("rejected", "Sent back with your feedback."), ("created", "Created."),
+        ("deleted", "Deleted."), ("restored", "The earlier version is now the draft. Publish it to put it live."), ("copied", "This is the copy."),
+        ("undone", "Undone."), ("cancelled", "The schedule is cancelled."), ("expiry", "The end date is saved."), ("password", "The password is changed."),
+        ("removed", "Removed."), ("resent", "It will be sent again within a few seconds."), ("uploaded", "Uploaded."),
+    ]
+    for pair in known { if pair.0 == done { return pair.1.clone() } }
+    ""
+}
+
+/// The page around every signed-in screen.
+fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -> http.Response {
+    let a = ctx.actor
+    let nav = [
+        nav_link("/admin", "Pages", "page", section, 0), nav_link("/admin/items", "Shared content", "shared", section, 0),
+        nav_link("/admin/media", "Media", "media", section, 0), nav_link("/admin/reviews", "Reviews", "review", section, ctx.waiting),
+    ]
+    let system: Vec<kit.html.Html> = if a.is_admin() {
+        [
+            nav_link("/admin/structure", "Structure", "structure", section, 0), nav_link("/admin/members", "Members", "people", section, 0),
+            nav_link("/admin/connect", "Connected site", "connect", section, 0),
+        ]
+    } else { [] }
+    let layout = if wide { "wide" } else { "plain" }
+    let notice = kit.html.when(ctx.notice.len() > 0, kit.html"<p class=\"toast\" role=\"status\">${ctx.notice}</p>")
+    let main: Vec<kit.html.Html> = []
+    for n in nav { main.push(n.clone()) }
+    kit.html"""
+        <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title · SiteGore</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="csrf" content="${ctx.csrf}">
+        <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23b3122b' d='M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z'/%3E%3C/svg%3E">
+        <link rel="stylesheet" href="/assets/admin.css"><script src="/assets/admin.js" defer></script></head>
+        <body class="$layout"><a class="skip" href="#main">Skip to content</a>
+        <nav class="side" aria-label="Main"><a class="brand" href="/admin"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z"/></svg><span>SiteGore</span></a>
+        <div class="nav">$main</div><div class="nav system">$system</div>
+        <div class="nav me">${nav_link("/admin/account", a.name, "account", section, 0)}
+        <form method="post" action="/admin/logout">${token(ctx)}<button class="nav-link">${icon("out")}<span>Sign out</span></button></form></div></nav>
+        <main id="main">$notice$body</main></body></html>
+        """.page(200)
+}
+
+priv fn nav_link(href: str, label: str, name: str, section: str, count: i64) -> kit.html.Html {
+    let here = if href == section { kit.html" aria-current=\"page\"" } else { kit.html.none() }
+    let badge = kit.html.when(count > 0, kit.html"<b class=\"count\">$count</b>")
+    kit.html"<a class=\"nav-link\" href=\"$href\"$here>${icon(name)}<span>$label</span>$badge</a>"
+}
+
+/// The hidden field that proves a post came from this admin.
+fn token(ctx: Ctx) -> kit.html.Html { kit.html"<input type=\"hidden\" name=\"csrf\" value=\"${ctx.csrf}\">" }
+
+/// A time that the script shows in the reader's own zone and words.
+fn when_html(at: i64) -> kit.html.Html {
+    let iso = std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 })
+    kit.html"<time datetime=\"$iso\">$iso</time>"
+}
+
+/// A page outside the signed-in frame: sign-in and errors.
+priv fn bare(title: str, body: kit.html.Html, status: u16) -> http.Response {
+    kit.html"""
+        <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title · SiteGore</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/assets/admin.css"></head>
+        <body class="bare"><main>$body</main></body></html>
+        """.page(status).with_header("Cache-Control", "no-store")
+}
+
+fn error_page(status: u16, title: str, message: str) -> http.Response {
+    bare(title, kit.html"""
+        <div class="card-box"><h1>$title</h1><p data-error>$message</p><p><a class="button" href="/admin">Go to the pages</a></p></div>
+        """, status)
+}
+
+fn login(req: http.Request, post: bool) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let problem = ""
+    let username = ""
+    if post {
+        let f = Form.read(req)
+        username = f.get("username")
+        let result: Option<str> = try {
+            Option.Some(sign_in(username, f.get("password"))?)
+        } catch {
+            Fault.Bad { message } | Fault.Forbidden { message } | Fault.Conflict { message } => {
+                problem = message
+                Option.None
+            }
+            Fault.Missing => Option.None,
+            _ => ?,
+        }
+        if result is .Some(session) {
+            return redirect("/admin").with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
+        }
+    }
+    let warn = kit.html.when(problem.len() > 0, kit.html"<p class=\"warn\" role=\"alert\">$problem</p>")
+    bare("Sign in", kit.html"""
+        <form class="card-box login" method="post" action="/admin/login"><svg class="drop" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z"/></svg>
+        <h1>Sign in to SiteGore</h1>$warn
+        <label class="field"><span>Username</span><input name="username" value="$username" autocomplete="username" autocapitalize="none" required autofocus></label>
+        <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" required></label>
+        <button class="primary">Sign in</button></form>
+        """, if problem.len() > 0 { 401 } else { 200 })
 }

@@ -1,0 +1,235 @@
+/// Forms: reading what the browser sent, and one input for every kind of field.
+///
+/// Inputs are named by where their value lives: `f.teaser` is a page field, `c.<id>.title` a
+/// component's, and `c.<id>.cards.0.title` a group entry's. An input called `<group>.entry` per
+/// entry carries its number, so that the order in the form is the order of the entries.
+namespace sitegore
+
+pub struct Form { pairs: Vec<(str, str)> }
+
+pub fn Form.read(req: http.Request) -> Form {
+    Form { pairs: http.Form.parse(std.bytes.to_str(req.body_bytes()) ?? "") }
+}
+
+pub fn Form.get(f: Form, name: str) -> str { http.Form.get_cloned(f.pairs, name) ?? "" }
+
+pub fn Form.all(f: Form, name: str) -> Vec<str> { [p.1.clone() for p in f.pairs if p.0 == name] }
+
+pub fn Form.has(f: Form, name: str) -> bool { http.Form.get_view(f.pairs, name) is .Some(_) }
+
+/// A time the browser sent in Unix seconds, or `.None` when it was left empty.
+pub fn Form.time(f: Form, name: str) -> Option<i64> { (try std.num.parse_i64(f.get(name))).ok() }
+
+/// The non-empty lines of a text box.
+pub fn Form.lines(f: Form, name: str) -> Vec<str> { [l.trim() for l in f.get(name).lines() if l.trim().len() > 0] }
+
+/// The values of `defs` as the form holds them under `prefix`.
+pub fn Form.values(f: Form, defs: Vec<Field>, prefix: str) -> std.json.Value fails { Fault } {
+    let out = std.json.object()
+    for def in defs {
+        let name = "$prefix${def.name}"
+        let raw = f.get(name)
+        match def.kind {
+            .Boolean => out.push(def.name, std.json.Value.Bool(f.has(name))),
+            .Number => if raw.trim().len() > 0 {
+                let text = raw.trim()
+                let ok = (try std.num.parse_f64(text)).is_ok()
+                if !ok { fail .Bad { message: "${def.label} must be a number" } }
+                out.push(def.name, std.json.Value.parse(text) catch { _ => fail .Bad { message: "${def.label} must be a number such as 12 or 3.5" } })
+            },
+            .Items => {
+                let ids = [id.clone() for id in f.all(name) if id.len() > 0]
+                out.push(def.name, std.json.Value.parse(std.json.encode<Vec<str>>(ids)) ?? std.json.Value.Null)
+            },
+            .Group => {
+                let entries = "["
+                for n in f.all("$name.entry") {
+                    if entries.len() > 1 { entries.push(",") }
+                    entries.push(f.values(def.fields, "$name.$n.")?.encode())
+                }
+                entries.push("]")
+                out.push(def.name, std.json.Value.parse(entries) ?? std.json.Value.Null)
+            },
+            .Text | .Textarea | .Url | .Richtext | .Media | .File | .Date | .Select | .Page | .Item => if raw.len() > 0 {
+                out.push(def.name, std.json.Value.Str(raw))
+            },
+        }
+    }
+    out.finish()
+}
+
+/// What the inputs offer to choose from.
+pub struct Choices {
+    pages: Vec<PageLink> = [],
+    items: Vec<ItemRow> = [],
+    media: Vec<Media> = [],
+}
+
+pub fn choices() -> Choices needs { sql.Db } fails { sql.Error } {
+    let pages = sql"SELECT id, slug, title FROM pages".query_as<PageLink>()?
+    pages.sort_by { a, b => path_order(a.slug, b.slug) }
+    Choices { pages, items: list_items()?, media: list_media()? }
+}
+
+
+/// Inputs for all of `defs`, showing `values`.
+pub fn inputs(defs: Vec<Field>, values: std.json.Value, prefix: str, ch: Choices) -> kit.html.Html {
+    let out: Vec<kit.html.Html> = []
+    for def in defs { out.push(input(def, values, "$prefix${def.name}", ch)) }
+    kit.html"$out"
+}
+
+fn input(def: Field, values: std.json.Value, name: str, ch: Choices) -> kit.html.Html {
+    let raw = text_of(values, def.name)
+    let mark = if def.required { kit.html"<span class=\"req\" title=\"Required to publish\">Required</span>" } else { kit.html.none() }
+    let label = kit.html"${def.label}$mark"
+    match def.kind {
+        .Text => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input name=\"$name\" value=\"$raw\"></label>",
+        .Url => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input name=\"$name\" value=\"$raw\" list=\"site-paths\" placeholder=\"/about or https://…\" autocomplete=\"off\"></label>",
+        .Textarea => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><textarea name=\"$name\" rows=\"3\">$raw</textarea></label>",
+        .Date => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input type=\"date\" name=\"$name\" value=\"$raw\"></label>",
+        .Number => {
+            let n = match values.get_view(def.name) { .Some(v) => if v.is_number() { v.encode() } else { "" }, .None => "" }
+            kit.html"<label class=\"field short\" data-field=\"$name\"><span>$label</span><input type=\"number\" step=\"any\" name=\"$name\" value=\"$n\"></label>"
+        },
+        .Boolean => {
+            let on = match values.get_view(def.name) { .Some(v) => v.as_bool() ?? false, .None => false }
+            kit.html"<label class=\"check\" data-field=\"$name\"><input type=\"checkbox\" name=\"$name\" value=\"true\"${flag("checked", on)}><span>${def.label}</span></label>"
+        },
+        .Select => {
+            let options = [option(o.value, o.label, o.value == raw) for o in def.options]
+            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Not set</option>$options</select></label>"
+        },
+        .Page => {
+            let options = [option(p.id, "${p.title} (${p.slug})", p.id == raw) for p in ch.pages]
+            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">No page</option>$options</select></label>"
+        },
+        .Item => {
+            let options = [option(i.id, i.name, i.id == raw) for i in ch.items if def.item_types.contains(i.type_id)]
+            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Nothing chosen</option>$options</select></label>"
+        },
+        .Items => items_input(def, values, name, label, ch),
+        .Richtext => rich_input(name, raw, label),
+        .Media | .File => media_input(def.kind, name, raw, label, ch),
+        .Group => group_input(def, values, name, label, ch),
+    }
+}
+
+pub fn option(value: str, label: str, chosen: bool) -> kit.html.Html { kit.html"<option value=\"$value\"${flag("selected", chosen)}>$label</option>" }
+
+/// ` name` when `on`: a bare attribute such as `checked`.
+pub fn flag(name: str, on: bool) -> kit.html.Html { if on { kit.html" $name" } else { kit.html.none() } }
+
+fn items_input(def: Field, values: std.json.Value, name: str, label: kit.html.Html, ch: Choices) -> kit.html.Html {
+    let chosen: Vec<kit.html.Html> = []
+    let ids: Vec<str> = []
+    if values.get_view(def.name) is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(v) { ids.push(v.as_str() ?? "") } }
+    }
+    for id in ids {
+        let shown = match ch.items.find({ i => i.id == id }) { .Some(i) => i.name, .None => "Deleted item" }
+        chosen.push(kit.html"<li><input type=\"hidden\" name=\"$name\" value=\"$id\"><span>$shown</span><button type=\"button\" class=\"icon\" data-remove-item aria-label=\"Remove $shown\">${icon("close")}</button></li>")
+    }
+    let options = [option(i.id, i.name, false) for i in ch.items if def.item_types.contains(i.type_id)]
+    kit.html"""
+        <div class="field" data-field="$name" data-items="$name"><span>$label</span>
+        <ol class="picked">$chosen</ol>
+        <select aria-label="Add to ${def.label}" data-add-item><option value="">Add…</option>$options</select></div>
+        """
+}
+
+fn rich_input(name: str, raw: str, label: kit.html.Html) -> kit.html.Html {
+    let shown = kit.html.Html.trusted(kit.rich_text_html(raw, "").into_str())
+    kit.html"""
+        <div class="field" data-field="$name"><span>$label</span><div class="rich" data-rich>
+        <div class="rich-tools" role="toolbar">
+        <select data-block aria-label="Text style"><option value="p">Paragraph</option><option value="h2">Heading</option><option value="h3">Subheading</option><option value="blockquote">Quote</option></select>
+        <button type="button" data-cmd="bold" title="Bold"><b>B</b></button><button type="button" data-cmd="italic" title="Italic"><i>I</i></button><button type="button" data-cmd="underline" title="Underline"><u>U</u></button>
+        <button type="button" data-cmd="insertUnorderedList" title="Bulleted list">${icon("list")}</button><button type="button" data-cmd="insertOrderedList" title="Numbered list">${icon("numbers")}</button><button type="button" data-link title="Link">${icon("link")}</button></div>
+        <div class="rich-body" contenteditable="true" role="textbox" aria-multiline="true">$shown</div>
+        <textarea name="$name" hidden>$raw</textarea></div></div>
+        """
+}
+
+fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choices) -> kit.html.Html {
+    let what = if kind == .File { "file" } else { "image" }
+    let shown = match ch.media.find({ m => m.id == raw }) {
+        .Some(m) => media_thumb(m),
+        .None => if raw.len() > 0 { kit.html"<span class=\"none\">This file is gone</span>" } else { kit.html"<span class=\"none\">No $what chosen</span>" },
+    }
+    kit.html"""
+        <div class="field" data-field="$name"><span>$label</span><div class="media-field" data-media="$what">
+        <input type="hidden" name="$name" value="$raw"><div class="media-now">$shown</div>
+        <div class="row"><button type="button" class="quiet" data-choose-media>Choose $what</button><button type="button" class="quiet" data-clear-media${flag("hidden", raw.len() == 0)}>Remove</button></div></div></div>
+        """
+}
+
+pub fn media_thumb(m: Media) -> kit.html.Html {
+    if m.content_type == "application/pdf" { return kit.html"<span class=\"pdf\">${icon("file")}<span>${m.filename}</span></span>" }
+    kit.html"<img src=\"/media/${m.id}\" alt=\"${m.alt}\" loading=\"lazy\">"
+}
+
+fn group_input(def: Field, values: std.json.Value, name: str, label: kit.html.Html, ch: Choices) -> kit.html.Html {
+    let entries: Vec<kit.html.Html> = []
+    let count: u64 = 0
+    if values.get_view(def.name) is .Some(list) {
+        count = list.len()
+        for i in 0..count {
+            let .Some(entry) = list.at_view(i) else { break }
+            let title = entry_title(def.fields, entry, i)
+            entries.push(kit.html"""
+                <details class="entry" id="$name.$i" data-entry><summary>${icon("drag")}<span class="entry-title">$title</span>
+                <button name="do" value="entry-up:$name.$i" class="icon" aria-label="Move up"${flag("disabled", i == 0)}>${icon("up")}</button>
+                <button name="do" value="entry-down:$name.$i" class="icon" aria-label="Move down"${flag("disabled", i + 1 == count)}>${icon("down")}</button>
+                <button name="do" value="entry-remove:$name.$i" class="icon" aria-label="Remove">${icon("trash")}</button></summary>
+                <input type="hidden" name="$name.entry" value="$i"><div class="entry-body">${inputs(def.fields, entry, "$name.$i.", ch)}</div></details>
+                """)
+        }
+    }
+    kit.html"""
+        <div class="field group" data-field="$name"><span>$label</span>$entries
+        <button name="do" value="entry-add:$name" class="add">${icon("plus")}Add to ${def.label}</button></div>
+        """
+}
+
+/// The first text in an entry, to tell entries apart.
+priv fn entry_title(defs: Vec<Field>, entry: std.json.Value, i: u64) -> str {
+    for def in defs {
+        if def.kind == .Text {
+            let text = text_of(entry, def.name)
+            if text.trim().len() > 0 { return text }
+        }
+    }
+    "Entry ${i + 1}"
+}
+
+/// Applies an `entry-…` button to the group at `path` inside `values`: `cards` or `cards.2`.
+pub fn change_entries(values: std.json.Value, action: str, group: str, at: Option<u64>) -> std.json.Value {
+    let entries: Vec<str> = []
+    if values.get_view(group) is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(v) { entries.push(v.encode()) } }
+    }
+    let i = at ?? 0
+    if action == "entry-add" { entries.push("{}") }
+    if action == "entry-remove" && i < entries.len() { let _ = try entries.remove(i) }
+    if action == "entry-up" && i > 0 && i < entries.len() { entries.swap(i, i - 1) }
+    if action == "entry-down" && i + 1 < entries.len() { entries.swap(i, i + 1) }
+    let next = std.json.Value.parse("[${std.text.join(entries, ",")}]") ?? std.json.Value.Null
+    with_value(values, group, move next)
+}
+
+/// `values` with `name` set to `value`, in its old place or at the end.
+pub fn with_value(values: std.json.Value, name: str, move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let put = false
+    if values is .Object { keys, values: old } {
+        for i in 0..keys.len() {
+            if keys.get(i) == name {
+                out.push(name, value)
+                put = true
+            } else { out.push(keys.get(i), old.get(i)) }
+        }
+    }
+    if !put { out.push(name, value) }
+    out.finish()
+}
