@@ -47,6 +47,8 @@ jobs:
           blood lint --format=compact sitegore sitegore.kit site 2>&1 | tee lint.txt || true
           sed -nE 's/^([^:]+\.blood):([0-9]+):([0-9]+): (warning|advice) (.*)$/::warning file=\1,line=\2,col=\3::\5/p' lint.txt
       - run: blood test
+      # The kit for JavaScript sites has no dependencies, so Node runs its tests as they are.
+      - run: node --test js/kit
       - run: blood build sitegore.main -o build/sitegore
       - run: blood build site.main -o build/site
       # Starts the CMS just built against the Postgres service and checks it from outside.

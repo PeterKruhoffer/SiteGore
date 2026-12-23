@@ -1,0 +1,24 @@
+---
+// A whole page, region by region; the same for live pages and previews.
+import Bridge from "@sitegore/kit/astro/Bridge.astro";
+import type { View } from "@sitegore/kit";
+import Blocks from "./Blocks.astro";
+import "../site.css";
+
+const { view } = Astro.props as { view: View };
+const { page } = view.content;
+---
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{page.seo.title || page.title}</title>
+    {page.seo.description && <meta name="description" content={page.seo.description} />}
+    {view.preview && <meta name="robots" content="noindex" />}
+  </head>
+  <body>
+    <nav class="top"><a href="/">Claret &amp; Co.</a> <span>Astro example</span></nav>
+    <main>{view.content.template.regions.map(({ name }) => <Blocks view={view} region={name} />)}</main>
+    <Bridge view={view} />
+  </body>
+</html>

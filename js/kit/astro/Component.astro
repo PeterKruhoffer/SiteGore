@@ -1,0 +1,7 @@
+---
+// One component's root element, div unless `as` says otherwise.
+import type { View, Component } from "../sitegore.js";
+interface Props { view: View; component: Component; as?: string; [attribute: string]: unknown }
+const { view, component, as: Tag = "div", ...props } = Astro.props;
+---
+<Tag {...props} {...view.component(component)}><slot /></Tag>

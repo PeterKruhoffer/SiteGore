@@ -1,0 +1,7 @@
+---
+// The CMS's bridge, for previews only. Put it last in body.
+import { bridgeUrl, type View } from "../sitegore.js";
+interface Props { view: View }
+const { view } = Astro.props;
+---
+{view.preview && <script is:inline src={bridgeUrl(view.publicUrl)} defer></script>}

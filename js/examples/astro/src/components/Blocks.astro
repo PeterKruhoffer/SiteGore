@@ -1,0 +1,88 @@
+---
+// The components in one region of the page, or of `parent`. Map each component type to your own
+// markup. The kit's components show a field and, in a preview, let editors change it on the page.
+import Component from "@sitegore/kit/astro/Component.astro";
+import Image from "@sitegore/kit/astro/Image.astro";
+import Item from "@sitegore/kit/astro/Item.astro";
+import Region from "@sitegore/kit/astro/Region.astro";
+import RichText from "@sitegore/kit/astro/RichText.astro";
+import Text from "@sitegore/kit/astro/Text.astro";
+
+const { view, region, parent } = Astro.props;
+---
+<Region view={view} name={region} parent={parent} class="region">
+  {(c) => (
+    <Component view={view} component={c} class="block">
+      {c.type_id === "hero" ? (
+        <header class="hero">
+          <div>
+            <Text view={view} source={c} field="eyebrow" as="p" class="eyebrow" />
+            <Text view={view} source={c} field="title" as="h1" />
+            <RichText view={view} source={c} field="body" />
+          </div>
+          <Image view={view} source={c} field="image" />
+        </header>
+      ) : c.type_id === "text" ? (
+        <section class="text">
+          <Text view={view} source={c} field="title" as="h2" />
+          <RichText view={view} source={c} field="body" />
+            </section>
+      ) : c.type_id === "callout" ? (
+        <aside class="callout">
+          <Text view={view} source={c} field="title" as="h2" />
+          <RichText view={view} source={c} field="body" />
+        </aside>
+      ) : c.type_id === "quote" ? (
+        <figure class="quote">
+          <Text view={view} source={c} field="quote" as="blockquote" />
+          <Text view={view} source={c} field="name" as="figcaption" />
+        </figure>
+      ) : c.type_id === "figure" ? (
+        <figure class="figure">
+          <Image view={view} source={c} field="image" />
+          <Text view={view} source={c} field="caption" as="figcaption" />
+        </figure>
+      ) : c.type_id === "stats" ? (
+        <section class="stats">
+          {/* A group field: each entry is read like a component. */}
+          <Text view={view} source={c} field="title" as="h2" />
+          <dl>
+            {view.entries(c, "entries").map((entry) => (
+              <div>
+                <Text view={view} source={entry} field="value" as="dt" />
+                <Text view={view} source={entry} field="label" as="dd" />
+              </div>
+            ))}
+          </dl>
+        </section>
+      ) : c.type_id === "people" ? (
+        <section class="people">
+          {/* Shared items: editors learn that a change to one shows on every page that uses it. */}
+          <Text view={view} source={c} field="title" as="h2" />
+          <ul>
+            {view.items(c, "people").map((person) => (
+              <Item item={person} as="li">
+                <Image view={view} source={person} field="portrait" width={96} height={96} />
+                <h3>{person.name}</h3>
+                <Text view={view} source={person} field="role" as="p" />
+              </Item>
+            ))}
+          </ul>
+        </section>
+      ) : c.type_id === "accordion" ? (
+        <section class="accordion">
+          {/* Components inside components: the accordion's panels, and what each panel shows. */}
+          <Text view={view} source={c} field="title" as="h2" />
+          <Astro.self view={view} region="sections" parent={c} />
+        </section>
+      ) : c.type_id === "accordion_section" ? (
+        <details>
+          <summary><Text view={view} source={c} field="title" /></summary>
+          <Astro.self view={view} region="content" parent={c} />
+        </details>
+      ) : (
+        <p class="unknown">No renderer for {c.type_id}</p>
+      )}
+    </Component>
+  )}
+</Region>

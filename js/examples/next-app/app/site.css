@@ -1,0 +1,33 @@
+/* Just enough to read the content; a real site brings its own design. */
+:root { --ink: #231f1c; --paper: #f7f2ea; --red: #8d1424; font: 17px/1.6 system-ui, sans-serif; color: var(--ink); background: var(--paper); }
+body { margin: 0; }
+.top { display: flex; gap: 12px; align-items: baseline; padding: 16px clamp(16px, 5vw, 48px); border-bottom: 1px solid #0002; }
+.top a { color: var(--red); font-weight: 700; text-decoration: none; }
+.top span { color: #0008; font-size: 0.85rem; }
+main { max-width: 960px; margin: 0 auto; padding: 24px clamp(16px, 5vw, 48px) 80px; }
+h1, h2, h3 { line-height: 1.15; margin: 0 0 0.4em; }
+h1 { font-size: clamp(2rem, 6vw, 3.2rem); }
+img { max-width: 100%; height: auto; border-radius: 12px; }
+a { color: var(--red); }
+.block { margin-block: 40px; }
+.hero { display: grid; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: center; }
+.eyebrow { text-transform: uppercase; letter-spacing: 0.12em; font-size: 0.8rem; color: var(--red); margin: 0 0 8px; }
+.callout { background: var(--red); color: var(--paper); padding: 28px; border-radius: 16px; }
+.quote { margin: 0; text-align: center; font: italic 1.6rem/1.35 Georgia, serif; }
+.quote blockquote { margin: 0 0 12px; }
+.quote figcaption { font: 600 0.9rem system-ui, sans-serif; }
+.figure { margin: 0; }
+.figure figcaption { font-size: 0.9rem; color: #0009; }
+.stats dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 16px; margin: 0; }
+.stats dt { font-size: 2rem; font-weight: 800; color: var(--red); }
+.stats dd { margin: 0; }
+.people ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 24px; }
+.people img { border-radius: 50%; }
+.people h3 { margin: 8px 0 0; }
+.people p { margin: 0; color: #0009; }
+details { border-top: 1px solid #0002; padding: 12px 0; }
+summary { cursor: pointer; font-weight: 700; }
+.unknown { padding: 12px; border: 1px dashed #0004; border-radius: 8px; color: #0008; font-size: 0.9rem; }
+.down { max-width: 40ch; margin: 20vh auto; text-align: center; }
+/* In previews, a gap where a field is empty, which editors click to fill in. */
+[data-sg-empty] { display: inline-block; opacity: 0.6; outline: 1.5px dashed currentColor; outline-offset: 4px; border-radius: 4px; }

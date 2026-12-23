@@ -1,0 +1,8 @@
+---
+// A rich-text field as safe HTML, div unless `as` says otherwise.
+import type { View, Source } from "../sitegore.js";
+interface Props { view: View; source: Source; field: string; as?: string; [attribute: string]: unknown }
+const { view, source, field, as: Tag = "div", ...props } = Astro.props;
+const { html, gap, attributes } = view.richText(source, field);
+---
+{html ? <Tag {...props} {...attributes} set:html={html} /> : gap && <Tag {...props} {...attributes}><p>{gap}</p></Tag>}

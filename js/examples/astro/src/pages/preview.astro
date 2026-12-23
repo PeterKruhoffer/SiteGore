@@ -1,0 +1,12 @@
+---
+// The CMS's page editor frames this page: set SITEGORE_PREVIEW_URL on the CMS to
+// https://<this site>/preview.
+import { previewHeaders, view } from "@sitegore/kit";
+import Page from "../components/Page.astro";
+import { cms, publicUrl } from "../cms.js";
+
+const content = await cms.preview(Astro.url.searchParams.get("token") ?? "").catch(() => null);
+if (!content) return new Response("This preview has expired", { status: 404, headers: previewHeaders(publicUrl) });
+for (const [name, value] of Object.entries(previewHeaders(publicUrl))) Astro.response.headers.set(name, value);
+---
+<Page view={view(content, { publicUrl })} />
