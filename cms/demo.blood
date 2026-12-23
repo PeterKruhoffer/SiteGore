@@ -147,7 +147,7 @@ priv fn demo_item_types() -> Vec<ItemType> {
         ItemType { id: "shade", name: "Shade", description: "A blood in the range", fields: [
             demo_field("number", "Number", .Number, true), demo_field("tagline", "Tagline", .Text), demo_field("swatch", "Swatch colour (#rrggbb)", .Text, true),
             Field { name: "viscosity", label: "Viscosity", kind: .Select, options: demo_choices([
-                ("thin", "Free-flowing"), ("pouring", "Pouring"), ("syrup", "Syrupy"), ("paste", "Paste"),
+                ("thin", "Runny"), ("pouring", "Pouring"), ("syrup", "Syrupy"), ("paste", "Paste"),
             ]) },
             demo_field("price", "Price per litre (£)", .Number), demo_field("description", "Description", .Textarea),
             demo_field("mouth_safe", "Safe in the mouth", .Boolean),
@@ -262,12 +262,13 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
     set_setting("site_name", "Claret & Co.")?
 
     // Pictures, drawn here so the demo needs no files.
-    let img_hero = demo_image(actor, "a-single-drop.png", "A single drop of red falling onto cream paper", art_drop(960, 720, 7))?
-    let img_shades = demo_image(actor, "the-shades.png", "Five overlapping circles in the five house shades", art_swatches(960, 600))?
+    let img_hero = demo_image(actor, "a-single-drop.png", "A single drop of red falling onto cream paper", art_drop(720, 900, 7))?
+    let img_shades = demo_image(actor, "the-shades.png", "Five overlapping circles in the five house shades", art_swatches(720, 900))?
     let img_bottles = demo_image(actor, "apothecary-bottles.png", "Three apothecary bottles of red on a dark shelf", art_bottles(960, 720))?
     let img_floor = demo_image(actor, "mixing-room-floor.png", "Red drips running down from the top of the frame", art_drips(1200, 560, 3))?
     let img_viscosity = demo_image(actor, "viscosity.png", "Rings of red spreading out like a poured pool", art_rings(960, 600))?
     let img_spray = demo_image(actor, "arterial-spray.png", "A fan of red droplets sprayed across a pale wall", art_splatter(960, 600, 11))?
+    let img_wall = demo_image(actor, "patient-wall.png", "A second spray of red drops, finer and further from the source", art_splatter(960, 600, 29))?
     let img_dress = demo_image(actor, "wedding-dress.png", "A few drips of red on white", art_drop(960, 600, 23))?
     let img_fringe = demo_image(actor, "fringe-1987.png", "Red paint dripping from the top of a poster", art_drips(960, 600, 41))?
     let img_mouth = demo_image(actor, "mouth-safe.png", "Raspberry-red drops on cream", art_splatter(960, 600, 5))?
@@ -398,7 +399,7 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
         ]),
         demo_text_block("How it started", "In 1891 Josiah Gash, a butcher on Cowcross Street, agreed to supply a touring company with *something red* for a production of **Sweeney Todd**. What he supplied is not recorded. What the critics said is: *\"unpleasantly convincing\"*.\n\nBy 1903 the family had switched to sugar syrup, cochineal and a secret third thing, after a complaint from the Lord Chamberlain's office about the smell. The recipe for No. 1 has changed only twice since, both times for the better and once on the orders of a duchess.\n\n## Still in Smithfield\n\nWe mix in the same building, on the same floor, which has not been any colour but red since 1924. Visitors are welcome at [the Bleeding Room](/visit), our shop downstairs."),
         demo_component("stats", [("title", demo_js("By the numbers")), ("entries", demo_jlist([
-            demo_figure_of("135", "years in the trade"), demo_figure_of("40,000 l", "poured last season"),
+            demo_figure_of("135", "years in the trade"), demo_figure_of("40,000", "litres poured last season"),
             demo_figure_of("0", "stains we couldn't shift"), demo_figure_of("1", "royal warrant, framed"),
         ]))]),
         demo_component("people", [("title", demo_js("The people with red hands")), ("intro", demo_js("The four of us who write the journal, mix the shades and answer the telephone at three in the morning.")), ("people", demo_jlist([demo_js(barnaby), demo_js(ottilie), demo_js(ines), demo_js(hector)]))]),
@@ -435,7 +436,7 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
     let _ = demo_page(actor, "A field guide to arterial spray", "/journal/a-field-guide-to-arterial-spray", "article",
         demo_article_fields("Pressure, distance and angle: three numbers that decide whether the front row gets a good show or a dry-cleaning bill.", "2026-11-12", on_set, ottilie, img_spray), [
         demo_text_block("", "An arterial spray is the most expensive second on stage. It needs a pump, a hidden line, an actor who can hit a mark and a front row that has signed something. Get the numbers right and the audience gasps. Get them wrong and the audience leaves wetter than the actor.\n\n## Pressure\n\nWe recommend one bar for a theatre, two for a film set, and never more than the hose was built for. Three bar is how you redecorate a lighting rig.\n\n## Distance and angle\n\nA spray carries roughly a metre for every half-bar, rising at about fifteen degrees. Point it up, not out: gravity is a better choreographer than you are."),
-        demo_component("figure", [("image", demo_js(img_spray)), ("caption", demo_js("Two bar, fifteen degrees, one very patient wall."))]),
+        demo_component("figure", [("image", demo_js(img_wall)), ("caption", demo_js("Two bar, fifteen degrees, one very patient wall."))]),
         demo_component("faq", [("title", demo_js("Questions from rigging departments")), ("entries", demo_jlist([
             demo_qa("Which shade sprays best?", "No. 1, Arterial. It is thin enough to atomise and thick enough to land in drops rather than mist."),
             demo_qa("Will it block my pump?", "Not if you flush it with warm water after each show. Old Wound will block anything; that is its job."),
@@ -481,7 +482,7 @@ priv fn fill_demo() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails 
         ]),
         demo_component("shelf", [("title", demo_js("The house shades")), ("intro", demo_js("Five bloods for every occasion, from a paper cut to the last act of Titus Andronicus.")), ("shades", shade_values)]),
         demo_component("stats", [("entries", demo_jlist([
-            demo_figure_of("1891", "first bottle sold"), demo_figure_of("40,000 l", "poured last season"),
+            demo_figure_of("1891", "first bottle sold"), demo_figure_of("40,000", "litres poured last season"),
             demo_figure_of("212", "productions this year"), demo_figure_of("0", "stains we couldn't shift"),
         ]))]),
         demo_component("listing", [("title", demo_js("From the Journal")), ("source", demo_js(journal.id)), ("template", demo_js("article")), ("limit", demo_jn(3))]),
@@ -719,14 +720,20 @@ priv fn art_swatches(w: u64, h: u64) -> Vec<u8> {
     let colours: [u32; 5] = [0xb3121f, 0x6e0b14, 0x3d1410, 0x9e1a2a, 0x5d8a3a]
     let fw = w.to_f64()
     let fh = h.to_f64()
-    let r = fh * 0.24
+    let r = fw * 0.25
+    // A zigzag down the frame, each circle overlapping the one before.
+    let xs: [f64; 5] = [0.36, 0.64, 0.36, 0.64, 0.5]
     for i in 0..5 {
-        let x = fw * 0.5 + (i.to_f64() - 2.0) * r * 1.15
-        let y = fh * 0.5 + (if i % 2 == 0 { 0.0 - fh * 0.04 } else { fh * 0.04 })
-        cv.fill(.Circle { x: x + 6.0, y: y + 10.0, r }, 0xd9ccb6, 0.7)
-        cv.fill(.Circle { x, y, r }, colours[i], 0.9)
+        let x = fw * xs[i]
+        let y = fh * (0.2 + 0.15 * i.to_f64())
+        demo_fill_shadow(mut cv, x, y, r)
+        cv.fill(.Circle { x, y, r }, colours[i], 0.92)
     }
     cv.png()
+}
+
+priv fn demo_fill_shadow(mut cv: DemoCanvas, x: f64, y: f64, r: f64) {
+    cv.fill(.Circle { x: x + 6.0, y: y + 10.0, r }, 0xd9ccb6, 0.6)
 }
 
 priv fn art_bottles(w: u64, h: u64) -> Vec<u8> {
