@@ -175,6 +175,20 @@ test "structure forms add rows without storing them, and store what Save sends" 
             assert def.fields[0].name == "full_name"
             assert def.fields[0].required
             assert def.fields[1].options == [Choice { value: "left", label: "On the left" }, Choice { value: "right-side", label: "Right side" }]
+
+            // Two people open the same form. The second to save is refused, also after adding a row.
+            let opened = get(v, "/admin/structure/item/author").body_text()?
+            let mark = "name=\"revision\" value=\""
+            let start = std.text.find(opened, mark)? + mark.len()
+            let seen = "${opened[start..start + 16]}"
+            let first = [("do", "save"), ("revision", seen.clone()), ("name", "Writer"), ("d.entry", "0"), ("d.0.label", "Full name"), ("d.0.kind", "text")]
+            assert post(v, "/admin/structure/item/author", first).status == 303
+            let second = [("do", "add:d"), ("revision", seen.clone()), ("name", "Poet"), ("d.entry", "0"), ("d.0.label", "Full name"), ("d.0.kind", "text")]
+            assert post(v, "/admin/structure/item/author", second).body_text()?.contains("$mark$seen\"")
+            second[0] = ("do", "save")
+            assert post(v, "/admin/structure/item/author", second).status == 409
+            let .Some(kept) = known()?.item_type("author") else { assert false; return }
+            assert kept.name == "Writer"
         }
     }
 }

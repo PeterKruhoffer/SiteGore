@@ -38,6 +38,21 @@ fn put_definition<T: std.Json>(kind: str, id: str, value: T) -> () needs { sql.D
     let _ = sql"INSERT INTO definitions(kind, id, doc) VALUES($kind, $id, $doc) ON CONFLICT (kind, id) DO UPDATE SET doc = excluded.doc".exec()?
 }
 
+/// Names what a definition says now, so that a save can tell whether somebody changed it meanwhile.
+fn definition_revision<T: std.Json>(def: T) -> str { "${sha256_hex(std.json.encode<T>(def))[..16]}" }
+
+/// Refuses a save made from another version of the definition than the one stored. `seen` is the
+/// [[definition_revision]] the change started from, or "" for a new definition.
+fn check_unchanged<T: std.Json>(stored: Option<T>, seen: str) -> () fails { Fault } {
+    match stored {
+        .Some(def) => {
+            if seen.len() == 0 { fail .Conflict { message: "This ID is already used. To change what it names, read it first and send its revision" } }
+            if definition_revision<T>(def) != seen { fail .Conflict { message: "Someone else changed this after you opened it. Open it again and redo your change" } }
+        },
+        .None => { if seen.len() > 0 { fail .Conflict { message: "Someone else deleted this after you opened it" } } },
+    }
+}
+
 priv fn check_named(id: str, name: str) -> () fails { Fault } {
     if name.trim().len() == 0 { fail .Bad { message: "Give it a name" } }
     let ok = id.len() > 0 && id.len() <= 200
