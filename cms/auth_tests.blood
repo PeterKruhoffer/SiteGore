@@ -1,0 +1,177 @@
+/// Preview tokens, webhook signatures, sign-in, sessions and uploads, against PostgreSQL.
+namespace sitegore
+
+test "preview tokens read one page until they expire, and refuse any change" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let p = page_at("Secret", "/secret")?
+                let token = preview_token(p.id, false)?
+                let .Some(ok) = read_preview_token(token)? else { assert false; return }
+                assert ok.page_id == p.id
+                assert !ok.editing
+                let parts = std.text.split(token, ".")
+                assert read_preview_token("edit.${parts[1]}.${parts[2]}.${parts[3]}")? is .None
+                assert read_preview_token("view.${parts[1]}.home.${parts[3]}")? is .None
+                assert read_preview_token("view.${T0 + 99_999}.${parts[2]}.${parts[3]}")? is .None
+                let sig = parts[3].clone()
+                let flipped = if sig.ends_with("0") { "${sig[0..sig.len() - 1]}1" } else { "${sig[0..sig.len() - 1]}0" }
+                assert read_preview_token("view.${parts[1]}.${parts[2]}.$flipped")? is .None
+                assert read_preview_token("")? is .None
+                // An ordinary token does not show item drafts; an editing one does.
+                assert !item_drafts(token)?
+                assert item_drafts(preview_token(p.id, true)?)?
+                advance(3601)
+                assert read_preview_token(token)? is .None
+                let expired = try { let _ = item_drafts(token)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert expired
+            }
+        }
+    }
+}
+
+test "deliveries are signed over the timestamp and body, and retried with growing gaps" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let secret = create_webhook(boss(), "https://hooks.example/cms")?
+                let p = page_at("Home", "/home")?
+                publish_now(p)?
+                provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    http.ClientStubCtrl.on_post("/cms", 500, "no")
+                    assert deliver_due()? == 1
+                    assert sql"SELECT error FROM deliveries".scalar<str>()? == "HTTP 500"
+                    assert sql"SELECT next_at FROM deliveries".scalar<i64>()? == T0 + 30
+                    // Not due yet, so nothing is sent.
+                    assert deliver_due()? == 0
+                    advance(30)
+                    assert deliver_due()? == 1
+                    assert sql"SELECT next_at FROM deliveries".scalar<i64>()? == T0 + 30 + 60
+                    let sent = http.ClientStubCtrl.requests()
+                    assert sent.len() == 2
+                    let req = sent[1].clone()
+                    let stamp = req.headers.get("X-Sitegore-Timestamp") ?? ""
+                    assert stamp == "${T0 + 30}"
+                    let .Json { data: body } = req.body else { assert false; return }
+                    assert body == sql"SELECT payload FROM deliveries".scalar<str>()?
+                    let want = std.enc.hex_str(std.crypto.hmac_sha256(secret, "$stamp.$body"))
+                    assert req.headers.get("X-Sitegore-Signature") == .Some("sha256=$want")
+                    assert req.headers.get("X-Sitegore-Delivery") == .Some(std.json.decode<Event>(body)?.id)
+                }
+                provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    http.ClientStubCtrl.on_post("/cms", 204, "")
+                    advance(60)
+                    assert deliver_due()? == 1
+                    assert sql"SELECT count(*) FROM deliveries WHERE delivered_at IS NOT NULL AND next_at IS NULL".scalar<i64>()? == 1
+                }
+            }
+        }
+    }
+}
+
+test "repeated wrong passwords lock the username for ten minutes" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                create_member(boss(), "maria", "Maria", "editor", ["/blog"], "correct horse battery")?
+                for i in 0..8 {
+                    let who = if i % 2 == 0 { "maria" } else { " maria " }
+                    let wrong = try { let _ = sign_in(who, "wrong password")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                    assert wrong
+                }
+                let locked = try { let _ = sign_in("maria", "correct horse battery")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert locked
+                // Another username is not locked by maria's failures.
+                create_member(boss(), "nils", "Nils", "editor", [], "another password!")?
+                let _ = sign_in("nils", "another password!")?
+                advance(601)
+                let _ = sign_in("maria", "correct horse battery")?
+            }
+        }
+    }
+}
+
+test "changing or resetting a password ends the member's other sessions" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                create_member(boss(), "maria", "Maria", "editor", ["/blog"], "correct horse battery")?
+                create_member(boss(), "nils", "Nils", "editor", [], "another password!")?
+                let _ = sign_in("maria", "correct horse battery")?
+                let _ = sign_in("maria", "correct horse battery")?
+                let _ = sign_in("nils", "another password!")?
+                let maria = editor(["/blog"])
+                maria.id = "maria"
+                let wrong = try { let _ = change_password(maria, "not it at all", "brand new secret")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert wrong
+                let token = change_password(maria, "correct horse battery", "brand new secret")?
+                assert sql.column<str>(sql"SELECT token FROM sessions WHERE member_id = 'maria'")? == [sha256_hex(token)]
+                assert sql"SELECT count(*) FROM sessions WHERE member_id = 'nils'".scalar<i64>()? == 1
+                let old = try { let _ = sign_in("maria", "correct horse battery")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert old
+                reset_password(boss(), "maria", "set by the admin")?
+                assert sql"SELECT count(*) FROM sessions WHERE member_id = 'maria'".scalar<i64>()? == 0
+                let not_admin = try { reset_password(maria, "nils", "taken over!!")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert not_admin
+                // Sessions expire after twelve hours.
+                let fresh = sign_in("maria", "set by the admin")?
+                assert sql"SELECT expires_at FROM sessions WHERE token = ${sha256_hex(fresh)}".scalar<i64>()? == T0 + 12 * 3600
+            }
+        }
+    }
+}
+
+test "uploads are typed by their bytes" {
+    assert sniff(b"\x89PNG\r\n\x1a\n....") == .Some("image/png")
+    assert sniff(b"%PDF-1.7") == .Some("application/pdf")
+    assert sniff(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>") is .None
+    assert sniff(b"<html><script>alert(1)</script>") is .None
+    assert sniff(b"RIFF") is .None
+    assert sniff(b"GIF89a<script>") == .Some("image/gif")
+}
+
+test "files are served so a browser never runs them" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                let pdf = add_media(editor(["/blog"]), "price\"list\r\n.html", b"%PDF-1.7 hello")?
+                assert pdf.content_type == "application/pdf"
+                assert pdf.filename == "pricelist.html.pdf"
+                let res = serve_media(pdf.id)?
+                assert res.header("content-disposition") == .Some("attachment; filename*=UTF-8''pricelist.html.pdf")
+                assert res.header("x-content-type-options") == .Some("nosniff")
+                let refused = try { let _ = add_media(boss(), "x.svg", b"<svg/>")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                assert refused
+                let editor_delete = try { delete_media(editor(["/"]), pdf.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert editor_delete
+            }
+        }
+    }
+}
