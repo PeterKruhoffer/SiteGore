@@ -16,6 +16,8 @@ COPY package.lock ./
 COPY kit/package.blood kit/
 COPY cms/package.blood cms/
 COPY site/package.blood site/
+# A copy of Blood's pkg/http with a larger request head limit; see vendor/http/PATCHES.md.
+COPY vendor/ vendor/
 RUN blood pkg fetch
 COPY kit/ kit/
 COPY cms/ cms/

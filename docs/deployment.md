@@ -45,6 +45,8 @@ A runtime error in Blood (exit code 101) ends the process it happens in. So the 
 
 Only worker 0 publishes and unpublishes on schedule and sends webhooks, so they happen once. Each worker keeps its own copy of the headless API's answers and sees a change in PostgreSQL within 2 ms. A worker uses about 6 MB of memory when idle and up to 4 database connections, and worker 0 up to 4 more for its background work. On `SIGTERM` the CMS asks every worker to finish the requests it holds and waits up to 10 seconds.
 
+Each worker answers requests on one thread, and stores and reads media files on two more, so a 10 MB upload or download does not hold up the requests it answers meanwhile. Writing a 10 MB file to PostgreSQL takes about 150 ms, and reading one about 50 ms; on the request thread, every other request on that worker waited that long. The file threads share the worker's 4 database connections. Handing requests to them uses Blood's slightly slower server loop, which costs about 2% of cached read throughput at 4 workers.
+
 More workers than CPU cores gain nothing. Set `SITEGORE_WORKERS=1` on a machine with one core.
 
 ## Deploy to Railway
@@ -73,7 +75,7 @@ Create both domains before the first deploy: the CMS's preview address and the s
 
 **The project needs a Railway environment created after 2025-10-16.** SiteGore's PostgreSQL and HTTP libraries dial and listen on IPv4 only. In newer environments `*.railway.internal` resolves to IPv4 and IPv6; in older ones it resolves to IPv6 only, and the CMS then fails with "host resolved only to IPv6 addresses". A new project gets a new environment.
 
-**Request headers fit, with a margin of six or seven lines.** The CMS accepts at most 32 header lines and 8 KiB of request head, and one more line gets `431`. Blood 0.0.19's HTTP server has no setting to raise either limit. Railway's edge accepts up to 32 KB of headers and adds eight lines of its own, two more than the six its documentation names (`X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Railway-Edge`, `X-Request-Start` and `X-Railway-Request-Id`): a client can send 24 header lines including `Host`, and the 25th gets `431`. Measured with Chromium through Railway: the editor's autosave still saves with 7 extra headers and gets `431` with 8, and the sign-in form post still answers with 6 extra and gets `431` with 7. Turning on Railway tracing, putting a CDN in front, or adding headers in a proxy uses up that margin.
+**Requests may carry up to 100 header lines and 32 KiB of head.** Blood 0.0.19's HTTP server allows 32 lines and 8 KiB, with no setting to raise either, and Railway's edge adds eight lines of its own, two more than the six its documentation names (`X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Railway-Edge`, `X-Request-Start` and `X-Railway-Request-Id`). That left a browser 24 lines: the editor's autosave got `431` with 8 extra headers, and the sign-in form with 7. So SiteGore builds with a copy of Blood's `pkg/http` in `vendor/http` with those two numbers raised; `vendor/http/PATCHES.md` says what changed and how to drop the copy. Railway's edge itself accepts up to 32 KB of headers, so the edge, not the CMS, now refuses first.
 
 **The image builds for any x86-64 CPU.** Railway does not document the CPU models of its build and run machines, and a deploy may move between hosts. Its builders do run the AVX2 compiler. See [What the image is](#what-the-image-is).
 

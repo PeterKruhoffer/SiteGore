@@ -78,10 +78,10 @@ A site that wants click-to-edit puts `data-sg-component="<component id>"` on eac
 ## Know before you rely on it
 
 - Blood's cryptography, including TLS and the Argon2id behind passwords, has had no outside audit.
-- A runtime error in Blood, such as an integer overflow, ends the whole process instead of one request. Run the CMS under something that restarts it, as Compose and Railway do.
-- Blood's HTTP server accepts at most 32 header lines and 8 KiB of headers per request, and answers 431 beyond that. A proxy that adds many headers can reach it.
+- A runtime error in Blood, such as an integer overflow, ends the process instead of one request. The CMS serves from several worker processes and starts one again when it stops, so such a bug fails the requests that worker holds, not the CMS. See [Workers](docs/deployment.md#workers).
+- SiteGore builds with a copy of Blood's HTTP package that accepts up to 100 header lines and 32 KiB of headers per request, instead of 32 lines and 8 KiB. See `vendor/http/PATCHES.md`.
 - Blood's PostgreSQL client connects over IPv4 only and refuses a certificate it cannot verify, hence `sslmode=disable` on private networks.
-- While other requests are in flight, a 10 MB upload can take several seconds and slow them down. The cause is in Blood's HTTP server.
+- A worker reads the body of an upload itself, so other requests on that worker can wait up to about 20 ms during a 10 MB upload. Storing the file and reading files run on threads of their own.
 - Eight wrong passwords lock a username for ten minutes, for its owner too.
 
 ## Test
