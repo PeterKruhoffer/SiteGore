@@ -121,14 +121,16 @@ priv fn delete_definition(kind: str, id: str, users: Vec<str>) -> () needs { sql
     if sql"DELETE FROM definitions WHERE kind = $kind AND id = $id".exec()? == 0 { fail .Missing }
 }
 
-pub fn delete_component_type(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+/// `going` names definitions deleted together with this one, as `kind/id`; they do not count as
+/// users, so that two definitions that refer to each other can go at once.
+pub fn delete_component_type(actor: Actor, id: str, going: Vec<str> = []) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     let users: Vec<str> = []
     for t in known()?.templates {
-        if t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the template ${t.name}") }
+        if !going.contains("template/${t.id}") && t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the template ${t.name}") }
     }
     for t in known()?.component_types {
-        if t.id != id && t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the component type ${t.name}") }
+        if t.id != id && !going.contains("component_type/${t.id}") && t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the component type ${t.name}") }
     }
     for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?
@@ -143,13 +145,14 @@ pub fn delete_template(actor: Actor, id: str) -> () needs { sql.Db } fails { sql
     delete_definition(TEMPLATE, id, users)?
 }
 
-pub fn delete_item_type(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+/// `going` works as in [[delete_component_type]].
+pub fn delete_item_type(actor: Actor, id: str, going: Vec<str> = []) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     let users = sql.column<str>(sql"SELECT name FROM items WHERE type_id = $id ORDER BY name")?
     let k = known()?
-    for t in k.templates { if accepts_type(t.fields, id) { users.push("the template ${t.name}") } }
-    for t in k.component_types { if accepts_type(t.fields, id) { users.push("the component type ${t.name}") } }
-    for t in k.item_types { if t.id != id && accepts_type(t.fields, id) { users.push("the shared content type ${t.name}") } }
+    for t in k.templates { if !going.contains("template/${t.id}") && accepts_type(t.fields, id) { users.push("the template ${t.name}") } }
+    for t in k.component_types { if !going.contains("component_type/${t.id}") && accepts_type(t.fields, id) { users.push("the component type ${t.name}") } }
+    for t in k.item_types { if t.id != id && !going.contains("item_type/${t.id}") && accepts_type(t.fields, id) { users.push("the shared content type ${t.name}") } }
     delete_definition(ITEM_TYPE, id, users)?
 }
 

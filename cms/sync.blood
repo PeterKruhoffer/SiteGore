@@ -1,0 +1,390 @@
+/// `sitegore status|pull|push <folder>`: keeps templates, component types and item types in Git,
+/// one JSON file each, against the database at DATABASE_URL. The installation remembers the
+/// revision of each definition that it and the folder last agreed on (in `settings`), so a change
+/// made on one side travels and a change made on both stops the command until someone chooses
+/// with `--force`. Content and media never move this way; see transfer.blood.
+namespace sitegore
+
+/// The setting that holds the sync record: one `kind/id revision` line per definition.
+priv const SYNC_RECORD: str = "structure_sync"
+/// The file that marks a folder as an export. `push` refuses a folder without it.
+priv const SYNC_MARKER: str = "sitegore-structure.json"
+priv const SYNC_KINDS: [str; 3] = ["template", "component_type", "item_type"]
+/// A definition file larger than this is not one SiteGore wrote.
+priv const MAX_DEFINITION_FILE: u64 = 1_048_576
+
+/// One definition as the database, the folder and the last sync see it. A revision is
+/// [[definition_revision]], or "" where the definition is absent.
+priv struct SyncEntry {
+    kind: str,
+    id: str,
+    name: str = "",
+    base: str = "",
+    cms: str = "",
+    file: str = "",
+    /// The definition's JSON on each side, to write or apply.
+    cms_json: str = "",
+    file_json: str = "",
+}
+
+priv fn SyncEntry.key(e: SyncEntry) -> str { "${e.kind}/${e.id}" }
+priv fn SyncEntry.path(e: SyncEntry) -> str { "${sync_dir(e.kind)}/${e.id}.json" }
+priv fn SyncEntry.conflict(e: SyncEntry) -> bool { e.cms != e.file && e.cms != e.base && e.file != e.base }
+/// Changed in the CMS only, which `pull` copies.
+priv fn SyncEntry.cms_only(e: SyncEntry) -> bool { e.cms != e.file && e.file == e.base }
+/// Changed in the files only, which `push` applies.
+priv fn SyncEntry.file_only(e: SyncEntry) -> bool { e.cms != e.file && e.cms == e.base }
+
+priv fn sync_dir(kind: str) -> str {
+    if kind == "template" { "templates" } else if kind == "component_type" { "component-types" } else { "item-types" }
+}
+
+/// What a change does, said of the side that made it: `from` is that side's revision.
+priv fn change_word(was: str, now: str) -> str {
+    if was.len() == 0 { "added" } else if now.len() == 0 { "deleted" } else { "changed" }
+}
+
+/// What the folder holds: definitions by `kind/id`, and files in the definition folders that are
+/// not definitions.
+priv struct SyncFolder {
+    defs: Map<str, SyncEntry> = Map.new<str, SyncEntry>(),
+    strays: Vec<str> = [],
+    leftovers: Vec<str> = [],
+    marked: bool = false,
+}
+
+/// Reads `folder` without following a link out of it: the definition folders must be folders,
+/// and every file in them a plain file named `<id>.json` with that ID inside.
+priv fn read_folder(folder: str) -> SyncFolder needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let out = SyncFolder {}
+    if !std.sys.Fs.exists(folder)? { return out }
+    let top = std.sys.Fs.list(folder)?
+    out.marked = top.any({ e => e.name == SYNC_MARKER && e.kind == .File })
+    for kind in SYNC_KINDS {
+        let dir = sync_dir(kind)
+        let .Some(entry) = top.find({ e => e.name == dir }) else { continue }
+        if entry.kind != .Dir { fail .Bad { message: "$dir in $folder is not a folder (a link is refused, too)" } }
+        let names = std.sys.Fs.list("$folder/$dir")?
+        names.sort_by { a, b => a.name.cmp(b.name) }
+        for e in names {
+            let id = if e.name.ends_with(".json") { e.name[0..e.name.len() - 5].clone() } else { "" }
+            if e.kind != .File || !valid_id(id) {
+                if is_leftover(e.name) && e.kind == .File { out.leftovers.push("$dir/${e.name}") } else { out.strays.push("$dir/${e.name}") }
+                continue
+            }
+            let path = "$dir/${e.name}"
+            let text = read_plain_file("$folder/$path")?
+            out.defs.insert("$kind/$id", file_entry(kind, id, path, text)?)
+        }
+    }
+    out
+}
+
+priv fn valid_id(id: str) -> bool { (try check_import_id(id)).ok() is .Some(_) }
+
+/// A temporary file an interrupted `pull` left: `.<id>.json.tmp`.
+priv fn is_leftover(name: str) -> bool {
+    name.starts_with(".") && name.ends_with(".json.tmp") && valid_id(name[1..name.len() - 9].clone())
+}
+
+/// The bytes of a plain file, refusing a link and anything too large to be a definition.
+priv fn read_plain_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(fd) ?? ()
+    let size = std.sys.Fs.size(fd)?
+    if size > MAX_DEFINITION_FILE { fail .Bad { message: "$path is larger than a definition can be" } }
+    let buf = std.bytes.Bytes.with_capacity(size + 1)
+    let got = std.sys.Fs.read_at(fd, 0, size, mut buf)?
+    if got != size { fail .Bad { message: "$path changed while it was read" } }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) catch { _ => fail Fault.Bad { message: "$path is not UTF-8 text" } }
+}
+
+priv fn file_entry(kind: str, id: str, path: str, text: str) -> SyncEntry fails { Fault } {
+    if kind == "template" {
+        let d = decode_file<Template>(path, text)?
+        return checked_entry(kind, id, path, d.id, d.name, definition_revision<Template>(d), std.json.encode<Template>(d))?
+    }
+    if kind == "component_type" {
+        let d = decode_file<ComponentType>(path, text)?
+        return checked_entry(kind, id, path, d.id, d.name, definition_revision<ComponentType>(d), std.json.encode<ComponentType>(d))?
+    }
+    let d = decode_file<ItemType>(path, text)?
+    checked_entry(kind, id, path, d.id, d.name, definition_revision<ItemType>(d), std.json.encode<ItemType>(d))?
+}
+
+priv fn decode_file<T: std.Json>(path: str, text: str) -> T fails { Fault } {
+    std.json.decode<T>(text) catch { bad => fail Fault.Bad { message: "$path is not a definition: ${bad.format()}" } }
+}
+
+priv fn checked_entry(kind: str, id: str, path: str, inside: str, name: str, rev: str, json: str) -> SyncEntry fails { Fault } {
+    if inside != id { fail .Bad { message: "$path holds the ID \"$inside\". A file is named after the ID it holds" } }
+    SyncEntry { kind: kind.clone(), id: id.clone(), name: name.clone(), file: rev.clone(), file_json: json.clone() }
+}
+
+/// What the database holds now, by `kind/id`.
+priv fn read_cms() -> Map<str, SyncEntry> needs { sql.Db } fails { sql.Error, Fault } {
+    let out = Map.new<str, SyncEntry>()
+    let k = known()?
+    for d in k.templates { out.insert("template/${d.id}", cms_entry("template", d.id, d.name, definition_revision<Template>(d), std.json.encode<Template>(d))?) }
+    for d in k.component_types { out.insert("component_type/${d.id}", cms_entry("component_type", d.id, d.name, definition_revision<ComponentType>(d), std.json.encode<ComponentType>(d))?) }
+    for d in k.item_types { out.insert("item_type/${d.id}", cms_entry("item_type", d.id, d.name, definition_revision<ItemType>(d), std.json.encode<ItemType>(d))?) }
+    out
+}
+
+priv fn cms_entry(kind: str, id: str, name: str, rev: str, json: str) -> SyncEntry fails { Fault } {
+    // The admin allows no other IDs; one that got in another way never becomes a file name.
+    check_import_id(id)?
+    SyncEntry { kind: kind.clone(), id: id.clone(), name: name.clone(), cms: rev.clone(), cms_json: json.clone() }
+}
+
+priv fn read_record() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = Map.new<str, str>()
+    for line in std.text.lines(setting(SYNC_RECORD)?) {
+        let parts = std.text.split(line.trim(), " ")
+        if parts.len() == 2 { out.insert(parts[0].clone(), parts[1].clone()) }
+    }
+    out
+}
+
+priv fn write_record(record: Map<str, str>) needs { sql.Db } fails { sql.Error } {
+    let keys = record.keys()
+    keys.sort_by { a, b => a.cmp(b) }
+    let lines: Vec<str> = []
+    for key in keys { lines.push("$key ${record.get(key) ?? ""}") }
+    set_setting(SYNC_RECORD, std.text.join(lines, "\n"))?
+}
+
+/// Every definition on either side or in the record, in a stable order.
+priv fn sync_compare(cms: Map<str, SyncEntry>, files: Map<str, SyncEntry>, record: Map<str, str>) -> Vec<SyncEntry> {
+    let keys: Vec<str> = []
+    for key in cms.keys() { if !keys.contains(key) { keys.push(key.clone()) } }
+    for key in files.keys() { if !keys.contains(key) { keys.push(key.clone()) } }
+    for key in record.keys() { if !keys.contains(key) { keys.push(key.clone()) } }
+    keys.sort_by { a, b => a.cmp(b) }
+    let out: Vec<SyncEntry> = []
+    for key in keys {
+        let cut = key.find("/") ?? 0
+        let e = SyncEntry { kind: key[0..cut].clone(), id: key[cut + 1..key.len()].clone(), base: record.get(key) ?? "" }
+        if (try cms.get(key)).ok() is .Some(c) {
+            e.name = c.name.clone()
+            e.cms = c.cms.clone()
+            e.cms_json = c.cms_json.clone()
+        }
+        if (try files.get(key)).ok() is .Some(f) {
+            if e.name.len() == 0 { e.name = f.name.clone() }
+            e.file = f.file.clone()
+            e.file_json = f.file_json.clone()
+        }
+        // A record line for something gone from both sides, or an ID nobody may use, is noise.
+        if e.cms.len() == 0 && e.file.len() == 0 { continue }
+        out.push(e)
+    }
+    out
+}
+
+/// The record once the database holds `cms` and the folder `file` for each entry: where they
+/// agree, that is the new agreement; elsewhere the old one stays.
+priv fn sync_agree(mut record: Map<str, str>, entries: Vec<SyncEntry>) {
+    for e in entries {
+        if e.cms != e.file { continue }
+        if e.cms.len() == 0 { let _ = record.remove(e.key()) } else { record.insert(e.key(), e.cms.clone()) }
+    }
+}
+
+priv fn sync_line(e: SyncEntry, word: str) -> str {
+    let name = if e.name.len() > 0 && e.name != e.id { "  (${e.name})" } else { "" }
+    "  ${word}${std.text.repeat(" ", 9 - std.num.min<u64>(8, word.len()))}${e.path()}$name"
+}
+
+priv fn sync_say(text: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))).ok() }
+
+/// Prints what differs: CMS changes, file changes and conflicts. `acting` is the command that
+/// is about to act, so that what it leaves alone is said as such.
+priv fn sync_report(entries: Vec<SyncEntry>, acting: str, force: bool) needs { std.sys.Stdio } {
+    let cms_lines: Vec<str> = []
+    let file_lines: Vec<str> = []
+    let both: Vec<str> = []
+    for e in entries {
+        if e.cms_only() { cms_lines.push(sync_line(e, change_word(e.base, e.cms))) }
+        else if e.file_only() { file_lines.push(sync_line(e, change_word(e.base, e.file))) }
+        else if e.conflict() { both.push(sync_line(e, "both")) }
+    }
+    let pull_note = if acting == "push" { if force { "push --force undoes these" } else { "push keeps these; pull copies them" } } else { "pull copies these" }
+    let push_note = if acting == "pull" { if force { "pull --force discards these" } else { "pull keeps these; push applies them" } } else { "push applies these" }
+    if cms_lines.len() > 0 { sync_say("Changed in the CMS ($pull_note):\n${std.text.join(cms_lines, "\n")}") }
+    if file_lines.len() > 0 { sync_say("Changed in the files ($push_note):\n${std.text.join(file_lines, "\n")}") }
+    if both.len() > 0 {
+        let how = if force { if acting == "pull" { "pull --force keeps the CMS's version" } else { "push --force keeps the files' version" } } else { "pull --force keeps the CMS's version, push --force the files'" }
+        sync_say("Changed on both sides ($how):\n${std.text.join(both, "\n")}")
+    }
+    if cms_lines.len() + file_lines.len() + both.len() == 0 { sync_say("The CMS and the files agree.") }
+}
+
+priv fn report_strays(folder: SyncFolder) needs { std.sys.Stdio } {
+    if folder.strays.len() > 0 { sync_say("Not definitions (push refuses these):\n  ${std.text.join(folder.strays, "\n  ")}") }
+    if folder.leftovers.len() > 0 { sync_say("Left by an interrupted pull (pull removes these; push refuses them):\n  ${std.text.join(folder.leftovers, "\n  ")}") }
+}
+
+pub fn sync_status(folder: str) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Fault } {
+    let files = read_folder(folder)?
+    let entries = sync_compare(read_cms()?, files.defs, read_record()?)
+    if !files.marked { sync_say("$folder is not an export yet: run pull to start one.") }
+    sync_report(entries, "status", false)
+    report_strays(files)
+}
+
+/// Copies the CMS's changes into `folder`, or with `force` makes the folder an exact copy of the
+/// CMS. Each file is written beside its place and renamed over it, so a file is never half
+/// written; an interrupted pull leaves some files new and some old, and running it again
+/// finishes the work. Returns false when it stopped at a conflict.
+pub fn sync_pull(folder: str, dry_run: bool, force: bool) -> bool needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Fault } {
+    let files = read_folder(folder)?
+    let entries = sync_compare(read_cms()?, files.defs, read_record()?)
+    sync_report(entries, "pull", force)
+    let conflicts = entries.filter({ e => e.conflict() })
+    if conflicts.len() > 0 && !force {
+        sync_say("Nothing changed.")
+        return false
+    }
+    if dry_run {
+        report_strays(files)
+        sync_say("Dry run: nothing changed.")
+        return true
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    for kind in SYNC_KINDS { let _ = plain_dir(folder, sync_dir(kind))? }
+    for path in files.leftovers { std.sys.Fs.remove("$folder/$path")? }
+    let removed = files.leftovers.len()
+    files.leftovers = []
+    if !files.marked { write_file(folder, SYNC_MARKER, "{\n  \"sitegore\": 1\n}\n")? }
+    let written: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if e.cms == e.file || !(force || e.cms_only()) { continue }
+        if e.cms.len() == 0 { std.sys.Fs.remove("$folder/${e.path()}")? } else {
+            let text = std.json.format_pretty(e.cms_json) ?? e.cms_json.clone()
+            write_file(folder, e.path(), "$text\n")?
+        }
+        entries[i].file = e.cms.clone()
+        written += 1
+    }
+    // What the folder now holds is what both sides agree on. Under the lock, so that a push
+    // running meanwhile does not lose its part of the record.
+    let tx = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
+    provide { sql.InTx(tx) } {
+        lock()?
+        let record = read_record()?
+        sync_agree(mut record, entries)
+        write_record(record)?
+    }
+    sql.Db.commit(tx)?
+    done = true
+    report_strays(files)
+    if removed > 0 { sync_say("Removed $removed files an interrupted pull left.") }
+    sync_say("Wrote $written files.")
+    true
+}
+
+/// `folder/name` as a folder of its own, made when missing. A link or a file there is refused.
+priv fn plain_dir(folder: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    match std.sys.Fs.list(folder)?.find({ e => e.name == name }) {
+        .Some(e) => { if e.kind != .Dir { fail .Bad { message: "$name in $folder is not a folder (a link is refused, too)" } } },
+        .None => std.sys.Fs.create_dir_mode("$folder/$name", 0o755)?,
+    }
+}
+
+/// Writes `folder/path` whole: into a new file beside it, which cannot be a link because it is
+/// created fresh, then renamed over the old one, which replaces a link instead of following it.
+priv fn write_file(folder: str, path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = (try std.text.rfind(path, "/")).ok()
+    let tmp = match at { .Some(i) => "$folder/${path[0..i + 1]}.${path[i + 1..path.len()]}.tmp", .None => "$folder/.$path.tmp" }
+    let _ = (try std.sys.Fs.remove(tmp)).ok()
+    let fd = std.sys.Fs.open(tmp, .CreateNew)?
+    defer std.sys.Fs.close(fd) ?? ()
+    // A failure leaves the new file beside the old one, for the next pull to remove.
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(tmp, "$folder/$path")?
+}
+
+/// Applies the files' changes to the CMS in one transaction under the lock, or with `force`
+/// makes the CMS an exact copy of the folder. Changed definitions are stored first, so that
+/// definitions may refer to each other, then each goes through the admin's own save, which
+/// checks it and every draft against it; deletions go through the admin's delete, which refuses
+/// one still in use. Any failure rolls everything back. Returns false when nothing changed
+/// because of a conflict or a problem, which it prints.
+pub fn sync_push(folder: str, dry_run: bool, force: bool) -> bool needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sql.Error, std.sys.IoError, Fault } {
+    let files = read_folder(folder)?
+    if !files.marked { fail .Bad { message: "$folder has no $SYNC_MARKER, so it is not an export. Run pull to start one" } }
+    if files.strays.len() + files.leftovers.len() > 0 {
+        report_strays(files)
+        fail .Bad { message: if files.strays.len() > 0 { "Move those files out of the definition folders" } else { "Run pull to remove what the interrupted pull left" } }
+    }
+    let actor = Actor { id: "sitegore-push", name: "sitegore push", role: .Admin, paths: [] }
+    let tx = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
+    let ok = provide { sql.InTx(tx) } {
+        lock()?
+        // Compared under the lock, so the database cannot change between this and applying.
+        let record = read_record()?
+        let entries = sync_compare(read_cms()?, files.defs, record)
+        sync_report(entries, "push", force)
+        if !force && entries.any({ e => e.conflict() }) {
+            sync_say("Nothing changed.")
+            false
+        } else {
+            let todo = entries.filter({ e => e.cms != e.file && (force || e.file_only()) })
+            let going = [e.key() for e in todo.filter({ e => e.file.len() == 0 })]
+            let doing = ""
+            let applied = try {
+                for e in todo { if e.file.len() > 0 { doing = e.path(); put_from_file(e)? } }
+                for e in todo { if e.file.len() > 0 { doing = e.path(); save_from_file(actor, e)? } }
+                for e in todo {
+                    if e.file.len() > 0 { continue }
+                    doing = "deleting ${e.path()}"
+                    if e.kind == "template" { delete_template(actor, e.id)? }
+                    else if e.kind == "component_type" { delete_component_type(actor, e.id, going)? }
+                    else { delete_item_type(actor, e.id, going)? }
+                }
+                ""
+            } catch {
+                Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => "$doing: $message",
+                Fault.Missing => "$doing: something it needs is gone",
+                _ => ?,
+            }
+            if applied.len() > 0 {
+                sync_say("Nothing changed. $applied")
+                false
+            } else {
+                for i in 0..entries.len() { if todo.any({ t => t.key() == entries[i].key() }) { entries[i].cms = entries[i].file.clone() } }
+                sync_agree(mut record, entries)
+                write_record(record)?
+                sync_say(if dry_run { "Dry run: all ${todo.len()} changes pass the checks; nothing changed." } else { "Applied ${todo.len()} changes." })
+                true
+            }
+        }
+    }
+    if ok && !dry_run {
+        sql.Db.commit(tx)?
+        done = true
+        settle()
+    }
+    ok
+}
+
+/// Stores a definition from the folder as it is, unchecked; [[save_from_file]] checks it once
+/// every changed definition is in place.
+priv fn put_from_file(e: SyncEntry) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if e.kind == "template" { put_definition<Template>(TEMPLATE, e.id, from_doc<Template>(e.file_json)?)? }
+    else if e.kind == "component_type" { put_definition<ComponentType>(COMPONENT_TYPE, e.id, from_doc<ComponentType>(e.file_json)?)? }
+    else { put_definition<ItemType>(ITEM_TYPE, e.id, from_doc<ItemType>(e.file_json)?)? }
+}
+
+priv fn save_from_file(actor: Actor, e: SyncEntry) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if e.kind == "template" { save_template(actor, from_doc<Template>(e.file_json)?)? }
+    else if e.kind == "component_type" { save_component_type(actor, from_doc<ComponentType>(e.file_json)?)? }
+    else { save_item_type(actor, from_doc<ItemType>(e.file_json)?)? }
+}

@@ -195,6 +195,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let config = read_config()
         if (std.sys.Env.arg(0) ?? "") == "reset-admin" { return reset_admin_command(config.database_url, std.sys.Env.arg(1) ?? "") }
+        let command = std.sys.Env.arg(0) ?? ""
+        if command == "status" || command == "pull" || command == "push" { return sync_command(config.database_url, command) }
         // `sitegore --worker N` is a worker the first process started. A worker never starts
         // workers of its own, even when its number is missing.
         let is_worker = (std.sys.Env.arg(0) ?? "") == "--worker"
@@ -291,4 +293,53 @@ priv fn reset_admin_command(database_url: str, username: str) -> u8 needs { std.
     }
     std.sys.Stdio.eprintln("$username is an administrator with the new password. Their sessions, agents and known browsers are gone")
     0
+}
+
+/// `sitegore status|pull|push <folder> [--dry-run] [--force]`: keeps structure in Git; see
+/// sync.blood and docs/structure-in-git.md.
+priv fn sync_command(database_url: str, command: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
+    let folder = ""
+    let dry_run = false
+    let force = false
+    let usage = "Usage: sitegore status|pull|push <folder> [--dry-run] [--force]"
+    for i in 1..1000 {
+        let .Some(arg) = std.sys.Env.arg(i) else { break }
+        if arg == "--dry-run" && command != "status" { dry_run = true }
+        else if arg == "--force" && command != "status" { force = true }
+        else if !arg.starts_with("-") && folder.len() == 0 { folder = arg }
+        else {
+            std.sys.Stdio.eprintln(usage)
+            return 2
+        }
+    }
+    if folder.len() == 0 {
+        std.sys.Stdio.eprintln(usage)
+        return 2
+    }
+    if database_url.len() == 0 {
+        std.sys.Stdio.eprintln("Set DATABASE_URL to the CMS's PostgreSQL address")
+        return 1
+    }
+    let ok = true
+    let why = try {
+        let pool = open_pool(database_url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            if command == "status" { sync_status(folder)? }
+            else if command == "pull" { ok = sync_pull(folder, dry_run, force)? }
+            else { ok = sync_push(folder, dry_run, force)? }
+        }
+        ""
+    } catch {
+        sql.Error.Connection => "Cannot connect to PostgreSQL. Check DATABASE_URL",
+        pg.Error.Config(message) => "DATABASE_URL is wrong: $message",
+        Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => message,
+        std.sys.IoError { path, kind } => "Cannot use $path: $kind",
+        _ => "The database refused the command. Start the CMS once so that it prepares its tables",
+    }
+    if why.len() > 0 {
+        std.sys.Stdio.eprintln("Nothing changed. $why")
+        return 1
+    }
+    if ok { 0 } else { 1 }
 }
