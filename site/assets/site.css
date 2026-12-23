@@ -206,6 +206,22 @@ p { margin: 0 0 1em; text-wrap: pretty; }
 .faq__item summary:hover { color: var(--claret); }
 .faq__item p { color: var(--ink-2); padding-right: 56px; margin: 0 0 22px; }
 
+/* Accordion: FAQ-style panels that hold other components. Those drop their own page width. */
+.acc__intro { color: var(--ink-2); margin: -0.2em 0 1.8em; max-width: 34em; }
+.acc__body { padding: 0 0 26px; }
+.acc__body > * { max-width: none; padding-inline: 0; margin-inline: 0; }
+.acc__body > .block { padding-block: 0 14px; }
+.acc__item .acc__body p { color: var(--ink); padding-right: 0; margin: 0 0 1em; }
+.acc__body .text h2 { font-size: 1.3rem; margin-bottom: 0.4em; }
+.acc__body .quote { margin-block: 12px 26px; text-align: left; }
+.acc__body .quote__mark { font-size: 4.5rem; }
+.acc__body .quote blockquote p { font-size: clamp(1.2rem, 2.2vw, 1.5rem); color: var(--ink); }
+.acc__body .quote figcaption { align-items: flex-start; }
+.acc__body .figure { margin-block: 6px 22px; }
+.acc__body .cards { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+/* In a preview, room for the bridge's outline around a component inside a panel. */
+.acc__body > [data-sg-component] { padding-inline: 12px; margin-inline: -12px; }
+
 /* People */
 .people__grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: clamp(24px, 3vw, 40px); }
 .person__face { width: 132px; aspect-ratio: 1; border-radius: 50%; overflow: hidden; margin-bottom: 18px; background: var(--paper-2); }

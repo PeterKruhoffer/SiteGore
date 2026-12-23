@@ -178,18 +178,19 @@ fn page(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs { http.C
     } else if template == "section" {
         html"$crumbs${section(v, cms)?}"
     } else {
-        let first_is_hero = match v.content.page.components.get_view(0) { .Some(c) => c.type_id == "hero", .None => false }
+        let first_is_hero = match sitegore.kit.top_components(v.content.page.components).get_view(0) { .Some(c) => c.type_id == "hero", .None => false }
         let heading = sitegore.kit.html.when(!first_is_hero, html"<header class=\"page-head wrap\"><h1>${p.title}</h1></header>")
         html"$crumbs$heading${components(v, cms, first_is_hero)?}"
     }
     shell(v.config, v.pages, p.slug, head, if p.slug == "/" { "home" } else { template }, body, extra, preview)
 }
 
-/// Every component on the page, in order. The first gets the page's `h1` when `first_is_title`.
+/// The components that sit directly on the page, in order; each draws what is inside it. The first gets the page's `h1` when `first_is_title`.
 fn components(v: View, cms: sitegore.kit.Cms, first_is_title: bool) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let top = sitegore.kit.top_components(v.content.page.components)
     let out: Vec<sitegore.kit.html.Html> = []
-    for i in 0..v.content.page.components.len() {
-        out.push(component(v, cms, v.content.page.components[i], first_is_title && i == 0)?)
+    for i in 0..top.len() {
+        out.push(component(v, cms, top[i], first_is_title && i == 0)?)
     }
     html"$out"
 }

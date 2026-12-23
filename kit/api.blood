@@ -26,6 +26,8 @@ pub struct ComponentType {
     name: str = "",
     renderer: str = "",
     fields: Vec<Field> = [],
+    /// Regions inside it, for a component that holds other components.
+    regions: Vec<Region> = [],
 }
 
 @derive(std.Json)
@@ -46,8 +48,21 @@ pub struct Template {
 pub struct Component {
     id: str,
     type_id: str,
+    /// The region it sits in: one of the template's, or of its parent's type when `parent` is set.
     @std.Json(rename: "region") slot: str = "main",
+    /// The ID of the component it sits inside, for a nested component.
+    parent: Option<str> = .None,
     fields: std.json.Value = std.json.Value.Null,
+}
+
+/// The page's components that sit directly on the page, in order.
+pub fn top_components(all: Vec<Component>) -> Vec<Component> {
+    [c.clone() for c in all if c.parent is .None]
+}
+
+/// The components inside component `parent`, in its region `slot`, in order.
+pub fn components_inside(all: Vec<Component>, parent: str, slot: str) -> Vec<Component> {
+    [c.clone() for c in all if c.parent == .Some(parent.clone()) && c.slot == slot]
 }
 
 @derive(std.Json)
