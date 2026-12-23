@@ -87,6 +87,7 @@ priv fn respond(config: Config, assets: Assets, cms: sitegore.kit.Cms, req: http
             .with_content_type("application/xml; charset=utf-8").with_header("Cache-Control", "no-cache")
     }
     if path == "/preview" { return preview(config, cms, param(query, "token"), base) }
+    if path == "/search" { return search_page(config, cms, param(query, "q"), std.num.parse_u64(param(query, "offset")) ?? 0)?.page(200).with_header("Cache-Control", "no-cache") }
     if path.len() > 1 && path.ends_with("/") {
         let trimmed = path.clone()
         while trimmed.len() > 1 && trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
@@ -103,6 +104,45 @@ priv fn respond(config: Config, assets: Assets, cms: sitegore.kit.Cms, req: http
         config: config.clone(), content, pages: cms.pages()?, marks: sitegore.kit.Marks.live(), query: query.clone(), base: base.clone(),
     }
     page(view, cms)?.page(200).with_header("Cache-Control", "no-cache")
+}
+
+/// The site's search, over GET /api/headless/search. It is not indexed: it has no content of its own.
+priv fn search_page(config: Config, cms: sitegore.kit.Cms, q: str, offset: u64) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
+    let pages = cms.pages()?
+    let words = q.trim()
+    let found: Vec<sitegore.kit.html.Html> = []
+    let summary = sitegore.kit.html.none()
+    let pager = sitegore.kit.html.none()
+    if words.len() > 0 {
+        let answer = cms.search(words, offset)?
+        for hit in answer.results {
+            let teaser = sitegore.kit.text(hit.fields, "teaser")
+            let blurb = if hit.excerpt.trim().len() > 0 { hit.excerpt.clone() } else { teaser }
+            found.push(html"<li class=\"hit\"><a href=\"${hit.slug}\"><span class=\"hit__path\">${hit.slug}</span><span class=\"hit__title\">${hit.title}</span></a>${sitegore.kit.html.when(blurb.len() > 0, html"<p>$blurb</p>")}</li>")
+        }
+        let shown = answer.results.len()
+        summary = if answer.total == 0 { html"<p class=\"search__count\">Nothing matches <b>$words</b>. Try fewer words, or a shade by name.</p>" }
+            else if answer.total == 1 { html"<p class=\"search__count\">One page matches <b>$words</b>.</p>" }
+            else { html"<p class=\"search__count\">${answer.total} pages match <b>$words</b>.</p>" }
+        let q_enc = sitegore.kit.encode(words)
+        let prev = if offset > 0 { html"<a rel=\"prev\" href=\"/search?q=$q_enc&amp;offset=${if offset > answer.limit { offset - answer.limit } else { 0 }}\">← Earlier</a>" } else { html"<span></span>" }
+        let next = if offset + shown < answer.total { html"<a rel=\"next\" href=\"/search?q=$q_enc&amp;offset=${offset + shown}\">More →</a>" } else { html"<span></span>" }
+        if answer.total > shown { pager = html"<nav class=\"pager\" aria-label=\"Results\">$prev<span class=\"pager__where\">${offset + 1}–${offset + shown} of ${answer.total}</span>$next</nav>" }
+    }
+    let body = html"""
+        <header class="section-head wrap">
+          <h1>Search</h1>
+          <form class="search" action="/search" method="get" role="search">
+            <label class="visually-hidden" for="q">Search the site</label>
+            <input id="q" name="q" type="search" value="$words" placeholder="Arterial, wedding dress, 1987…" autocomplete="off"${sitegore.kit.html.when(words.len() == 0, html" autofocus")}>
+            <button class="btn" type="submit">Search</button>
+          </form>
+          $summary
+        </header>
+        <section class="block wrap">${sitegore.kit.html.when(found.len() > 0, html"<ol class=\"hits\">$found</ol>")}$pager</section>
+        """
+    let head = Head { title: if words.len() > 0 { "$words · Search · $BRAND" } else { "Search · $BRAND" }, description: "", canonical: "", image: "", kind: "website", robots: "noindex" }
+    shell(config, pages, "/search", head, "search", body, sitegore.kit.html.none(), false)
 }
 
 /// A permanent redirect that keeps the query string.

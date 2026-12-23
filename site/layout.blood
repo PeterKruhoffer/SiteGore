@@ -120,6 +120,7 @@ fn shell(config: Config, pages: Vec<sitegore.kit.PageSummary>, slug: str, head: 
           <div class="masthead__inner wrap">
             <a class="brand" href="/" aria-label="$BRAND, home">${brand_mark()}<span class="brand__name">Claret <i>&amp;</i> Co.</span><span class="brand__est">Est. 1891</span></a>
             <nav class="menu" aria-label="Main"><ul>$links</ul></nav>
+            <a class="find" href="/search" aria-label="Search"${sitegore.kit.html.when(slug == "/search", html" aria-current=\"page\"")}><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></a>
             <details class="menu-small">
               <summary><span class="menu-small__icon" aria-hidden="true"></span>Menu</summary>
               <nav aria-label="Main"><ul>${menu_links(pages, slug)}</ul></nav>

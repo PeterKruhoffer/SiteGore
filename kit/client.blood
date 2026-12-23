@@ -69,6 +69,11 @@ pub fn Cms.query(c: Cms, params: str) -> Listing needs { http.Client } fails { C
     c.get<Listing>("query?$params")?
 }
 
+/// Live pages that match the words in `q`, best first, from result `offset` on.
+pub fn Cms.search(c: Cms, q: str, offset: u64) -> SearchAnswer needs { http.Client } fails { CmsError } {
+    c.get<SearchAnswer>("search?q=${encode(q)}&offset=$offset")?
+}
+
 /// Live shared items, with the same parameters as [[Cms.query]] but `type` for the item type.
 pub fn Cms.items(c: Cms, params: str) -> ItemListing needs { http.Client } fails { CmsError } {
     c.get<ItemListing>("items?$params")?
