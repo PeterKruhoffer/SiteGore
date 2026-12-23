@@ -3,7 +3,13 @@
 /// agent's member, and every tool that writes runs in one transaction under the lock.
 namespace sitegore
 
+/// Versions that open with `initialize`, newest first.
 const MCP_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+/// The stateless revision: every request names its version in `params._meta`, and HTTP headers
+/// repeat the version, the method and the tool's name.
+const MCP_MODERN: str = "2026-07-28"
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const SERVER_INFO: str = "{\"name\":\"SiteGore\",\"version\":\"0.1.0\"}"
 
 /// Tools that change drafts; a read-only agent never sees them.
 const WRITE_TOOLS: [str; 10] = ["create_page", "save_page", "set_fields", "submit_for_review", "create_item", "save_item", "submit_item", "save_component_type", "save_template", "save_item_type"]
@@ -29,9 +35,9 @@ const TOOLS: str = r#"[
 {"name":"create_item","description":"Creates a shared item draft of a type from get_schema.","inputSchema":{"type":"object","properties":{"type_id":{"type":"string"},"name":{"type":"string"}},"required":["type_id","name"]}},
 {"name":"save_item","description":"Replaces a shared item draft with the item you send, as get_item returned it with your changes. Needs the revision you read. A reviewer publishes it.","inputSchema":{"type":"object","properties":{"item":{"type":"object"}},"required":["item"]}},
 {"name":"submit_item","description":"Asks a reviewer to publish the saved shared item at this revision. Nothing goes live until a person approves.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"revision":{"type":"integer"}},"required":["id","revision"]}},
-{"name":"save_component_type","description":"Creates a component type, or replaces one with the whole definition you send: {id, name, description, renderer, fields, regions: [{name, allowed_component_types, max_components}], revision}. To change one, send it as get_schema returned it, revision included, with your changes; what you leave out is removed. Leave revision out only for a new one. Regions hold other components; most types have none. Refused when it would break an existing draft.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}},
-{"name":"save_template","description":"Creates a template, or replaces one with the whole definition you send: {id, name, description, regions: [{name, allowed_component_types, max_components}], fields, revision}. To change one, send it as get_schema returned it, revision included, with your changes; what you leave out is removed. Leave revision out only for a new one. Refused when it would break an existing draft.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}},
-{"name":"save_item_type","description":"Creates a shared item type, or replaces one with the whole definition you send: {id, name, description, fields, revision}. To change one, send it as get_schema returned it, revision included, with your changes; what you leave out is removed. Leave revision out only for a new one. Refused when it would break an existing item.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"}},"required":["definition"]}}
+{"name":"save_component_type","description":"Creates a component type, or replaces one with the whole definition you send: {id, name, description, renderer, fields, regions: [{name, allowed_component_types, max_components}], revision}. To change one, send it as get_schema returned it, revision included, with your changes; what you leave out is removed. Leave revision out only for a new one. Regions hold other components; most types have none. Refused when it would break an existing draft. With dry_run, it only reports whether the save would succeed.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"},"dry_run":{"type":"boolean","description":"Run every check, including against existing drafts, and save nothing."}},"required":["definition"]}},
+{"name":"save_template","description":"Creates a template, or replaces one with the whole definition you send: {id, name, description, regions: [{name, allowed_component_types, max_components}], fields, revision}. To change one, send it as get_schema returned it, revision included, with your changes; what you leave out is removed. Leave revision out only for a new one. Refused when it would break an existing draft. With dry_run, it only reports whether the save would succeed.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"},"dry_run":{"type":"boolean","description":"Run every check, including against existing drafts, and save nothing."}},"required":["definition"]}},
+{"name":"save_item_type","description":"Creates a shared item type, or replaces one with the whole definition you send: {id, name, description, fields, revision}. To change one, send it as get_schema returned it, revision included, with your changes; what you leave out is removed. Leave revision out only for a new one. Refused when it would break an existing item. With dry_run, it only reports whether the save would succeed.","inputSchema":{"type":"object","properties":{"definition":{"type":"object"},"dry_run":{"type":"boolean","description":"Run every check, including against existing drafts, and save nothing."}},"required":["definition"]}}
 ]"#
 
 /// Answers `/mcp`.
@@ -48,34 +54,123 @@ pub fn mcp(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, st
     let id = id_value.encode()
     let method = text_of(msg, "method")
     let params = msg.get_view("params") ?? std.json.Value.Null
+    let modern = match era(req, method, params) {
+        .Ok(m) => m,
+        .Err(refusal) => return refusal.with_id(id),
+    }
+    if modern {
+        if method == "server/discover" {
+            let result = std.json.object()
+            result.push("supportedVersions", std.json.Value.parse(supported_versions()) ?? std.json.Value.Null)
+            result.push("capabilities", std.json.Value.parse("{\"tools\":{\"listChanged\":false}}") ?? std.json.Value.Null)
+            result.push("instructions", std.json.Value.Str(INSTRUCTIONS))
+            result.push("ttlMs", std.json.Value.from_i64(3_600_000))
+            result.push("cacheScope", std.json.Value.Str("public"))
+            return modern_result(id, result.finish().encode())
+        }
+        if method == "tools/list" { return modern_result(id, tools_answer(agent)) }
+        if method == "tools/call" {
+            let .Some(answer) = call(agent, params)? else { return rpc_error(id, -32602, "Unknown tool: ${text_of(params, "name")}") }
+            return modern_result(id, answer)
+        }
+        // `initialize` and `ping` belong to the older revisions.
+        return Refusal { status: 404, code: -32601, message: "Unknown method: $method", data: "" }.with_id(id)
+    }
     if method == "initialize" {
         let asked = text_of(params, "protocolVersion")
         let version = if one_of(MCP_VERSIONS, asked) { asked } else { MCP_VERSIONS[0].clone() }
         let result = std.json.object()
         result.push("protocolVersion", std.json.Value.Str(version))
         result.push("capabilities", std.json.Value.parse("{\"tools\":{\"listChanged\":false}}") ?? std.json.Value.Null)
-        result.push("serverInfo", std.json.Value.parse("{\"name\":\"SiteGore\",\"version\":\"0.1.0\"}") ?? std.json.Value.Null)
+        result.push("serverInfo", std.json.Value.parse(SERVER_INFO) ?? std.json.Value.Null)
         result.push("instructions", std.json.Value.Str(INSTRUCTIONS))
         return rpc_result(id, result.finish().encode())
     }
     if method == "ping" { return rpc_result(id, "{}") }
-    if method == "tools/list" { return rpc_result(id, "{\"tools\":${tool_list(agent)}}") }
+    if method == "tools/list" { return rpc_result(id, tools_answer(agent)) }
     if method == "tools/call" {
-        let name = text_of(params, "name")
-        if !may_use(agent, name) { return rpc_error(id, -32602, "Unknown tool: $name") }
-        let args = params.get_view("arguments") ?? std.json.Value.Null
-        let (text, failed) = try {
-            let out = if one_of(WRITE_TOOLS, name) { locked_tool(agent, name, args)? } else { read_tool(agent, name, args)? }
-            (out, false)
-        } catch {
-            Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => (message, true),
-            Fault.Missing => ("Not found. It may have been deleted, or the ID is wrong", true),
-            _ => ?,
-        }
-        let content = std.json.Value.Str(text).encode()
-        return rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$content}],\"isError\":$failed}")
+        let .Some(answer) = call(agent, params)? else { return rpc_error(id, -32602, "Unknown tool: ${text_of(params, "name")}") }
+        return rpc_result(id, answer)
     }
     rpc_error(id, -32601, "Unknown method: $method")
+}
+
+priv fn tools_answer(agent: Agent) -> str { "{\"tools\":${tool_list(agent)},\"ttlMs\":300000,\"cacheScope\":\"private\"}" }
+
+/// Runs `tools/call`: the result, or None for a tool this agent may not use.
+priv fn call(agent: Agent, params: std.json.Value) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let name = text_of(params, "name")
+    if !may_use(agent, name) { return .None }
+    let args = params.get_view("arguments") ?? std.json.Value.Null
+    let (text, failed) = try {
+        let out = if one_of(WRITE_TOOLS, name) { locked_tool(agent, name, args)? } else { read_tool(agent, name, args)? }
+        (out, false)
+    } catch {
+        Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => (message, true),
+        Fault.Missing => ("Not found. It may have been deleted, or the ID is wrong", true),
+        _ => ?,
+    }
+    let content = std.json.Value.Str(text).encode()
+    .Some("{\"content\":[{\"type\":\"text\",\"text\":$content}],\"isError\":$failed}")
+}
+
+/// A refusal before the method runs: its HTTP status, JSON-RPC code, message and data.
+priv struct Refusal { status: u16, code: i64, message: str, data: str }
+
+priv fn Refusal.with_id(r: Refusal, id: str) -> http.Response {
+    let text = std.json.Value.Str(r.message.clone()).encode()
+    let data = if r.data.len() > 0 { ",\"data\":${r.data}" } else { "" }
+    http.Response.text(r.status, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":${r.code},\"message\":$text$data}}")
+        .with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+priv fn supported_versions() -> str {
+    let all: Vec<str> = ["\"$MCP_MODERN\""]
+    for v in MCP_VERSIONS { all.push("\"$v\"") }
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn unsupported(version: str) -> Refusal {
+    Refusal { status: 400, code: -32022, message: "Unsupported protocol version", data: "{\"supported\":${supported_versions()},\"requested\":${std.json.Value.Str(version.clone()).encode()}}" }
+}
+
+priv fn mismatch(message: str) -> Refusal { Refusal { status: 400, code: -32020, message: "Header mismatch: $message", data: "" } }
+
+/// Whether the request is of the 2026-07-28 revision, or why it is refused. That revision names
+/// its version in `params._meta` and repeats it, the method and a tool's name in headers, which
+/// must agree with the body, because proxies may act on the headers. A request without the
+/// version in `_meta` is of an older revision, as before, unless its header names one this server
+/// does not speak.
+priv fn era(req: http.Request, method: str, params: std.json.Value) -> Result<bool, Refusal> {
+    let sent = req.header("mcp-protocol-version")
+    let meta = params.get_view("_meta") ?? std.json.Value.Null
+    let .Some(version) = (meta.get_view(VERSION_KEY) ?? std.json.Value.Null).as_str() else {
+        let .Some(v) = sent else { return .Ok(false) }
+        if v == MCP_MODERN { return .Err(mismatch("params._meta has no $VERSION_KEY")) }
+        if method != "initialize" && !one_of(MCP_VERSIONS, v) { return .Err(unsupported(v)) }
+        return .Ok(false)
+    }
+    if sent != .Some(version.clone()) { return .Err(mismatch("MCP-Protocol-Version does not match the request body")) }
+    if req.header("mcp-method") != .Some(method.clone()) { return .Err(mismatch("Mcp-Method does not match the request body")) }
+    if method == "tools/call" && decoded_header(req.header("mcp-name") ?? "") != .Some(text_of(params, "name")) {
+        return .Err(mismatch("Mcp-Name does not match the request body"))
+    }
+    if version != MCP_MODERN { return .Err(unsupported(version)) }
+    .Ok(true)
+}
+
+/// A header value, decoded when it is sent as `=?base64?...?=` because it is not plain ASCII.
+priv fn decoded_header(value: str) -> Option<str> {
+    if !(value.starts_with("=?base64?") && value.ends_with("?=") && value.len() >= 11) { return .Some(value.clone()) }
+    let .Some(bytes) = (try std.enc.base64_decode_vec(value[9..value.len() - 2], .Standard)).ok() else { return .None }
+    let .Some(text) = (try std.bytes.to_str(bytes)).ok() else { return .None }
+    .Some(text.clone())
+}
+
+/// A result of the 2026-07-28 revision, which says it is complete and which server gave it.
+priv fn modern_result(id: str, result: str) -> http.Response {
+    // Every result here is a non-empty JSON object, so its first byte is `{`.
+    rpc_result(id, "{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$SERVER_INFO},${result[1..]}")
 }
 
 priv fn rpc_result(id: str, result: str) -> http.Response {
@@ -118,6 +213,8 @@ priv fn tool_list(agent: Agent) -> str {
     "[${std.text.join(out, ",")}]"
 }
 
+/// Runs a tool that writes in one transaction under the lock. With `dry_run`, a structure tool
+/// runs every check, then rolls back.
 priv fn locked_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let id = sql.Db.begin(.Immediate)?
     let done = false
@@ -125,6 +222,9 @@ priv fn locked_tool(agent: Agent, name: str, args: std.json.Value) -> str needs 
     let out = provide { sql.InTx(id) } {
         lock()?
         write_tool(agent.actor, name, args)?
+    }
+    if one_of(ADMIN_TOOLS, name) && (args.get_view("dry_run") ?? std.json.Value.Null).as_bool() == .Some(true) {
+        return "{\"dry_run\":true,\"saved\":false,\"would_save\":$out}"
     }
     sql.Db.commit(id)?
     done = true
