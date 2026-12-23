@@ -8,15 +8,19 @@ namespace sitegore
 
 pub const TRANSFER_PARTS: [str; 3] = ["structure", "content", "media"]
 
-/// A file with its bytes, as an export carries it.
+/// A file, as an export carries it: with its bytes, or only naming them when the files travel
+/// separately, each through `POST /api/import/media/{id}` before the rest of the export.
 @derive(std.Json)
 pub struct MediaFile {
     id: str,
     filename: str,
     @std.Json(omit_empty: true) alt: str = "",
     @std.Json(omit_empty: true) folder: str = "",
-    /// The bytes, base64.
-    data: str,
+    @std.Json(omit_empty: true) content_type: str = "",
+    /// The SHA-256 of the bytes, in hex.
+    @std.Json(omit_empty: true) sha256: str = "",
+    /// The bytes, base64, unless the files travel separately.
+    @std.Json(omit_empty: true) data: str = "",
 }
 
 /// What an export holds. `parts` says which lists are complete, so an import knows that a
@@ -39,7 +43,14 @@ pub struct Bundle {
 pub struct Change { kind: str, id: str, name: str, change: str }
 
 @derive(std.Json)
-pub struct Plan { applied: bool, changes: Vec<Change>, unchanged: u64 }
+pub struct Plan {
+    applied: bool,
+    changes: Vec<Change>,
+    unchanged: u64,
+    /// Files the export names without bytes that this site does not have yet. Send each through
+    /// `POST /api/import/media/{id}` before applying.
+    @std.Json(omit_empty: true) missing: Vec<MediaFile> = [],
+}
 
 /// The parts named in `raw`, such as `structure,content`, or every part when it is empty.
 pub fn parse_parts(raw: str) -> Vec<str> fails { Fault } {
@@ -56,7 +67,7 @@ pub fn parse_parts(raw: str) -> Vec<str> fails { Fault } {
 /// Everything in `parts`. With `under`, content is the pages at and below that path and the
 /// items and media they reach; without it, every page, item and file. Revisions stay behind,
 /// because they belong to an installation.
-pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str) -> Bundle needs { sql.Db } fails { sql.Error, Fault } {
+pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool = true) -> Bundle needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     if under.len() > 0 { check_path(under)? }
     let out = Bundle { parts: parts.clone(), under: under.clone() }
@@ -124,19 +135,22 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str) -> Bundle needs 
     if parts.contains("media") {
         let ids = if under.len() > 0 { refs.media } else { sql.column<str>(sql"SELECT id FROM media ORDER BY id")? }
         for m in media_by_ids_full(ids)? {
-            let bytes = read_media_bytes(m.id)?
-            out.media.push(MediaFile { id: m.id.clone(), filename: m.filename.clone(), alt: m.alt.clone(), folder: m.folder.clone(), data: std.enc.base64_str(bytes, .Standard) })
+            let data = if file_bytes { std.enc.base64_str(read_media_bytes(m.id)?, .Standard) } else { "" }
+            out.media.push(MediaFile { id: m.id.clone(), filename: m.filename.clone(), alt: m.alt.clone(), folder: m.folder.clone(), content_type: m.content_type.clone(), sha256: m.sha256.clone(), data })
         }
     }
     out
 }
 
 @derive(sql.Row)
-priv struct MediaMeta { id: str, filename: str, alt: str, folder: str }
+priv struct MediaMeta { id: str, filename: str, alt: str, folder: str, content_type: str, sha256: str }
 
 priv fn media_by_ids_full(ids: Vec<str>) -> Vec<MediaMeta> needs { sql.Db } fails { sql.Error } {
     if ids.len() == 0 { return [] }
-    sql"SELECT id, filename, alt, folder FROM media WHERE id IN ${sql.list(ids)} ORDER BY id".query_as<MediaMeta>()?
+    sql"""
+        SELECT m.id, m.filename, m.alt, m.folder, m.content_type, encode(sha256(b.bytes), 'hex') AS sha256 FROM media m JOIN media_bytes b ON b.media_id = m.id
+        WHERE m.id IN ${sql.list(ids)} ORDER BY m.id
+        """.query_as<MediaMeta>()?
 }
 
 /// A file's bytes, read in slices for the reason [[READ_SLICE]] gives.
@@ -160,9 +174,29 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
     let changes: Vec<Change> = []
     let unchanged: u64 = 0
 
-    // Files first, since content names them.
+    // Files first, since content names them. A file named without bytes must already be here.
+    let missing: Vec<MediaFile> = []
     for f in b.media {
+        if f.data.len() == 0 {
+            check_import_id(f.id)?
+            match sql"SELECT encode(sha256(bytes), 'hex') FROM media_bytes WHERE media_id = ${f.id}".scalar_opt<str>()? {
+                .Some(hash) => {
+                    if f.sha256.len() > 0 && hash != f.sha256 { fail .Conflict { message: "Another file already has the ID ${f.id}" } }
+                    unchanged += 1
+                },
+                .None => {
+                    changes.push(Change { kind: "media", id: f.id.clone(), name: f.filename.clone(), change: "add" })
+                    missing.push(f.clone())
+                    // Stands in so that the content naming it can be checked. An import with
+                    // files missing never commits, so this row never stays.
+                    let kind = if f.content_type.len() > 0 { f.content_type.clone() } else if std.text.lower(f.filename).ends_with(".pdf") { "application/pdf" } else { "image/png" }
+                    let _ = sql"INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at) VALUES(${f.id}, ${f.filename}, $kind, 0, '', '', ${actor.id}, 0)".exec()?
+                },
+            }
+            continue
+        }
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(f.data), .Standard) catch { _ => fail Fault.Bad { message: "The data of ${f.filename} is not base64" } }
+        if f.sha256.len() > 0 && std.enc.hex_str(std.crypto.sha256(bytes)) != f.sha256 { fail .Bad { message: "The data of ${f.filename} does not match its sha256" } }
         let added = import_media(actor, Media { id: f.id.clone(), filename: f.filename.clone(), content_type: "", size: 0, alt: f.alt.clone(), folder: f.folder.clone(), uploaded_by: "", created_at: 0 }, bytes)?
         if added { changes.push(Change { kind: "media", id: f.id.clone(), name: f.filename.clone(), change: "add" }) } else { unchanged += 1 }
     }
@@ -263,7 +297,7 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
             changes.push(Change { kind: "item_type", id: t.id.clone(), name: t.name.clone(), change: "delete" })
         }
     }
-    Plan { applied: false, changes, unchanged }
+    Plan { applied: false, changes, unchanged, missing }
 }
 
 /// Records whether a definition is new, changed or the same, and returns 1 when it is the same.
@@ -289,6 +323,9 @@ pub fn run_import(actor: Actor, move b: Bundle, apply: bool, prune: bool) -> Pla
     let plan = provide { sql.InTx(tx) } {
         lock()?
         import_bundle(actor, move b, prune)?
+    }
+    if apply && plan.missing.len() > 0 {
+        fail .Bad { message: "Send these files first: ${std.text.join([f.filename.clone() for f in plan.missing], ", ")}" }
     }
     if apply {
         sql.Db.commit(tx)?

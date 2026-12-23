@@ -27,10 +27,12 @@ priv fn transfer_screen(ctx: Ctx, plan: Option<Plan>) -> http.Response {
         <label class="pick"><input type="checkbox" name="structure" checked><b>Structure</b></label><label class="pick"><input type="checkbox" name="content" checked><b>Content</b></label><label class="pick"><input type="checkbox" name="media"><b>Files</b></label>
         <label class="field"><span>Only pages at and below</span><input name="under" placeholder="/news"><small>Leave empty for the whole site.</small></label><button class="primary">Download</button></form></section>
         <section class="box"><h2>Import</h2><p class="hint">Pages, items and definitions merge by ID, and nothing is published or deleted. The whole file goes in, or none of it.</p>
-        <form method="post" action="/admin/transfer" enctype="multipart/form-data">${token(ctx)}<label class="field"><span>Export file</span><input type="file" name="file" accept="application/json,.json" required></label>
+        <form id="import" method="post" action="/admin/transfer" enctype="multipart/form-data">${token(ctx)}<label class="field"><span>Export file</span><input type="file" name="file" accept="application/json,.json" required></label>
         <label class="pick"><input type="checkbox" name="prune"><b>Delete definitions the file leaves out</b><span>Only when the file holds structure, and only those nothing uses</span></label>
-        <div class="row"><button name="do" value="check">Show what would change</button><button name="do" value="apply" class="primary">Import</button></div></form>
-        <p class="hint">From a script, with an administrator's agent token from your account page: <code>curl -H "Authorization: Bearer $$TOKEN" "$$CMS/api/export?parts=structure" &gt; structure.json</code>, then <code>curl -H "Authorization: Bearer $$TOKEN" --data-binary @structure.json "$$CMS/api/import?prune=true"</code> shows the changes and <code>&amp;apply=true</code> makes them.</p></section>
+        <div class="row"><button name="do" value="check">Show what would change</button><button name="do" value="apply" class="primary">Import</button></div>
+        <p class="hint" id="import-status" role="status"></p></form><script>${kit.html.Html.trusted(IMPORT_SCRIPT.clone())}</script>
+        <p class="hint">From a script, with an administrator's agent token from your account page: <code>curl -H "Authorization: Bearer $$TOKEN" "$$CMS/api/export?parts=structure" &gt; structure.json</code>, then <code>curl -H "Authorization: Bearer $$TOKEN" --data-binary @structure.json "$$CMS/api/import?prune=true"</code> shows the changes and <code>&amp;apply=true</code> makes them.
+        For a site with many files, export with <code>&amp;files=separate</code>, which names each file without its bytes, and send each file first with <code>curl -H "Authorization: Bearer $$TOKEN" --data-binary @photo.jpg "$$CMS/api/import/media/ID?filename=photo.jpg"</code>. The import lists files it still needs.</p></section>
         """)
 }
 
@@ -62,3 +64,50 @@ fn multipart_form(req: http.Request) -> Form {
     }
     Form { pairs }
 }
+
+/// A request body holds at most 10 MB, and the files of a whole site hold far more. So the
+/// browser sends each file on its own, when importing, and then the rest of the export without
+/// the bytes, which names each file by its SHA-256. A file already sent is skipped.
+priv const IMPORT_SCRIPT: str = """
+(function () {
+  var form = document.getElementById("import"), status = document.getElementById("import-status");
+  if (!form || !window.fetch || !window.DataTransfer) return;
+  form.addEventListener("submit", function (event) {
+    var input = form.querySelector("input[type=file]"), file = input.files[0];
+    if (!file || form.dataset.ready) return;
+    event.preventDefault();
+    var action = event.submitter ? event.submitter.value : "check";
+    var csrf = form.querySelector("input[name=csrf]").value;
+    var buttons = form.querySelectorAll("button");
+    buttons.forEach(function (b) { b.disabled = true; });
+    function fail(message) { status.textContent = message; buttons.forEach(function (b) { b.disabled = false; }); }
+    status.textContent = "Reading the file…";
+    file.text().then(function (text) {
+      var bundle = JSON.parse(text), files = (bundle.media || []).filter(function (m) { return m.data; });
+      var i = 0;
+      function next() {
+        if (action !== "apply" || i >= files.length) return Promise.resolve();
+        var m = files[i++];
+        status.textContent = "Sending file " + i + " of " + files.length + ": " + m.filename;
+        var raw = atob(m.data), bytes = new Uint8Array(raw.length);
+        for (var k = 0; k < raw.length; k++) bytes[k] = raw.charCodeAt(k);
+        var query = new URLSearchParams({ filename: m.filename, alt: m.alt || "", folder: m.folder || "" });
+        return fetch("/api/import/media/" + encodeURIComponent(m.id) + "?" + query, { method: "POST", headers: { "x-csrf": csrf }, body: bytes, credentials: "same-origin" })
+          .then(function (res) { return res.ok ? next() : res.json().then(function (e) { throw new Error(m.filename + ": " + e.error); }); });
+      }
+      return next().then(function () {
+        (bundle.media || []).forEach(function (m) { delete m.data; });
+        var dt = new DataTransfer();
+        dt.items.add(new File([JSON.stringify(bundle)], file.name, { type: "application/json" }));
+        input.files = dt.files;
+        var choice = document.createElement("input");
+        choice.type = "hidden"; choice.name = "do"; choice.value = action;
+        form.appendChild(choice);
+        form.dataset.ready = "1";
+        status.textContent = action === "apply" ? "Importing…" : "Checking…";
+        form.submit();
+      });
+    }).catch(function (e) { fail("Nothing was imported. " + (e.message || e)); });
+  });
+})();
+"""

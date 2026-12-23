@@ -134,3 +134,73 @@ test "structure goes through Git as a file: pages may swap paths, and pruning sp
         }
     }
 }
+
+fn call_as(token: str, move req: http.ClientRequest) -> (u16, str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let res = http.Call.execute(req.with_header("Authorization", "Bearer $token")?)?
+    (res.status, std.bytes.to_str(res.body) ?? "")
+}
+
+test "files travel one request each, then the export without their bytes, and nothing applies until all are here" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let source = fresh_schema()?
+            defer drop_schema(source)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                let ann = add_media(boss(), "ann.png", b"\x89PNG\r\n\x1a\nann's face")?
+                let bea = add_media(boss(), "bea.png", b"\x89PNG\r\n\x1a\nbea's face")?
+                let p = page_at("Ann", "/ann")?
+                p.seo.image = .Some(ann.id.clone())
+                let _ = save_page(boss(), move p)?
+                let token = create_agent_token(boss(), "script", true, 1)?
+                let text = provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    let (status, body) = call_as(token, http.ClientRequest.get("$CMS/api/export?files=separate"))?
+                    assert status == 200
+                    body
+                }
+                let b = read_bundle(text)?
+                assert b.media.len() == 2 && b.media.all({ m => m.data.len() == 0 && m.sha256.len() == 64 })
+
+                let target = fresh_schema()?
+                defer drop_schema(target)
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                let here = create_agent_token(boss(), "script", true, 1)?
+                let reader = create_agent_token(boss(), "reader", false, 1)?
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    // A check names the files still needed; applying without them changes nothing.
+                    let (checked, plan) = call_as(here, http.ClientRequest.post("$CMS/api/import").with_text_body(text))?
+                    assert checked == 200
+                    let missing = std.json.Value.parse(plan)?.get_view("missing") ?? std.json.Value.Null
+                    assert missing.len() == 2 && plan.contains("\"bea.png\"")
+                    let (refused, why) = call_as(here, http.ClientRequest.post("$CMS/api/import?apply=true").with_text_body(text))?
+                    assert refused == 400 && why.contains("ann.png")
+                    assert page_count()? == 1
+
+                    // Each file on its own; a read-only token may not send one, and sending one twice is harmless.
+                    let (ro, _) = call_as(reader, http.ClientRequest.post("$CMS/api/import/media/${ann.id}?filename=ann.png").with_bytes_body(b"\x89PNG\r\n\x1a\nann's face".to_vec()))?
+                    assert ro == 403
+                    let (first, _) = call_as(here, http.ClientRequest.post("$CMS/api/import/media/${ann.id}?filename=ann.png&alt=Ann").with_bytes_body(b"\x89PNG\r\n\x1a\nann's face".to_vec()))?
+                    let (twice, _) = call_as(here, http.ClientRequest.post("$CMS/api/import/media/${ann.id}?filename=ann.png").with_bytes_body(b"\x89PNG\r\n\x1a\nann's face".to_vec()))?
+                    assert first == 201 && twice == 200
+                    // A file under that ID with other bytes is refused at the end.
+                    let (other, _) = call_as(here, http.ClientRequest.post("$CMS/api/import/media/${bea.id}?filename=bea.png").with_bytes_body(b"\x89PNG\r\n\x1a\nsomeone else".to_vec()))?
+                    assert other == 201
+                    let (conflict, _) = call_as(here, http.ClientRequest.post("$CMS/api/import?apply=true").with_text_body(text))?
+                    assert conflict == 409 && page_count()? == 1
+                    let _ = sql"DELETE FROM media WHERE id = ${bea.id}".exec()?
+                    let (_, _) = call_as(here, http.ClientRequest.post("$CMS/api/import/media/${bea.id}?filename=bea.png").with_bytes_body(b"\x89PNG\r\n\x1a\nbea's face".to_vec()))?
+
+                    let (applied, _) = call_as(here, http.ClientRequest.post("$CMS/api/import?apply=true").with_text_body(text))?
+                    assert applied == 200 && page_count()? == 2
+                    let .Bytes(bytes) = serve_media(ann.id)?.body else { assert false; return }
+                    assert bytes == b"\x89PNG\r\n\x1a\nann's face".to_vec()
+                }
+            }
+        }
+    }
+}
