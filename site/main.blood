@@ -12,6 +12,8 @@ pub struct Config {
     /// This site's own address, for canonical links and the sitemap; "" takes it from each request.
     site_url: str,
     assets: str,
+    /// Changes whenever the stylesheet does, so browsers never keep an old one.
+    asset_version: str = "",
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -62,11 +64,12 @@ pub fn main() -> u8 {
         }
         let problem = try {
             let assets = Assets.load(config.assets)?
+            config.asset_version = assets.version()
             serve(config, assets)?
             ""
         } catch {
             std.sys.IoError { path, kind } => "Cannot use $path: $kind",
-            _ => "Two of its routes overlap",
+            e => "Two of its routes overlap: ${std.text.show(e)}",
         }
         if problem.len() == 0 { return 0 }
         std.sys.Stdio.eprintln("The site cannot start. $problem")
