@@ -121,3 +121,10 @@ test "an agent writes Markdown into a rich-text field and the page stores a docu
         }
     }
 }
+
+test "Markdown keeps letters outside ASCII, inside and beside its marks" {
+    let bold = "{\"type\":\"bold\"}"
+    let link = "{\"type\":\"link\",\"attrs\":{\"href\":\"/fløde\"}}"
+    assert markdown_to_rich("Rød **grød** 😀 [fløde](/fløde)", all_features())
+        == rt_doc(rt_para(std.text.join([rt_text("Rød "), rt_marked("grød", bold), rt_text(" 😀 "), rt_marked("fløde", link)], ",")))
+}

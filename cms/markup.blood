@@ -193,7 +193,9 @@ priv fn md_inline_at(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>, dept
                 continue
             }
         }
-        let d: u64 = if s[i..].starts_with("**") { 3 } else if s[i..].starts_with("__") { 4 } else if s[i..].starts_with("~~") { 5 }
+        // Bytes, not slices: `i` may be inside a letter such as ø, where a slice ends the process.
+        let twice = i + 1 < s.len() && s.byte(i + 1) == b
+        let d: u64 = if twice && b == '*' { 3 } else if twice && b == '_' { 4 } else if twice && b == '~' { 5 }
             else if b == '*' { 6 } else if b == '_' && (i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))) { 7 } else { 0 }
         if d > 0 {
             let delim = if d == 3 { "**" } else if d == 4 { "__" } else if d == 5 { "~~" } else if d == 6 { "*" } else { "_" }
