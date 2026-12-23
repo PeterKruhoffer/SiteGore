@@ -80,6 +80,33 @@ struct FileRow { content_type: str, filename: str, size: i64 }
 /// whole CMS about a hundred times slower until it restarted.
 pub const READ_SLICE: i64 = 64 * 1024
 
+/// Answers file downloads and uploads on threads of their own. A process answers every other
+/// request on one thread, so a 10 MB file read in 160 queries, or written in one, held up everything
+/// else it was answering. An upload runs the same transaction as any other change.
+pub layer FileRequests(pool: sql.pg.Pool): http.WorkerHandler
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let pattern: str = (req.route_pattern() ?? "").to_owned()
+        let res = try {
+            provide { sql.pg.Pooled(pool) } {
+                if req.method() == .Post { change(req, pattern)? } else { serve_media(req.param(0) ?? "")? }
+            }
+        } catch {
+            // As in [[Cms]]'s `handle`.
+            Fault.Missing => failure_page(pattern, 404, "Not found", "It may have been deleted."),
+            Fault.Bad { message } => failure_page(pattern, 400, "That did not work", message),
+            Fault.Forbidden { message } => failure_page(pattern, 403, "You cannot do this", message),
+            Fault.Conflict { message } => failure_page(pattern, 409, "That did not work", message),
+            err => {
+                std.sys.Stdio.eprintln("error: ${req.method()} $pattern: ${std.text.show(err)}")
+                failure_page(pattern, 503, "Something went wrong", "The database did not answer. Try again in a moment.")
+            }
+        }
+        .Reply(res)
+    }
+}
+
 /// `GET /media/{id}` and `/media/{id}/{filename}`. Files never change, so browsers keep them.
 pub fn serve_media(id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some(file) = sql"SELECT m.content_type, m.filename, length(b.bytes)::bigint AS size FROM media m JOIN media_bytes b ON b.media_id = m.id WHERE m.id = $id".query_opt<FileRow>()? else {

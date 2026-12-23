@@ -10,11 +10,14 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, std.sys.Clock, std.sys.R
     let kept: std.sync.Mutex<Answers> = no_answers()?
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        for i in 0..PATHS.len() { b.add(.Get, PATHS[i], i.to_u32())? }
+        for i in 0..PATHS.len() {
+            // Files are read and written on threads of their own; see [[FileRequests]].
+            if PATHS[i].starts_with("/media/") { b.add_with_plan(.Get, PATHS[i], i.to_u32(), .Worker {})? } else { b.add(.Get, PATHS[i], i.to_u32())? }
+        }
         let id: u32 = 100
         for path in ADMIN_PATHS {
             b.add(.Get, path, id)?
-            b.add(.Post, path, id + 1)?
+            if path == "/admin/media" { b.add_with_plan(.Post, path, id + 1, .Worker {})? } else { b.add(.Post, path, id + 1)? }
             id += 2
         }
     }

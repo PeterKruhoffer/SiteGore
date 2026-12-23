@@ -45,6 +45,8 @@ A runtime error in Blood (exit code 101) ends the process it happens in. So the 
 
 Only worker 0 publishes and unpublishes on schedule and sends webhooks, so they happen once. Each worker keeps its own copy of the headless API's answers and sees a change in PostgreSQL within 2 ms. A worker uses about 6 MB of memory when idle and up to 4 database connections, and worker 0 up to 4 more for its background work. On `SIGTERM` the CMS asks every worker to finish the requests it holds and waits up to 10 seconds.
 
+Each worker answers requests on one thread, and stores and reads media files on two more, so a 10 MB upload or download does not hold up the requests it answers meanwhile. Writing a 10 MB file to PostgreSQL takes about 150 ms, and reading one about 50 ms; on the request thread, every other request on that worker waited that long. The file threads share the worker's 4 database connections. Handing requests to them uses Blood's slightly slower server loop, which costs about 2% of cached read throughput at 4 workers.
+
 More workers than CPU cores gain nothing. Set `SITEGORE_WORKERS=1` on a machine with one core.
 
 ## Deploy to Railway

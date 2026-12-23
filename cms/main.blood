@@ -91,27 +91,47 @@ priv fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random } fai
 
 /// Serves as worker `n`. Every worker listens on the same port (SO_REUSEPORT), and the kernel
 /// hands each new connection to one of them. Worker 0 also does the background work, so that it
-/// runs once however many workers there are.
-priv fn serve(config: Config, n: u64) -> () needs {
+/// runs once however many workers there are. Files are read on threads of their own, so that one
+/// download does not hold up the requests this worker answers meanwhile; see [[FileRequests]].
+priv fn serve(config: Config, n: u64, pool: sql.pg.Pool) -> () needs {
     http.App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
     http.Client, std.tasks.Tasks
-} fails { std.sys.IoError, http.RouteConflict } {
-    let listener = http.listen_reuseport_on(http.ANY_ADDR, config.port)?
-    defer { std.sys.Net.close(move listener) ?? () }
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
+    let files = http.WorkerPool.new(http.WorkerConfig {
+        workers: std.num.min<u64>(FILE_THREADS, http.WorkerPool.max_workers()),
+        offload: http.OffloadOptions { max_in_flight: FILES_WAITING },
+    })?
+    defer files.release()
+    let server_config = http.ServerConfig { addr: http.ANY_ADDR, port: config.port, config: http.Config { max_body: MAX_UPLOAD + 1024 } }
+    let (server, handle) = http.BoundServer.from_listener(http.listen_reuseport_on(http.ANY_ADDR, config.port)?, .Tcp { addr: http.ANY_ADDR, port: config.port }, server_config)
+    handle.release()
     std.sys.Stdio.eprintln("SiteGore worker $n listens on port ${config.port}")
-    let options = http.ServeOptions {
-        config: http.Config { max_body: MAX_UPLOAD + 1024 },
-    }
     let url = config.database_url.clone()
-    if n > 0 { return http.serve_on_signals(listener, signals, options, { _ => .Continue })? }
-    scope {
-        let work = fork { background(url) }
-        defer std.tasks.Task.cancel(move work)
-        http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+    provide { http.SseHub.None, FileRequests(pool) } {
+        scope {
+            let readers = fork { files.run() }
+            // The file threads finish what they hold, then stop, however the server ends.
+            defer { files.close(); readers.join_ok() }
+            provide { http.WorkerLane.FromPool(files), http.Exchange.FromApp, http.Ticker.None, http.PipeLane.None } {
+                if n > 0 { server.run_on_signals(signals)? } else {
+                    scope {
+                        let work = fork { background(url) }
+                        defer std.tasks.Task.cancel(move work)
+                        server.run_on_signals(signals)?
+                    }
+                }
+            }
+        }
     }
 }
+
+/// Threads per worker that read files, fewer on a host with fewer cores. Each holds a database
+/// connection while it reads.
+priv const FILE_THREADS: u64 = 2
+/// File requests one worker takes at once, waiting ones included. More get `503` and `Retry-After`.
+priv const FILES_WAITING: u64 = 256
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
@@ -131,7 +151,7 @@ pub fn main() -> u8 {
                 defer pool.close()
                 provide { sql.pg.Pooled(pool), Cms(assets) } {
                     if worker is .Some(n) {
-                        serve(config, n)?
+                        serve(config, n, pool)?
                         ""
                     } else {
                         prepare(config)?
