@@ -64,9 +64,11 @@ Create both domains before the first deploy: the CMS's preview address and the s
 
 **The project needs a Railway environment created after 2025-10-16.** SiteGore's PostgreSQL and HTTP libraries dial and listen on IPv4 only. In newer environments `*.railway.internal` resolves to IPv4 and IPv6; in older ones it resolves to IPv6 only, and the CMS then fails with "host resolved only to IPv6 addresses". A new project gets a new environment.
 
-**Request headers stay under the CMS's limits, with less room than Railway allows.** The CMS accepts at most 32 header lines and 8 KiB of request head; one more line gets `431`. Railway's edge accepts up to 32 KB of headers and adds six of its own: `X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Railway-Edge`, `X-Request-Start` and `X-Railway-Request-Id`. Chromium sends 20 header lines with an admin form post, so a request reaches the CMS with about 26. Turning on Railway tracing, a CDN in front, or large cookies on a shared domain can push a request over.
+**Request headers stay under the CMS's limits, with less room than Railway allows.** The CMS accepts at most 32 header lines and 8 KiB of request head; one more line gets `431`. Railway's edge accepts up to 32 KB of headers and adds eight lines of its own, two more than the six its documentation names (`X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Railway-Edge`, `X-Request-Start` and `X-Railway-Request-Id`): through the edge, a client can send 24 header lines including `Host`, and the 25th gets `431`. Chromium sends 20 header lines with an admin form post, so a request reaches the CMS with about 27. Turning on Railway tracing, a CDN in front, or large cookies on a shared domain can push a request over.
 
-**The image builds for any x86-64 CPU.** Railway does not document the CPU models of its build and run machines, and a deploy may move between hosts. See [What the image is](#what-the-image-is).
+**The image builds for any x86-64 CPU.** Railway does not document the CPU models of its build and run machines, and a deploy may move between hosts. Its builders do run the AVX2 compiler. See [What the image is](#what-the-image-is).
+
+**Railway's health check tries IPv6 first.** The CMS listens on IPv4 only, so the deploy log shows a refused connection to an `fd12:` address before the check passes. It passes once the CMS is listening; ignore that first line.
 
 ## Develop in an Amp orb
 
