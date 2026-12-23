@@ -122,13 +122,6 @@ test "an agent writes Markdown into a rich-text field and the page stores a docu
     }
 }
 
-test "Markdown keeps letters outside ASCII, inside and beside its marks" {
-    let bold = "{\"type\":\"bold\"}"
-    let link = "{\"type\":\"link\",\"attrs\":{\"href\":\"/fløde\"}}"
-    assert markdown_to_rich("Rød **grød** 😀 [fløde](/fløde)", all_features())
-        == rt_doc(rt_para(std.text.join([rt_text("Rød "), rt_marked("grød", bold), rt_text(" 😀 "), rt_marked("fløde", link)], ",")))
-}
-
 test "a rich-text field can switch formats off, and the form, the check and Markdown all keep to it" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
@@ -162,10 +155,10 @@ test "a rich-text field can switch formats off, and the form, the check and Mark
 
             // The server refuses a document with a format the field leaves out.
             let item = create_item(boss(), "quote", "One")?
-            let heading = rt_doc("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("Hi")}]}")
+            let heading = rt_doc("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("Hæ 😀")}]}")
             item.fields = std.json.Value.parse("{\"text\":${std.json.Value.Str(heading.clone()).encode()}}")?
             assert try { let _ = save_item(boss(), item.clone())?; false } catch { Fault.Bad { message } => message.contains("does not allow headings"), _ => ? }
-            item.fields = std.json.Value.parse("{\"text\":${std.json.Value.Str(rt_doc(rt_para(rt_marked("i", "{\"type\":\"italic\"}")))).encode()}}")?
+            item.fields = std.json.Value.parse("{\"text\":${std.json.Value.Str(rt_doc(rt_para(rt_marked("ø", "{\"type\":\"italic\"}")))).encode()}}")?
             assert try { let _ = save_item(boss(), item.clone())?; false } catch { Fault.Bad { message } => message.contains("italic"), _ => ? }
             // A field without a setting keeps every format.
             let free = create_item(boss(), "note", "Two")?
@@ -173,10 +166,13 @@ test "a rich-text field can switch formats off, and the form, the check and Mark
             let _ = save_item(boss(), free)?
 
             // Markdown keeps what the field allows and turns the rest into plain text.
-            item.fields = std.json.Value.parse("{\"text\":{\"markdown\":\"## Hi\\n\\n**b** *i* [l](/x)\"}}")?
+            item.fields = std.json.Value.parse("{\"text\":{\"markdown\":\"## Hæ 😀\\n\\n**bø** *å😀* [læ](/x) ~~ø~~\"}}")?
             let saved = save_item(boss(), item)?
-            assert text_of(saved.fields, "text") == rt_doc(std.text.join([rt_para(rt_text("Hi")),
-                rt_para(std.text.join([rt_marked("b", "{\"type\":\"bold\"}"), rt_text(" i "), rt_marked("l", "{\"type\":\"link\",\"attrs\":{\"href\":\"/x\"}}")], ","))], ","))
+            assert text_of(saved.fields, "text") == rt_doc(std.text.join([rt_para(rt_text("Hæ 😀")),
+                rt_para(std.text.join([rt_marked("bø", "{\"type\":\"bold\"}"), rt_text(" å😀 "), rt_marked("læ", "{\"type\":\"link\",\"attrs\":{\"href\":\"/x\"}}"), rt_text(" ø")], ","))], ","))
+            // Pasted HTML in the same field: Danish letters and an emoji survive, formats not allowed do not.
+            assert html_to_rich("<h2>Blåbær</h2><p><em>søde</em> <b>æbler</b> 🍎</p>", rich_features(quote.fields[0]))
+                == rt_doc(std.text.join([rt_para(rt_text("Blåbær")), rt_para(std.text.join([rt_text("søde "), rt_marked("æbler", "{\"type\":\"bold\"}"), rt_text(" 🍎")], ","))], ","))
 
             // The editor offers only the allowed tools.
             let page = get(v, "/admin/items/${saved.id}").body_text()?
@@ -184,4 +180,11 @@ test "a rich-text field can switch formats off, and the form, the check and Mark
             assert !page.contains("data-cmd=\"italic\"") && !page.contains("data-block") && !page.contains("insertUnorderedList")
         }
     }
+}
+
+test "Markdown keeps letters outside ASCII, inside and beside its marks" {
+    let bold = "{\"type\":\"bold\"}"
+    let link = "{\"type\":\"link\",\"attrs\":{\"href\":\"/fløde\"}}"
+    assert markdown_to_rich("Rød **grød** 😀 [fløde](/fløde)", all_features())
+        == rt_doc(rt_para(std.text.join([rt_text("Rød "), rt_marked("grød", bold), rt_text(" 😀 "), rt_marked("fløde", link)], ",")))
 }
