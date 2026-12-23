@@ -40,6 +40,8 @@ export default defineRailway((ctx) => {
       SITEGORE_URL: "http://${{sitegore.RAILWAY_PRIVATE_DOMAIN}}:8080",
       SITEGORE_PUBLIC_URL: "https://${{sitegore.RAILWAY_PUBLIC_DOMAIN}}",
       SITEGORE_API_KEY: cms.env.SITEGORE_API_KEY,
+      // For canonical links.
+      SITE_URL: "https://${{RAILWAY_PUBLIC_DOMAIN}}",
     },
   });
 

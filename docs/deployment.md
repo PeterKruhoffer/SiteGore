@@ -56,7 +56,7 @@ railway up --service sitegore --ci
 railway up --service site --ci
 ```
 
-Create both domains before the first deploy: the CMS's preview address and the site's media links use them. `railway up` uploads this checkout, so it deploys what you have, not a branch on GitHub. The admin password and API key are generated on the first apply; read them under the `sitegore` service's Variables. Sign in at the CMS domain as `admin`.
+Create both domains before the first deploy: the CMS's preview address and the site's media links use them. `railway up` uploads this checkout, so it deploys what you have, not a branch on GitHub. The admin password and API key are generated on the first apply; read them in the Railway dashboard under the `sitegore` service's Variables (`SITEGORE_ADMIN_PASSWORD`), or with `railway variables --service sitegore`. Sign in at the CMS domain as `admin`. The editor's preview loads the site's `/preview` from the site's own domain, and follows typing.
 
 ### Why the configuration looks like this
 
@@ -64,7 +64,7 @@ Create both domains before the first deploy: the CMS's preview address and the s
 
 **The project needs a Railway environment created after 2025-10-16.** SiteGore's PostgreSQL and HTTP libraries dial and listen on IPv4 only. In newer environments `*.railway.internal` resolves to IPv4 and IPv6; in older ones it resolves to IPv6 only, and the CMS then fails with "host resolved only to IPv6 addresses". A new project gets a new environment.
 
-**Request headers stay under the CMS's limits, with less room than Railway allows.** The CMS accepts at most 32 header lines and 8 KiB of request head; one more line gets `431`. Railway's edge accepts up to 32 KB of headers and adds eight lines of its own, two more than the six its documentation names (`X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Railway-Edge`, `X-Request-Start` and `X-Railway-Request-Id`): through the edge, a client can send 24 header lines including `Host`, and the 25th gets `431`. Chromium sends 20 header lines with an admin form post, so a request reaches the CMS with about 27. Turning on Railway tracing, a CDN in front, or large cookies on a shared domain can push a request over.
+**Request headers fit, with a margin of six or seven lines.** The CMS accepts at most 32 header lines and 8 KiB of request head, and one more line gets `431`. Blood 0.0.19's HTTP server has no setting to raise either limit. Railway's edge accepts up to 32 KB of headers and adds eight lines of its own, two more than the six its documentation names (`X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Railway-Edge`, `X-Request-Start` and `X-Railway-Request-Id`): a client can send 24 header lines including `Host`, and the 25th gets `431`. Measured with Chromium through Railway: the editor's autosave still saves with 7 extra headers and gets `431` with 8, and the sign-in form post still answers with 6 extra and gets `431` with 7. Turning on Railway tracing, putting a CDN in front, or adding headers in a proxy uses up that margin.
 
 **The image builds for any x86-64 CPU.** Railway does not document the CPU models of its build and run machines, and a deploy may move between hosts. Its builders do run the AVX2 compiler. See [What the image is](#what-the-image-is).
 
@@ -72,7 +72,7 @@ Create both domains before the first deploy: the CMS's preview address and the s
 
 ## Develop in an Amp orb
 
-`.agents/setup` installs Clang, lld, Blood 0.0.19 and PostgreSQL 18, creates a `sitegore` role and database (password `sitegore`), and builds both programs. It takes about half a minute on a fresh orb and under a second when everything is there. `amp orb services ensure` then runs the CMS on port 3100 and the site on port 3200, each rebuilt on start, with portals once `/health` answers. The orb's database URL is `postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable`; `sslmode=disable` again because Debian's PostgreSQL serves a self-signed certificate.
+`.agents/setup` installs Clang, lld, Blood 0.0.19 and PostgreSQL 18, creates a `sitegore` role and database (password `sitegore`), and builds both programs. It takes about half a minute on a fresh orb and under a second when everything is there. `amp orb services ensure` then runs the CMS on port 3100 and the site on port 3200, each rebuilt on start, behind `scripts/orb-gateway.mjs` on port 3000. The gateway gives both one portal address, because Amp portals cannot frame each other and the editor's preview frames the site. The orb's database URL is `postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable`; `sslmode=disable` again because Debian's PostgreSQL serves a self-signed certificate.
 
 ## Continuous integration
 
