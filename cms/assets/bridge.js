@@ -10,11 +10,16 @@
 // the form. An element marked data-sg-item="<id>" (and data-sg-item-name) shows a shared item:
 // it says so and offers to open the item.
 //
+// A component is dragged by its name in the toolbar. It can go beside any component whose region
+// takes it. To let it go into an empty region too, mark the element that holds a region's
+// components with data-sg-region="<region>".
+//
 // Messages are {sitegore: true, type, …}, and go only to and from the CMS this script came from:
 //   to the CMS    ready | scrolled {y} | select {component, field, inPage} | editing {on}
 //                 edit {component, field, value} | paste {html, text, component, field} | act {action, component}
 //                 act {action: "media", component, field} | act {action: "item", item}
-//   from the CMS  model {fields, parts, formats} | highlight {component, scroll} | scroll {y} | insert {html}
+//                 act {action: "move", component, region, before}
+//   from the CMS  model {fields, parts, regions, formats} | highlight {component, scroll} | scroll {y} | insert {html}
 (() => {
   const cms = new URL(document.currentScript.src).origin;
   if (window.parent === window) return;
@@ -22,9 +27,12 @@
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const safe = (href) => /^(https?:\/\/|mailto:|tel:|#|\/(?!\/))\S*$/i.test(href);
 
-  /** "<component> <field>" → "text" | "textarea" | "rich" | "media"; and per component {name, up, down, parent, add}. */
+  /** "<component> <field>" → "text" | "textarea" | "rich" | "media"; and per component {name, up, down, parent,
+   *  add, region, goes}, where `region` is the key of the region it is in and `goes` those that can take it. */
   let fields = {};
   let parts = {};
+  /** "<parent component or nothing> <region>" → the IDs of the components in it, in order. */
+  let regions = {};
   /** "<component> <field>" → the formats a rich-text field allows, space-separated. */
   let formats = {};
   let active = "";
@@ -39,7 +47,11 @@
     .sg-typing [data-sg-field].sg-text { cursor: text; }
     .sg-typing [data-sg-field].sg-text:hover { background: #c8102e14; }
     [data-sg-field][contenteditable] { outline: 2px dashed #c8102e; outline-offset: 4px; cursor: text; }
-    [data-sg-field][contenteditable]:empty { display: inline-block; min-width: 3em; }`;
+    [data-sg-field][contenteditable]:empty { display: inline-block; min-width: 3em; }
+    .sg-dragging, .sg-dragging * { cursor: grabbing !important; user-select: none !important; }
+    .sg-dragging [data-sg-component] { outline: none !important; }
+    .sg-dragging .sg-dragged { opacity: .35; }
+    .sg-dragging .sg-room { outline: 1px dashed #c8102e; outline-offset: 3px; min-height: 44px; }`;
   document.head.append(style);
   document.documentElement.classList.add("sg-typing");
 
@@ -57,8 +69,17 @@
     button:disabled { opacity: .35; pointer-events: none; }
     input { width: 220px; height: 26px; margin: 4px; border: 0; border-radius: 4px; padding: 0 8px; font: 13px system-ui, sans-serif; }
     input[aria-invalid="true"] { outline: 2px solid #ff9a62; }
+    .grip { cursor: grab; touch-action: none; user-select: none; }
+    .grip:hover { color: #fff; }
+    .bar.held { opacity: 0; pointer-events: none; }
+    .drop, .ghost { position: fixed; z-index: 2147483647; pointer-events: none; background: #c8102e; color: #fff; font: 600 12px/1 system-ui, sans-serif; border-radius: 3px; }
+    .drop.into { background: #c8102e26; outline: 2px solid #c8102e; }
+    .drop span { position: absolute; left: 0; top: 0; padding: 5px 8px; background: #c8102e; border-radius: 3px; white-space: nowrap; }
+    .ghost { padding: 9px 12px; background: #1c1e21; box-shadow: 0 6px 20px #0005; border-radius: 6px; }
+    .drop[hidden], .ghost[hidden] { display: none; }
   </style><div class="bar" role="toolbar" aria-label="Component" hidden></div><div class="bar" role="toolbar" aria-label="Text" hidden></div>
-    <div class="bar" role="toolbar" aria-label="Picture or shared item" hidden></div>`;
+    <div class="bar" role="toolbar" aria-label="Picture or shared item" hidden></div><div class="drop" hidden></div><div class="ghost" hidden></div>`;
+  const [dropMark, ghost] = $$(".drop, .ghost", shadow);
   const [componentBar, textBar, offerBar] = $$(".bar", shadow);
   document.body.append(host);
 
@@ -82,13 +103,17 @@
   // ---- The selected component and its tools ----
 
   const showComponentBar = () => {
+    if (drag) return;
     const part = parts[active];
     // While text is typed, the text's own tools are enough; the component's would cover the words.
     componentBar.hidden = !part || !!editing;
     if (componentBar.hidden) return;
     const act = (action) => () => { stopText(); send({ type: "act", action, component: active }); };
     const name = document.createElement("b");
-    name.textContent = part.name;
+    name.textContent = `⠿ ${part.name}`;
+    name.className = "grip";
+    name.title = `Drag to move ${part.name}`;
+    name.addEventListener("pointerdown", holdComponent);
     const up = button(`Move ${part.name} up`, "↑", act("up"));
     const down = button(`Move ${part.name} down`, "↓", act("down"));
     const add = button(`Add a component below ${part.name}`, "+ Add", act("add"));
@@ -115,6 +140,147 @@
     }
     showComponentBar();
   };
+
+  // ---- Dragging the selected component ----
+
+  /** The component held by its name: {id, element, x, y, moving, spot, over, since}. */
+  let drag = null;
+
+  const partOf = (element) => parts[element.dataset.sgComponent];
+  const keyOf = (region) => `${idOf(region)} ${region.dataset.sgRegion}`;
+  const isShown = (element) => !!element && element.getBoundingClientRect().height > 0 && element.checkVisibility();
+  /** The components of a region that show on the page, without the one being dragged. */
+  const shownIn = (key) => (regions[key] ?? []).filter((id) => id !== drag.id).map(find).filter(isShown);
+
+  /** The place before or after component `near`, on the side the pointer is. */
+  const beside = (near, x, y) => {
+    const key = partOf(near).region;
+    const box = near.getBoundingClientRect();
+    const across = shownIn(key).some((other) => {
+      const b = other.getBoundingClientRect();
+      return other !== near && b.top < box.bottom - 4 && b.bottom > box.top + 4 && (b.left >= box.right - 4 || b.right <= box.left + 4);
+    });
+    const after = across ? x > box.left + box.width / 2 : y > box.top + box.height / 2;
+    const order = regions[key].filter((id) => id !== drag.id);
+    const at = order.indexOf(near.dataset.sgComponent) + (after ? 1 : 0);
+    // Where it already is: nothing to show, nothing to do.
+    if (key === parts[drag.id].region && at === regions[key].indexOf(drag.id)) return null;
+    return { key, before: order[at] ?? "", near, after, across };
+  };
+
+  const nearest = (elements, x, y) => {
+    const far = (e) => { const b = e.getBoundingClientRect(); return Math.hypot(Math.max(b.left - x, 0, x - b.right), Math.max(b.top - y, 0, y - b.bottom)); };
+    return elements.reduce((best, e) => (!best || far(e) < far(best) ? e : best), null);
+  };
+
+  /** Where the dragged component would land from the pointer's place, or null for nowhere. */
+  const spotAt = (x, y) => {
+    const goes = parts[drag.id].goes;
+    const under = document.elementFromPoint(x, y);
+    const into = (key, region) => {
+      const near = nearest(shownIn(key), x, y);
+      if (near) return beside(near, x, y);
+      return key === parts[drag.id].region ? null : { key, before: "", region };
+    };
+    const chain = [];
+    for (let c = componentOf(under); c; c = componentOf(c.parentElement)) if (partOf(c)) chain.push(c);
+    if (chain.some((c) => c.dataset.sgComponent === drag.id)) return null;
+    // The top and bottom edge of a component always mean beside it, the outermost first.
+    for (const c of [...chain].reverse()) {
+      const box = c.getBoundingClientRect();
+      const edge = Math.min(16, box.height / 4);
+      if ((y < box.top + edge || y > box.bottom - edge) && goes.includes(partOf(c).region)) return beside(c, x, y);
+    }
+    const marked = $$("[data-sg-region]").filter((r) => goes.includes(keyOf(r)) && isShown(r));
+    for (const c of chain) {
+      const inside = marked.filter((r) => componentOf(r) === c);
+      const region = inside.find((r) => r.contains(under)) ?? (inside.length === 1 ? inside[0] : null);
+      if (region) return into(keyOf(region), region);
+      if (goes.includes(partOf(c).region)) return beside(c, x, y);
+    }
+    const page = marked.find((r) => !componentOf(r) && r.contains(under));
+    if (page) return into(keyOf(page), page);
+    const near = nearest(goes.filter((key) => key.startsWith(" ")).flatMap(shownIn), x, y);
+    return near && beside(near, x, y);
+  };
+
+  const showSpot = () => {
+    const { spot } = drag;
+    dropMark.hidden = !spot;
+    if (!spot) return;
+    const box = (spot.near ?? spot.region).getBoundingClientRect();
+    const edge = spot.after ? 1 : 0;
+    const [left, top, width, height] = !spot.near ? [box.left, box.top, box.width, box.height]
+      : spot.across ? [box.left + edge * box.width - 2, box.top, 4, box.height]
+      : [box.left, box.top + edge * box.height - 2, box.width, 4];
+    Object.assign(dropMark.style, { left: `${left}px`, top: `${Math.min(Math.max(top, 0), innerHeight - 4)}px`, width: `${width}px`, height: `${height}px` });
+    dropMark.classList.toggle("into", !spot.near);
+    const outer = parts[spot.key.split(" ")[0]];
+    const label = document.createElement("span");
+    label.textContent = outer ? `In ${outer.name}` : "";
+    dropMark.replaceChildren(...(outer ? [label] : []));
+  };
+
+  /** Runs on every frame of a drag: scrolls near the edges, opens what the pointer rests on, finds the spot. */
+  const follow = () => {
+    if (!drag?.moving) return;
+    const { x, y } = drag;
+    const pull = y < 60 ? y - 60 : y > innerHeight - 60 ? y - innerHeight + 60 : 0;
+    if (pull) scrollBy({ top: Math.max(-20, Math.min(20, pull / 3)), behavior: "instant" });
+    const closed = document.elementFromPoint(x, y)?.closest("details:not([open])") ?? null;
+    if (closed !== drag.over) Object.assign(drag, { over: closed, since: performance.now() });
+    if (closed && !drag.element.contains(closed) && performance.now() - drag.since > 500) closed.open = true;
+    drag.spot = spotAt(x, y);
+    showSpot();
+    ghost.style.left = `${Math.min(x + 14, innerWidth - ghost.offsetWidth - 4)}px`;
+    ghost.style.top = `${Math.min(y + 14, innerHeight - ghost.offsetHeight - 4)}px`;
+    requestAnimationFrame(follow);
+  };
+
+  const holdComponent = (event) => {
+    if (event.button !== 0 || !parts[active]?.goes) return;
+    event.preventDefault();
+    window.focus(); // for Escape
+    componentBar.setPointerCapture(event.pointerId);
+    drag = { id: active, element: find(active), x: event.clientX, y: event.clientY, moving: false, spot: null, over: null, since: 0 };
+  };
+
+  const letGo = (drop) => {
+    if (!drag) return;
+    const { id, element, spot, moving } = drag;
+    drag = null;
+    dropMark.hidden = ghost.hidden = true;
+    componentBar.classList.remove("held");
+    document.documentElement.classList.remove("sg-dragging");
+    for (const e of $$(".sg-room, .sg-dragged")) e.classList.remove("sg-room", "sg-dragged");
+    if (drop && moving && spot) {
+      // Shown at once where the page allows it; the CMS then draws the page again.
+      if (spot.near?.parentElement === element.parentElement) spot.near[spot.after ? "after" : "before"](element);
+      send({ type: "act", action: "move", component: id, region: spot.key, before: spot.before });
+    }
+    showComponentBar();
+  };
+
+  componentBar.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    if (!drag.moving && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+    Object.assign(drag, { x: event.clientX, y: event.clientY });
+    if (drag.moving) return;
+    drag.moving = true;
+    offer(null);
+    componentBar.classList.add("held");
+    document.documentElement.classList.add("sg-dragging");
+    drag.element.classList.add("sg-dragged");
+    for (const region of $$("[data-sg-region]")) region.classList.toggle("sg-room", parts[drag.id].goes.includes(keyOf(region)));
+    ghost.textContent = parts[drag.id].name;
+    ghost.hidden = false;
+    follow();
+  });
+  componentBar.addEventListener("pointerup", () => {
+    if (drag?.moving) drag.spot = spotAt(drag.x, drag.y);
+    letGo(true);
+  });
+  componentBar.addEventListener("pointercancel", () => letGo(false));
 
   // ---- A picture or a shared item, clicked ----
 
@@ -274,6 +440,7 @@
   }, true);
 
   document.addEventListener("keydown", (event) => {
+    if (drag && event.key === "Escape") { event.preventDefault(); return letGo(false); }
     if (event.composedPath().includes(host)) return;
     if (editing) {
       // Space in a summary would open or close its details instead of typing.
@@ -312,7 +479,8 @@
     if (event.origin !== cms || event.source !== window.parent || !event.data?.sitegore) return;
     const { data } = event;
     if (data.type === "model") {
-      ({ fields, parts, formats = {} } = data);
+      letGo(false);
+      ({ fields, parts, regions = {}, formats = {} } = data);
       for (const element of $$("[data-sg-field]")) element.classList.toggle("sg-text", typed(element));
       showComponentBar();
     }

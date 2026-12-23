@@ -290,6 +290,9 @@
     return component ? find(`c.${component}.${field.replaceAll("/", ".")}`) : find(`f.${field.replaceAll("/", ".")}`) ?? find(field);
   };
 
+  /** Names a region to the page: "<component it is in, if any> <region>". */
+  const regionKey = (region) => `${region.dataset.parent} ${region.dataset.region}`;
+
   /** What the page may edit in place, and what its component tools may do. */
   const pageModel = () => {
     const fields = {};
@@ -303,16 +306,20 @@
       fields[`${id} ${path.replaceAll(".", "/")}`] = kind;
       if (kind === "rich") formats[`${id} ${path.replaceAll(".", "/")}`] = $("[data-rich]", box).dataset.features;
     }
+    const regions = {};
+    for (const region of $$("#editor [data-region]")) regions[regionKey(region)] = [...$(":scope > [data-components]", region).children].map((node) => node.dataset.node);
     const parts = {};
     for (const card of $$("#editor [data-component]")) {
-      const node = card.closest("[data-node]") ?? card;
+      const node = card.closest("[data-node]");
       parts[card.dataset.component] = {
         name: $("summary b", card).textContent, up: !!node.previousElementSibling, down: !!node.nextElementSibling,
         parent: node.parentElement.closest("[data-node]")?.dataset.node ?? "",
         add: !!$(":scope > .add-menu", node.parentElement.closest("[data-region]")),
+        region: regionKey(node.parentElement.closest("[data-region]")),
+        goes: $$("#editor [data-region]").filter((region) => fits(node, region)).map(regionKey),
       };
     }
-    return { fields, parts, formats };
+    return { fields, parts, regions, formats };
   };
 
   /** HTML from the page or the clipboard as the form's rich text keeps it, with library links made relative. */
@@ -343,7 +350,7 @@
   };
 
   /** A component tool pressed on the page: the same as its button in the form. */
-  const actFromPage = async ({ action, component, field, item }) => {
+  const actFromPage = async ({ action, component, field, item, region, before }) => {
     const form = $("[data-autosave]");
     if (!form) return;
     if (action === "undo") { const undo = $("[data-undo]", form); return undo && !undo.disabled && submit(form, undo); }
@@ -351,6 +358,14 @@
     // A shared item opens beside the page, which stays as it is.
     if (action === "item") return window.open(`/admin/items/${encodeURIComponent(item)}`, "_blank");
     if (action === "media") { const box = $("[data-media]", fieldBox(component, field) ?? document.createElement("div")); return box && chooseMedia(box); }
+    if (action === "move") {
+      const unit = document.getElementById(`c-${component}`)?.closest("[data-node]");
+      const target = $$("#editor [data-region]").find((r) => regionKey(r) === region);
+      if (!unit || !target || !fits(unit, target)) return toast("It does not fit there.", true);
+      const list = $(":scope > [data-components]", target);
+      list.insertBefore(unit, [...list.children].find((node) => node.dataset.node === before) ?? null);
+      return saveMove(unit);
+    }
     if (action !== "add") {
       const button = $(`button[name="do"][value="${CSS.escape(`${action}:${component}`)}"]`, form);
       revealOpen = action === "copy";
@@ -622,25 +637,41 @@
     return n;
   }));
 
+  /** Whether `region` may hold `unit`: its type, the room left and how deep it would nest. */
+  const fits = (unit, region) => {
+    if (unit.contains(region)) return false;
+    const list = $(":scope > [data-components]", region);
+    if (list === unit.parentElement) return true;
+    if (!region.dataset.allows.split(" ").includes($("[data-component]", unit).dataset.type)) return false;
+    if (list.children.length >= Number(region.dataset.max)) return false;
+    let depth = 1;
+    for (let up = region.parentElement; up; up = up.parentElement) if (up.matches("[data-node]")) depth++;
+    return depth + levelsIn(unit) - 1 <= 5;
+  };
+
+  /** Stores where `unit` now sits in the form. */
+  const saveMove = (unit) => {
+    const region = unit.parentElement.closest("[data-region]");
+    const slot = $("[data-slot]", unit);
+    slot.value = region.dataset.region;
+    $("[data-parent-input]", unit).value = region.dataset.parent;
+    touched(slot);
+    // The outline's counts, menus and paths depend on where things sit: draw it again.
+    save().then(async () => {
+      const res = await fetch(location.pathname, { headers: { Accept: "text/html" } });
+      if (res.ok) swap(parse(await res.text()), res.url);
+    }).catch(() => {});
+  };
+
   document.addEventListener("pointerdown", (event) => {
     const grip = event.target.closest("[data-grip]");
     if (!grip || event.button !== 0) return;
     event.preventDefault();
     const card = grip.closest("[data-component]");
-    const unit = card.closest("[data-node]") ?? card;
+    const unit = card.closest("[data-node]");
     const from = unit.parentElement;
     const before = unit.nextElementSibling;
-    const tall = levelsIn(unit);
     let moved = false;
-    const fits = (region, list) => {
-      if (unit.contains(region)) return false;
-      if (list === unit.parentElement) return true;
-      if (!region.dataset.allows.split(" ").includes(card.dataset.type)) return false;
-      if (list.children.length >= Number(region.dataset.max)) return false;
-      let depth = 1;
-      for (let up = region.parentElement; up; up = up.parentElement) if (up.matches("[data-node]") && up !== unit) depth++;
-      return depth + tall - 1 <= 5;
-    };
     const move = (e) => {
       if (!moved && Math.hypot(e.clientY - event.clientY, e.clientX - event.clientX) < 5) return;
       moved = true;
@@ -655,7 +686,7 @@
       for (const r of $$(".region.target")) if (r !== region) r.classList.remove("target");
       if (!region) return;
       const list = $(":scope > [data-components]", region);
-      if (!list || !fits(region, list)) return;
+      if (!list || !fits(unit, region)) return;
       region.classList.add("target");
       const after = [...list.children].find((n) => n !== unit && e.clientY < n.getBoundingClientRect().top + ($("summary", n)?.offsetHeight ?? n.offsetHeight) / 2);
       if (after !== unit.nextElementSibling || list !== unit.parentElement) list.insertBefore(unit, after ?? null);
@@ -668,18 +699,7 @@
       document.body.classList.remove("is-dragging");
       for (const r of $$(".region.target")) r.classList.remove("target");
       if (e.type === "pointercancel") from.insertBefore(unit, before);
-      if (!moved || (unit.parentElement === from && unit.nextElementSibling === before)) return;
-      const region = unit.parentElement.closest("[data-region]");
-      const slot = $("[data-slot]", card);
-      const parent = $("[data-parent-input]", card);
-      slot.value = region.dataset.region;
-      if (parent) parent.value = region.dataset.parent ?? "";
-      touched(slot);
-      // The outline's counts, menus and paths depend on where things sit: draw it again.
-      save().then(async () => {
-        const res = await fetch(location.pathname, { headers: { Accept: "text/html" } });
-        if (res.ok) swap(parse(await res.text()), res.url);
-      }).catch(() => {});
+      if (moved && (unit.parentElement !== from || unit.nextElementSibling !== before)) saveMove(unit);
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", end);

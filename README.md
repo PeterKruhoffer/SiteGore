@@ -41,7 +41,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 
 - **Pages** in a tree of paths, with templates, regions and components. Components can hold other components, up to five levels deep. Drafts save while you type, with undo. Moving a page moves the pages below it, and old addresses can redirect.
 - **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site. One component can go offline at once without publishing the rest of the draft.
-- **Editing on the page**: the draft shows in your own site inside the editor. Click a text and type, format rich text, and move, add, duplicate, hide or remove components there. Click a picture to change it, or shared content to open it. The form beside it stays in step.
+- **Editing on the page**: the draft shows in your own site inside the editor. Click a text and type, format rich text, and add, duplicate, hide or remove components there. Drag a component by its name to move it, also into and out of other components. Click a picture to change it, or shared content to open it. The form beside it stays in step.
 - **Single sign-on**, optional, through an OpenID Connect provider such as Google Workspace, Microsoft Entra or Keycloak, for members an administrator has added. See [Sign in through a provider](docs/deployment.md#sign-in-through-a-provider).
 - **Review**: editors work under the paths they are given and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
 - **Deleted** pages and shared content can be restored for 30 days.
@@ -69,7 +69,7 @@ Every request carries `Authorization: Bearer` and an API key from **Connected si
 
 Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
 
-A site that wants editing on the page puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on the element that shows a field, and loads `/assets/bridge.js` from the CMS on its preview page only. The top of that file describes both marks, fields inside groups and empty fields.
+A site that wants editing on the page puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on the element that shows a field, and loads `/assets/bridge.js` from the CMS on its preview page only. `data-sg-region="<region>"` on the element that holds a region's components lets editors drag into it while it is empty. The top of that file describes both marks, fields inside groups and empty fields.
 
 A site can also register its component types from its own code: `PUT /api/headless/component-types/{id}` with a key that has that right.
 
