@@ -8,6 +8,11 @@ pub fn missing(marks: sitegore.kit.Marks, label: str) -> sitegore.kit.html.Html 
     sitegore.kit.html.when(marks.on, html"<span class=\"gap\">$label is empty</span>")
 }
 
+/// The gap for an empty text field, marked so that editors can type into it on the page.
+pub fn missing_field(marks: sitegore.kit.Marks, field: sitegore.kit.html.Html, label: str) -> sitegore.kit.html.Html {
+    sitegore.kit.html.when(marks.on, html"<span class=\"gap\"$field data-sg-empty>$label is empty</span>")
+}
+
 /// `title` with its last word in italics, the house style for big headings.
 priv fn headline(title: str) -> sitegore.kit.html.Html {
     let t = title.trim()
@@ -29,9 +34,9 @@ priv fn button(v: View, f: std.json.Value, class: str) -> sitegore.kit.html.Html
     let label = sitegore.kit.text(f, "button_label")
     let url = href(v, sitegore.kit.text(f, "button_url"))
     if label.len() == 0 && url.len() == 0 { return sitegore.kit.html.none() }
-    if label.len() == 0 { return missing(v.marks, "Button label") }
+    if label.len() == 0 { return missing_field(v.marks, v.marks.field("button_label"), "Button label") }
     if url.len() == 0 { return html"${missing(v.marks, "Button link")}" }
-    html"<a class=\"btn $class\" href=\"$url\"${v.marks.field("button_label")}>$label <span aria-hidden=\"true\">→</span></a>"
+    html"<a class=\"btn $class\" href=\"$url\"><span${v.marks.field("button_label")}>$label</span> <span aria-hidden=\"true\">→</span></a>"
 }
 
 priv fn rich(v: View, f: std.json.Value, name: str, class: str) -> sitegore.kit.html.Html {
@@ -80,7 +85,7 @@ priv fn hero(v: View, c: sitegore.kit.Component, is_title: bool) -> sitegore.kit
     let f = c.fields
     let m = v.marks
     let title = sitegore.kit.text(f, "title")
-    let heading = if title.trim().len() == 0 { html"<p class=\"hero__title\">${missing(m, "Title")}</p>" }
+    let heading = if title.trim().len() == 0 { html"<p class=\"hero__title\">${missing_field(m, m.field("title"), "Title")}</p>" }
         else if is_title { html"<h1 class=\"hero__title\"${m.field("title")}>${headline(title)}</h1>" }
         else { html"<h2 class=\"hero__title\"${m.field("title")}>${headline(title)}</h2>" }
     let eyebrow = sitegore.kit.text(f, "eyebrow")
@@ -105,7 +110,7 @@ priv fn hero(v: View, c: sitegore.kit.Component, is_title: bool) -> sitegore.kit
 priv fn text_block(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
     let f = c.fields
     let body = rich(v, f, "body", "prose")
-    let body_or_gap = if body.as_str().len() > 0 { body } else { missing(v.marks, "Body") }
+    let body_or_gap = if body.as_str().len() > 0 { body } else { sitegore.kit.html.when(v.marks.on, html"<div class=\"prose\"${v.marks.field("body")} data-sg-empty><p class=\"gap\">Body is empty</p></div>") }
     let picture = image(v, sitegore.kit.text(f, "image"), v.marks.field("image"), true)
     html"""
         <section class="block text wrap wrap--narrow"${v.marks.component(c.id)}>
@@ -149,7 +154,7 @@ priv fn cards(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
             .Some(l) => html"<a class=\"card__link\" href=\"${l.slug}\"${m.entry_field("cards", i, "link")}>${l.title} <span aria-hidden=\"true\">→</span></a>",
             .None => sitegore.kit.html.none(),
         }
-        let heading = if title.len() > 0 { html"<h3${m.entry_field("cards", i, "title")}>$title</h3>" } else { missing(m, "Card title") }
+        let heading = if title.len() > 0 { html"<h3${m.entry_field("cards", i, "title")}>$title</h3>" } else { html"<h3>${missing_field(m, m.entry_field("cards", i, "title"), "Card title")}</h3>" }
         out.push(html"""
             <li class="card">
               <span class="card__no" aria-hidden="true">${two_digits(i + 1)}</span>
@@ -173,7 +178,7 @@ priv fn quote(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
     let words = sitegore.kit.text(f, "quote")
     let name = sitegore.kit.text(f, "name")
     let role = sitegore.kit.text(f, "role")
-    let said = if words.len() > 0 { html"<blockquote${m.field("quote")}><p>$words</p></blockquote>" } else { missing(m, "Quote") }
+    let said = if words.len() > 0 { html"<blockquote${m.field("quote")}><p>$words</p></blockquote>" } else { html"<blockquote><p>${missing_field(m, m.field("quote"), "Quote")}</p></blockquote>" }
     let who = sitegore.kit.html.when(name.len() > 0 || role.len() > 0, html"""
         <figcaption><span class="quote__name"${m.field("name")}>$name</span>${sitegore.kit.html.when(role.len() > 0, html"<span class=\"quote__role\"${m.field("role")}>$role</span>")}</figcaption>
         """)
@@ -273,8 +278,8 @@ priv fn faq(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
         let a = sitegore.kit.text(entries[i], "answer")
         out.push(html"""
             <details class="faq__item">
-              <summary${m.entry_field("entries", i, "question")}>${if q.len() > 0 { html"$q" } else { missing(m, "Question") }}</summary>
-              <p${m.entry_field("entries", i, "answer")}>${if a.len() > 0 { html"$a" } else { missing(m, "Answer") }}</p>
+              <summary>${if q.len() > 0 { html"<span${m.entry_field("entries", i, "question")}>$q</span>" } else { missing_field(m, m.entry_field("entries", i, "question"), "Question") }}</summary>
+              <p>${if a.len() > 0 { html"<span${m.entry_field("entries", i, "answer")}>$a</span>" } else { missing_field(m, m.entry_field("entries", i, "answer"), "Answer") }}</p>
             </details>
             """)
     }
@@ -316,7 +321,7 @@ priv fn accordion_section(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Compon
     let content = inside(v, cms, c, "content")?
     html"""
         <details class="faq__item acc__item"${m.component(c.id)}>
-          <summary><span${m.field("title")}>${if title.len() > 0 { html"$title" } else { missing(m, "Title") }}</span></summary>
+          <summary>${if title.len() > 0 { html"<span${m.field("title")}>$title</span>" } else { missing_field(m, m.field("title"), "Title") }}</summary>
           <div class="acc__body"${m.region("content")}>${if content.len() > 0 { html"$content" } else { missing(m, "Content") }}</div>
         </details>
         """
@@ -332,7 +337,7 @@ priv fn stats(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
         let label = sitegore.kit.text(entries[i], "label")
         out.push(html"""
             <div class="stat">
-              <p class="stat__value"${m.entry_field("entries", i, "value")}>${if value.len() > 0 { html"$value" } else { missing(m, "Figure") }}</p>
+              <p class="stat__value">${if value.len() > 0 { html"<span${m.entry_field("entries", i, "value")}>$value</span>" } else { missing_field(m, m.entry_field("entries", i, "value"), "Figure") }}</p>
               <p class="stat__label"${m.entry_field("entries", i, "label")}>$label</p>
             </div>
             """)

@@ -179,7 +179,7 @@ fn page(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs { http.C
         html"$crumbs${section(v, cms)?}"
     } else {
         let first_is_hero = match sitegore.kit.top_components(v.content.page.components).get_view(0) { .Some(c) => c.type_id == "hero", .None => false }
-        let heading = sitegore.kit.html.when(!first_is_hero, html"<header class=\"page-head wrap\"><h1>${p.title}</h1></header>")
+        let heading = sitegore.kit.html.when(!first_is_hero, html"<header class=\"page-head wrap\"><h1${v.marks.field("title")}>${p.title}</h1></header>")
         html"$crumbs$heading${components(v, cms, first_is_hero)?}"
     }
     shell(v.config, v.pages, p.slug, head, if p.slug == "/" { "home" } else { template }, body, extra, preview)
@@ -200,8 +200,8 @@ priv fn section(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs 
     let intro = sitegore.kit.text(p.fields, "intro")
     html"""
         <header class="section-head wrap">
-          <h1>${p.title}</h1>
-          ${sitegore.kit.html.when(intro.len() > 0, html"<p class=\"lede\">$intro</p>")}
+          <h1${v.marks.field("title")}>${p.title}</h1>
+          ${sitegore.kit.html.when(intro.len() > 0, html"<p class=\"lede\"${v.marks.field("intro")}>$intro</p>")}
         </header>
         ${components(v, cms, false)?}
         """
@@ -229,7 +229,7 @@ priv fn article(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs 
         .None => missing(v.marks, "Category"),
     }
     let teaser = sitegore.kit.text(f, "teaser")
-    let lede = if teaser.len() > 0 { html"<p class=\"lede\">$teaser</p>" } else { missing(v.marks, "Teaser") }
+    let lede = if teaser.len() > 0 { html"<p class=\"lede\"${v.marks.field("teaser")}>$teaser</p>" } else { html"<p class=\"lede\">${missing_field(v.marks, v.marks.field("teaser"), "Teaser")}</p>" }
     let date = sitegore.kit.text(f, "date")
     let when = if date.len() > 0 { html"<time datetime=\"$date\">${long_date(date)}</time>" } else { missing(v.marks, "Date") }
     let author = refs.item_of(sitegore.kit.text(f, "author"))
@@ -257,7 +257,7 @@ priv fn article(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs 
         <article class="article">
           <header class="article__head wrap">
             <p class="article__meta">$category<span class="dot" aria-hidden="true"></span>$when<span class="dot" aria-hidden="true"></span><span>${minutes_to_read(v)} min read</span></p>
-            <h1>${if p.title.len() > 0 { p.title.clone() } else { "Untitled" }}</h1>
+            <h1${v.marks.field("title")}>${if p.title.len() > 0 { p.title.clone() } else { "Untitled" }}</h1>
             $lede
             $byline
           </header>
