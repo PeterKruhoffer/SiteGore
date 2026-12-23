@@ -1,7 +1,6 @@
 # Runs the CMS and the example site in an orb, against the database .agents/setup creates.
-# Each command builds first, so `amp orb service restart cms` picks up an edit. The CMS has no
-# SITEGORE_PREVIEW_URL here: the site needs the CMS's portal address, and Amp refuses services
-# that refer to each other's addresses.
+# Each command builds first, so `amp orb service restart cms` picks up an edit. The gateway gives
+# both one address, which the editor's preview needs in a portal; see scripts/orb-gateway.mjs.
 services:
   cms:
     command: blood build sitegore.main -o build/sitegore && exec build/sitegore
@@ -11,18 +10,23 @@ services:
       DATABASE_URL: postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable
       SITEGORE_ADMIN_PASSWORD: orb-admin-password
       SITEGORE_API_KEY: orb-development-api-key-0123456789
+      SITEGORE_PREVIEW_URL: ${services.gateway.publicURL}preview
       SITEGORE_DEMO: "true"
-    portal:
-      url: /admin
-      title: SiteGore admin
-      description: Sign in as admin with the password orb-admin-password.
   site:
     command: blood build site.main -o build/site && exec build/site
     port: 3200
     health: /health
     env:
       SITEGORE_URL: http://127.0.0.1:3100
-      SITEGORE_PUBLIC_URL: ${services.cms.publicURL}
+      SITEGORE_PUBLIC_URL: ${services.gateway.publicURL}
       SITEGORE_API_KEY: orb-development-api-key-0123456789
+  gateway:
+    command: exec node scripts/orb-gateway.mjs
+    port: 3000
     portal:
-      title: Example site
+      url: /admin
+      title: SiteGore admin
+      description: Sign in as admin with the password orb-admin-password.
+    portals:
+      - url: /
+        title: Example site
