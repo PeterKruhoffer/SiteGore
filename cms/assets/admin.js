@@ -121,7 +121,8 @@
 
   let dirty = false;
   let stuck = false; // a save was refused; typing again tries once more
-  let quietSave = false; // the latest change was typed on the page itself; typing in the form clears it
+  let fromPage = false; // a change is being copied in from typing on the page
+  let redraw = false; // something not typed on the page waits to be saved, so the preview must be drawn again
   let running = null;
   let timer;
 
@@ -139,12 +140,15 @@
     if (!form || !dirty) return Promise.resolve();
     running = (async () => {
       dirty = false;
+      const loud = redraw;
+      redraw = false;
       saveState("Saving…");
       try {
         const res = await send(form, "do", "save", "application/json");
         if (!res.ok) {
           const why = errorIn(parse(await res.text()));
           stuck = true;
+          redraw ||= loud;
           saveState("Not saved", true);
           toast(why, true);
           return;
@@ -153,10 +157,11 @@
         const saved = await res.json();
         const changed = form.elements.revision.value !== String(saved.revision);
         form.elements.revision.value = saved.revision;
-        if (changed) afterSave(form, saved);
+        if (changed) afterSave(form, saved, loud);
         saveState("Saved");
       } catch {
         dirty = true;
+        redraw ||= loud;
         saveState("No connection, trying again", true);
         timer = setTimeout(save, 5000);
         return;
@@ -174,7 +179,7 @@
     if (dirty) await save();
   };
 
-  const afterSave = (form, saved) => {
+  const afterSave = (form, saved, loud) => {
     const undo = $("[data-undo]", form);
     if (undo) undo.disabled = !saved.undo;
     const live = $(".head .chip.live, .bar .chip.live", form);
@@ -193,13 +198,14 @@
     const wrong = new Set(saved.problems.map((p) => p.at));
     for (const c of $$("[data-component]", form)) $(".dot", c).hidden = !wrong.has(c.dataset.component);
     // Text typed on the page is already there; drawing the page again would move it under the cursor.
-    if (!quietSave) reloadPreview();
+    if (loud) reloadPreview();
   };
 
   const isContent = (target) => target.closest("[data-autosave]") && !target.closest("dialog, .banner, fieldset.box, [data-add-item], .rich-tools") && target.type !== "file";
   const touched = (target) => {
     if (!isContent(target)) return;
     dirty = true;
+    if (!fromPage) redraw = true;
     saveState(stuck ? "Not saved" : "Editing…", stuck);
     clearTimeout(timer);
     timer = setTimeout(save, 700);
@@ -211,7 +217,6 @@
     if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
     if (target.matches("[data-filter]")) filter(target);
     if (target.matches(".rich-body")) writeRich(target);
-    if (event.isTrusted) quietSave = false;
     const card = target.closest("[data-component]");
     if (card && target.name === `c.${card.dataset.component}.title`) $(".excerpt", card).textContent = target.value;
     touched(target);
@@ -225,6 +230,7 @@
   // ---- The preview ----
 
   let previewY = 0;
+  let revealOpen = false; // a component added or duplicated on the page is brought into view there
   const frame = () => $("[data-preview]");
   const tell = (target, message) => target?.contentWindow?.postMessage({ sitegore: true, ...message }, new URL(target.src).origin);
 
@@ -236,7 +242,8 @@
     const next = el("iframe", { title: old.title, src: src ?? old.src, className: "next" });
     next.style.width = old.style.width;
     next.addEventListener("load", () => {
-      tell(next, { type: "scroll", y: previewY });
+      // A frame that shows a component just added has already scrolled to it.
+      if (!("reveal" in next.dataset)) tell(next, { type: "scroll", y: previewY });
       setTimeout(() => {
         if (!next.isConnected) return;
         next.dataset.preview = "";
@@ -263,14 +270,16 @@
       if (from === now) tell(from, { type: "scroll", y: previewY });
       tell(from, { type: "model", ...pageModel() });
       const open = $$("[data-component][open]").at(-1);
-      tell(from, { type: "highlight", component: open?.dataset.component ?? "", scroll: false });
+      tell(from, { type: "highlight", component: open?.dataset.component ?? "", scroll: revealOpen });
+      if (revealOpen) from.dataset.reveal = "";
+      revealOpen = false;
     }
     if (from !== now) return;
     if (type === "scrolled") previewY = event.data.y;
     if (type === "select") goTo(event.data.component, event.data.field, true, event.data.inPage);
     if (type === "edit") editFromPage(event.data);
     if (type === "paste") tell(now, { type: "insert", html: cleanHtml(event.data.html, event.data.text, allowedIn($(".rich-body", fieldBox(event.data.component, event.data.field)))) });
-    if (type === "act") actFromPage(event.data.action, event.data.component);
+    if (type === "act") actFromPage(event.data);
   });
 
   // ---- Editing on the page ----
@@ -286,7 +295,8 @@
     const fields = {};
     const formats = {};
     for (const box of $$("#editor [data-field]")) {
-      const kind = $(".rich-body", box) ? "rich" : $(":scope > textarea", box) ? "textarea" : $(":scope > input:not([type]):not([list])", box) ? "text" : "";
+      const kind = $(".rich-body", box) ? "rich" : $(":scope > textarea", box) ? "textarea" : $(":scope > input:not([type]):not([list])", box) ? "text"
+        : $('[data-media="image"]', box) ? "media" : "";
       if (!kind) continue;
       const own = /^c\.([^.]+)\.(.+)$/.exec(box.dataset.field);
       const [id, path] = own ? [own[1], own[2]] : ["", box.dataset.field.replace(/^f\./, "")];
@@ -323,22 +333,27 @@
   const editFromPage = ({ component, field, value }) => {
     const box = fieldBox(component, field);
     if (!box) return;
-    quietSave = true;
     const body = $(".rich-body", box);
     const control = body ?? $(":scope > input, :scope > textarea", box);
     if (body) body.replaceChildren(...cleanBlocks(value).map(nodeOf));
     else control.value = value;
+    fromPage = true;
     control.dispatchEvent(new Event("input", { bubbles: true }));
+    fromPage = false;
   };
 
   /** A component tool pressed on the page: the same as its button in the form. */
-  const actFromPage = async (action, component) => {
+  const actFromPage = async ({ action, component, field, item }) => {
     const form = $("[data-autosave]");
     if (!form) return;
     if (action === "undo") { const undo = $("[data-undo]", form); return undo && !undo.disabled && submit(form, undo); }
     if (action === "parent") return goTo(component);
+    // A shared item opens beside the page, which stays as it is.
+    if (action === "item") return window.open(`/admin/items/${encodeURIComponent(item)}`, "_blank");
+    if (action === "media") { const box = $("[data-media]", fieldBox(component, field) ?? document.createElement("div")); return box && chooseMedia(box); }
     if (action !== "add") {
       const button = $(`button[name="do"][value="${CSS.escape(`${action}:${component}`)}"]`, form);
+      revealOpen = action === "copy";
       return button && submit(form, button);
     }
     const node = document.getElementById(`c-${component}`)?.closest("[data-node]");
@@ -352,7 +367,9 @@
     const form2 = el("form", { method: "dialog" }, el("h2", { textContent: "Add below" }), list,
       el("div", { className: "row" }, el("button", { value: "", className: "quiet", textContent: "Cancel" })));
     const value = await modal(form2, "ask");
-    if (value) submit(form, el("button", { name: "do", value }));
+    if (!value) return;
+    revealOpen = true;
+    submit(form, el("button", { name: "do", value }));
   };
 
   // ---- Finding the place to edit ----
@@ -715,7 +732,6 @@
 
   document.addEventListener("change", async (event) => {
     const { target } = event;
-    if (event.isTrusted) quietSave = false;
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
     if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
     if (target.matches("[data-refresh]")) return submit(target.form, el("button", { name: "do", value: "refresh" }));

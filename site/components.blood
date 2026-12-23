@@ -229,7 +229,7 @@ priv fn shelf(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
         if sitegore.kit.flag(sf, "mouth_safe") { badges.push(html"<span class=\"badge\">Mouth-safe</span>") }
         if s.unpublished { badges.push(html"<span class=\"badge badge--draft\">Draft</span>") }
         out.push(html"""
-            <li class="shade" style="--swatch: ${swatch(sitegore.kit.text(sf, "swatch"))}">
+            <li class="shade" style="--swatch: ${swatch(sitegore.kit.text(sf, "swatch"))}"${m.item(s)}>
               <span class="shade__swatch" aria-hidden="true"></span>
               $number
               <h3>${s.name}</h3>
@@ -361,7 +361,7 @@ priv fn people(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
         let .Some(p) = refs.item_of(id) else { continue }
         let face = image(v, sitegore.kit.text(p.fields, "portrait"), sitegore.kit.html.none(), true)
         out.push(html"""
-            <li class="person">
+            <li class="person"${v.marks.item(p)}>
               <div class="person__face">$face</div>
               <h3>${p.name}</h3>
               <p class="person__role">${sitegore.kit.text(p.fields, "role")}</p>
