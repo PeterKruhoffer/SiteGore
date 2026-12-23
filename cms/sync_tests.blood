@@ -1,0 +1,65 @@
+/// `sitegore pull` and `push` against a scratch schema and a folder of their own.
+namespace sitegore
+
+fn description_of(id: str) -> str needs { sql.Db } fails { sql.Error, Fault } { (known()?.template(id) ?? fail Fault.Missing).description.clone() }
+
+test "a change on one side travels, deletions too, and a change on both stops both commands" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let dir = "/tmp/sitegore-sync-${random_hex(6)}"
+            defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+            assert sync_pull(dir, false, false)?
+            let standard = "$dir/templates/standard.json"
+            let pulled = std.sys.Fs.read_text(standard)?
+
+            // Two content types that accept each other arrive together, and leave together.
+            std.sys.Fs.write("$dir/item-types/person.json", std.bytes.of_str("{\"id\": \"person\", \"name\": \"Person\", \"fields\": [{\"name\": \"team\", \"label\": \"Team\", \"kind\": \"item\", \"item_types\": [\"team\"]}]}"))?
+            std.sys.Fs.write("$dir/item-types/team.json", std.bytes.of_str("{\"id\": \"team\", \"name\": \"Team\", \"fields\": [{\"name\": \"people\", \"label\": \"People\", \"kind\": \"items\", \"item_types\": [\"person\"]}]}"))?
+            assert sync_push(dir, false, false)?
+            assert known()?.item_type("team") is .Some(_)
+            // An unchanged definition gives an unchanged file.
+            assert sync_pull(dir, false, false)?
+            assert std.sys.Fs.read_text(standard)? == pulled
+
+            // Changed in the CMS only: pull copies it, and push leaves it alone.
+            let t = known()?.template("standard") ?? fail Fault.Missing
+            t.description = "From the CMS"
+            save_template(boss(), t)?
+            assert sync_push(dir, false, false)?
+            assert description_of("standard")? == "From the CMS"
+            assert sync_pull(dir, false, false)?
+            assert std.sys.Fs.read_text(standard)?.contains("From the CMS")
+
+            // Changed on both sides: neither command changes anything until one is forced.
+            let file_side = std.sys.Fs.read_text(standard)?.replace("From the CMS", "From Git")
+            std.sys.Fs.write(standard, std.bytes.of_str(file_side))?
+            let t2 = known()?.template("standard") ?? fail Fault.Missing
+            t2.description = "From the CMS again"
+            save_template(boss(), t2)?
+            assert !sync_pull(dir, false, false)?
+            assert !sync_push(dir, false, false)?
+            assert std.sys.Fs.read_text(standard)? == file_side
+            assert description_of("standard")? == "From the CMS again"
+            assert sync_push(dir, false, true)?
+            assert description_of("standard")? == "From Git"
+
+            // Deleted in the files: push deletes both, though each refers to the other.
+            std.sys.Fs.remove("$dir/item-types/person.json")?
+            std.sys.Fs.remove("$dir/item-types/team.json")?
+            assert sync_push(dir, false, false)?
+            assert known()?.item_type("person") is .None && known()?.item_type("team") is .None
+
+            // A template still in use is not deleted, and nothing else in that push happens.
+            std.sys.Fs.write("$dir/item-types/extra.json", std.bytes.of_str("{\"id\": \"extra\", \"name\": \"Extra\", \"fields\": [{\"name\": \"x\", \"label\": \"X\", \"kind\": \"text\"}]}"))?
+            std.sys.Fs.remove(standard)?
+            assert !sync_push(dir, false, false)?
+            assert description_of("standard")? == "From Git"
+            assert known()?.item_type("extra") is .None
+        }
+    }
+}
