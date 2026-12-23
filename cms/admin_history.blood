@@ -2,8 +2,8 @@
 namespace sitegore
 
 priv fn event_name(event: str) -> str {
-    let known: [(str, str); 9] = [
-        ("published", "Published"), ("unpublished", "Taken offline"), ("scheduled", "Scheduled"), ("schedule_cancelled", "Schedule cancelled"),
+    let known: [(str, str); 10] = [
+        ("component_unpublished", "Component taken offline"), ("published", "Published"), ("unpublished", "Taken offline"), ("scheduled", "Scheduled"), ("schedule_cancelled", "Schedule cancelled"),
         ("expiry_changed", "End date changed"), ("submitted", "Sent for review"), ("changes_requested", "Changes requested"),
         ("approved", "Approved"), ("restored", "Restored"),
     ]

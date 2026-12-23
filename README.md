@@ -39,9 +39,9 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 
 ## What it does
 
-- **Pages** in a tree of paths, with templates, regions and components. Drafts save while you type, with undo. Moving a page moves the pages below it, and old addresses can redirect.
-- **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site.
-- **Preview** of the draft in your own site, inside the editor. Clicking something in the page opens its field.
+- **Pages** in a tree of paths, with templates, regions and components. Components can hold other components, up to five levels deep. Drafts save while you type, with undo. Moving a page moves the pages below it, and old addresses can redirect.
+- **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site. One component can go offline at once without publishing the rest of the draft.
+- **Editing on the page**: the draft shows in your own site inside the editor. Click a text and type, format rich text, and move, add, duplicate, hide or remove components there. The form beside it stays in step.
 - **Review**: editors work under the paths they are given and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
 - **Deleted** pages and shared content can be restored for 30 days.
 - **History** of every published version, compared with the draft, and restored into it.
@@ -49,6 +49,8 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY='the same key' PORT=4000 bui
 - **Shared content**, such as an author or product, written once and shown on many pages.
 - **Media** in the database: images and PDFs up to 10 MB, recognised by content, not by name.
 - **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field.
+- **Agents** over MCP, with a personal token or by signing in from Claude or ChatGPT. They read content and, when allowed, write drafts and send them for review. No tool publishes, approves or deletes.
+- **Moving content** between installations as one JSON file, with a list of what would change before anything does.
 - **Webhooks**, signed and retried, when something goes live or offline.
 
 ## The headless API
@@ -66,13 +68,21 @@ Every request carries `Authorization: Bearer` and an API key from **Connected si
 
 Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
 
-A site that wants click-to-edit puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on its fields, and loads `/assets/bridge.js` from the CMS on its preview page only.
+A site that wants editing on the page puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on the element that shows a field, and loads `/assets/bridge.js` from the CMS on its preview page only. The top of that file describes both marks, fields inside groups and empty fields.
+
+A site can also register its component types from its own code: `PUT /api/headless/component-types/{id}` with a key that has that right.
+
+## Agents and scripts
+
+Paste `https://<your CMS>/mcp` into an app that supports MCP and sign-in. It opens a page where you choose **Read only** or **Read and write drafts**. For a client that takes a token instead, make one on your **Account** page and send it as `Authorization: Bearer`. An agent acts as you, within your paths.
+
+`GET /api/export` and `POST /api/import` move structure, content and media, with an administrator's token. An import reports what it would change until you add `apply=true`. **Export and import**, under Connected site, does the same in the browser and shows the commands.
 
 ## What is not Blood
 
 - **PostgreSQL** stores the data. Blood has a PostgreSQL client but no MySQL one, which BaddieCore uses.
 - **`cms/assets/admin.js`** does what only a browser can: saving while you type, rich text, dragging, uploads and the preview. The forms themselves come from Blood and post without it.
-- **`cms/assets/bridge.js`** runs in the site's preview page and reports what an editor clicks.
+- **`cms/assets/bridge.js`** runs in the site's preview page, where it lets an editor type and shows the component tools. It sends every change to the editor, which saves it.
 - **CSS**, and shell, YAML and TypeScript for installing and deploying. `scripts/orb-gateway.mjs` is a small Node proxy for Amp orbs only.
 
 ## Know before you rely on it

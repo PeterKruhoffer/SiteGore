@@ -38,7 +38,15 @@ priv fn transfer_screen(ctx: Ctx, plan: Option<Plan>) -> http.Response {
 
 fn transfer_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let b = read_bundle(f.get("file"))?
+    // Files the browser sent just before, which the import now finds already here.
+    let sent = f.all("sent")
+    let ahead = [Change { kind: "media", id: m.id.clone(), name: m.filename.clone(), change: "add" } for m in b.media if sent.contains(m.id)]
     let plan = run_import(ctx.actor, move b, f.get("do") == "apply", f.get("prune") == "on")?
+    if plan.applied && ahead.len() > 0 {
+        plan.unchanged = plan.unchanged - std.num.min(ahead.len(), plan.unchanged)
+        for c in plan.changes { ahead.push(c.clone()) }
+        plan.changes = ahead
+    }
     transfer_screen(ctx, .Some(plan))
 }
 
@@ -84,7 +92,7 @@ priv const IMPORT_SCRIPT: str = """
     status.textContent = "Reading the file…";
     file.text().then(function (text) {
       var bundle = JSON.parse(text), files = (bundle.media || []).filter(function (m) { return m.data; });
-      var i = 0;
+      var i = 0, sent = [];
       function next() {
         if (action !== "apply" || i >= files.length) return Promise.resolve();
         var m = files[i++];
@@ -93,7 +101,7 @@ priv const IMPORT_SCRIPT: str = """
         for (var k = 0; k < raw.length; k++) bytes[k] = raw.charCodeAt(k);
         var query = new URLSearchParams({ filename: m.filename, alt: m.alt || "", folder: m.folder || "" });
         return fetch("/api/import/media/" + encodeURIComponent(m.id) + "?" + query, { method: "POST", headers: { "x-csrf": csrf }, body: bytes, credentials: "same-origin" })
-          .then(function (res) { return res.ok ? next() : res.json().then(function (e) { throw new Error(m.filename + ": " + e.error); }); });
+          .then(function (res) { if (res.status === 201) sent.push(m.id); return res.ok ? next() : res.json().then(function (e) { throw new Error(m.filename + ": " + e.error); }); });
       }
       return next().then(function () {
         (bundle.media || []).forEach(function (m) { delete m.data; });
@@ -103,6 +111,7 @@ priv const IMPORT_SCRIPT: str = """
         var choice = document.createElement("input");
         choice.type = "hidden"; choice.name = "do"; choice.value = action;
         form.appendChild(choice);
+        sent.forEach(function (id) { var s = document.createElement("input"); s.type = "hidden"; s.name = "sent"; s.value = id; form.appendChild(s); });
         form.dataset.ready = "1";
         status.textContent = action === "apply" ? "Importing…" : "Checking…";
         form.submit();

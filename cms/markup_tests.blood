@@ -1,0 +1,130 @@
+/// Markdown and HTML from elsewhere, turned into rich text.
+namespace sitegore
+
+fn all_features() -> Vec<str> { [f.clone() for f in RICH_FEATURES] }
+
+fn rt_text(t: str) -> str { "{\"type\":\"text\",\"text\":\"$t\"}" }
+
+fn rt_marked(t: str, marks: str) -> str { "{\"type\":\"text\",\"text\":\"$t\",\"marks\":[$marks]}" }
+
+fn rt_doc(nodes: str) -> str { "{\"type\":\"doc\",\"content\":[$nodes]}" }
+
+fn rt_para(inner: str) -> str { "{\"type\":\"paragraph\",\"content\":[$inner]}" }
+
+test "Markdown becomes headings, lists, quotes, emphasis and links" {
+    let md = "# Title\n\nSome **bold** and *it* and snake_case_name.\nSame paragraph [site](/about).\n\n- one\n- two\n\n1. first\n\n> quoted\n> still"
+    let got = markdown_to_rich(md, all_features())
+    let expected = rt_doc(std.text.join([
+        "{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("Title")}]}",
+        rt_para(std.text.join([rt_text("Some "), rt_marked("bold", "{\"type\":\"bold\"}"), rt_text(" and "), rt_marked("it", "{\"type\":\"italic\"}"),
+            rt_text(" and snake_case_name. Same paragraph "), rt_marked("site", "{\"type\":\"link\",\"attrs\":{\"href\":\"/about\"}}"), rt_text(".")], ",")),
+        "{\"type\":\"bulletList\",\"content\":[{\"type\":\"listItem\",\"content\":[${rt_para(rt_text("one"))}]},{\"type\":\"listItem\",\"content\":[${rt_para(rt_text("two"))}]}]}",
+        "{\"type\":\"orderedList\",\"content\":[{\"type\":\"listItem\",\"content\":[${rt_para(rt_text("first"))}]}]}",
+        "{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("quoted still"))}]}",
+    ], ","))
+    assert got == expected
+    assert rich_problem(got) is .None
+}
+
+test "Markdown that is not closed stays text, and unsafe links lose the link but keep the words" {
+    assert markdown_to_rich("**not closed and [x](javascript:alert(1)) \\*literal\\*", all_features())
+        == rt_doc(rt_para(rt_text("**not closed and x *literal*")))
+    assert markdown_to_rich("   \n\n", all_features()) == ""
+}
+
+test "HTML keeps what rich text can hold and drops scripts, styles and attributes" {
+    let html = "<h1 class=x>Hi &amp; bye</h1><script>alert('x')</script><style>p{}</style><p onclick=\"evil()\">A <b>bold <i>both</i></b><br>next <a href=\"javascript:alert(1)\">bad</a> <a href='/ok'>good</a></p><ul><li>one</li><li><p>two</p></li></ul><!-- note --><blockquote>q</blockquote>"
+    let got = html_to_rich(html, all_features())
+    let expected = rt_doc(std.text.join([
+        "{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("Hi & bye")}]}",
+        rt_para(std.text.join([rt_text("A "), rt_marked("bold ", "{\"type\":\"bold\"}"), rt_marked("both", "{\"type\":\"bold\"},{\"type\":\"italic\"}"),
+            "{\"type\":\"hardBreak\"}", rt_text("next bad "), rt_marked("good", "{\"type\":\"link\",\"attrs\":{\"href\":\"/ok\"}}")], ",")),
+        "{\"type\":\"bulletList\",\"content\":[{\"type\":\"listItem\",\"content\":[${rt_para(rt_text("one"))}]},{\"type\":\"listItem\",\"content\":[${rt_para(rt_text("two"))}]}]}",
+        "{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("q"))}]}",
+    ], ","))
+    assert got == expected
+    assert !got.contains("alert") && !got.contains("evil") && !got.contains("note")
+    // Escaped markup stays words, and an unclosed tag is text.
+    assert html_to_rich("&lt;script&gt; 1 < 2", all_features()) == rt_doc(rt_para(rt_text("<script> 1 < 2")))
+}
+
+test "formats a field leaves out come through as plain text" {
+    let few: Vec<str> = ["bold"]
+    assert markdown_to_rich("## Head\n\n- item\n\n*it* **b** [l](/x)", few)
+        == rt_doc(std.text.join([rt_para(rt_text("Head")), rt_para(rt_text("item")),
+            rt_para(std.text.join([rt_text("it "), rt_marked("b", "{\"type\":\"bold\"}"), rt_text(" l")], ","))], ","))
+}
+
+test "headings keep a # inside a word, escapes and entities stay what they say, and a quote holds paragraphs" {
+    assert markdown_to_rich("# C#", all_features()) == rt_doc("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("C#")}]}")
+    assert markdown_to_rich("# Title ##", all_features()) == rt_doc("{\"type\":\"heading\",\"attrs\":{\"level\":2},\"content\":[${rt_text("Title")}]}")
+    assert markdown_to_rich("\\*a* b", all_features()) == rt_doc(rt_para(rt_text("*a* b")))
+    assert markdown_to_rich("one\\\ntwo", all_features()) == rt_doc(rt_para("${rt_text("one")},{\"type\":\"hardBreak\"},${rt_text("two")}"))
+    assert html_to_rich("S&oslash;ren &mdash; 5&euro; bl&aring;b&aelig;r &AElig;&Oslash;&Aring; &hellip;", all_features()) == rt_doc(rt_para(rt_text("Søren — 5€ blåbær ÆØÅ …")))
+    let two = "{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("a"))},${rt_para(rt_text("b"))}]}"
+    assert markdown_to_rich("> a\n>\n> b", all_features()) == rt_doc(two)
+    assert html_to_rich("<blockquote><p>a</p><p>b</p></blockquote>", all_features()) == rt_doc(two)
+    // Two quotes apart stay two quotes.
+    assert markdown_to_rich("> a\n\n> b", all_features()) == rt_doc("{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("a"))}]},{\"type\":\"blockquote\",\"content\":[${rt_para(rt_text("b"))}]}")
+}
+
+fn repeated(piece: str, bytes: u64) -> str {
+    let out = ""
+    while out.len() < bytes { out.push(piece) }
+    out
+}
+
+test "hostile input of 320 KB converts in time that grows with its length" {
+    provide { std.sys.Host } {
+        // Each took seconds, or all memory, when the work grew with the square of the length.
+        let html: [str; 7] = ["<b>x", "<a ", "<'>'", "&", "<script>", "<!--", "<a href=\"/x\"><b>x"]
+        let md: [str; 6] = ["[", "[a](", "`", "**", "*a _b ~~c [d", "\\*"]
+        for piece in html {
+            let at = std.sys.Clock.now()
+            let _ = html_to_rich(repeated(piece, 320 * 1024), all_features())
+            let ms = (std.sys.Clock.now() - at) / 1_000_000
+            assert ms < 1500
+        }
+        for piece in md {
+            let at = std.sys.Clock.now()
+            let _ = markdown_to_rich(repeated(piece, 320 * 1024), all_features())
+            let ms = (std.sys.Clock.now() - at) / 1_000_000
+            assert ms < 1500
+        }
+    }
+}
+
+test "an agent writes Markdown into a rich-text field and the page stores a document" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                let token = create_agent_token(boss(), "Claude", true, 30)?
+                let home = sql"SELECT doc FROM pages WHERE slug = '/'".scalar<str>()?
+                let page = from_doc<Page>(home)?
+                let .Some(c) = page.components.find({ c => known()?.component_type(c.type_id) is .Some(t) && t.fields.any({ f => f.name == "body" && f.kind == .Richtext }) }) else { assert false; return }
+                provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                    let args = "{\"page_id\":\"${page.id}\",\"revision\":${page.revision},\"component_id\":\"${c.id}\",\"fields\":{\"body\":{\"markdown\":\"Hello **there**\"}}}"
+                    let (_, failed) = tool(token, "set_fields", args)?
+                    assert !failed
+                }
+                let saved = load_page(boss(), page.id)?
+                let .Some(after) = saved.components.find({ x => x.id == c.id }) else { assert false; return }
+                assert text_of(after.fields, "body") == rt_doc(rt_para(std.text.join([rt_text("Hello "), rt_marked("there", "{\"type\":\"bold\"}")], ",")))
+            }
+        }
+    }
+}
+
+test "Markdown keeps letters outside ASCII, inside and beside its marks" {
+    let bold = "{\"type\":\"bold\"}"
+    let link = "{\"type\":\"link\",\"attrs\":{\"href\":\"/fløde\"}}"
+    assert markdown_to_rich("Rød **grød** 😀 [fløde](/fløde)", all_features())
+        == rt_doc(rt_para(std.text.join([rt_text("Rød "), rt_marked("grød", bold), rt_text(" 😀 "), rt_marked("fløde", link)], ",")))
+}
