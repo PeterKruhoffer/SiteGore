@@ -189,5 +189,5 @@ const LANGUAGES: str = """
     CREATE INDEX snapshots_versions ON snapshots(translation_group);
     CREATE TABLE translation_sources(
         page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, source_id TEXT NOT NULL, revision BIGINT NOT NULL,
-        digest TEXT NOT NULL);
+        doc TEXT NOT NULL);
     """

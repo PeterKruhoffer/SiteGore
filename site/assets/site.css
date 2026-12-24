@@ -386,3 +386,5 @@ a.tag:hover { background: var(--claret); color: var(--paper); }
 
 .other-language { font-size: .9rem; text-decoration: none; }
 .other-language:hover { text-decoration: underline; text-underline-offset: .25em; }
+.masthead__end { display: flex; align-items: center; gap: 1.25rem; }
+@media (max-width: 760px) { .masthead__end { margin-left: auto; gap: .5rem; } }

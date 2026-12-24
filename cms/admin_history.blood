@@ -89,9 +89,9 @@ priv fn change_rows(defs: Vec<Field>, then: std.json.Value, current: std.json.Va
 }
 
 /// A section of the comparison, or nothing when no row says anything.
-priv fn change_section(title: str, rows: Vec<kit.html.Html>) -> kit.html.Html {
+priv fn change_section(title: str, rows: Vec<kit.html.Html>, then: str = "In this version", current: str = "In the draft now") -> kit.html.Html {
     let any = rows.any({ r => r.as_str().len() > 0 })
-    kit.html.when(any, kit.html"<section class=\"diff\"><h2>$title</h2><table><thead><tr><th></th><th>In this version</th><th>In the draft now</th></tr></thead><tbody>$rows</tbody></table></section>")
+    kit.html.when(any, kit.html"<section class=\"diff\"><h2>$title</h2><table><thead><tr><th></th><th>$then</th><th>$current</th></tr></thead><tbody>$rows</tbody></table></section>")
 }
 
 fn version_screen(ctx: Ctx, title: str, section: str, back: str, revision: i64, sections: Vec<kit.html.Html>) -> http.Response {
@@ -104,27 +104,25 @@ fn version_screen(ctx: Ctx, title: str, section: str, back: str, revision: i64, 
         """)
 }
 
-fn history_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let page = load_page(ctx.actor, id)?
-    let old = history_snapshot(ctx.actor, id, entry)?
-    let ch = choices()?
-    let k = known()?
+/// What differs between two states of a page, a section per component. `old` comes with the
+/// definitions it had; `then` and `current` head the two columns.
+fn page_changes(old: Snapshot, page: Page, k: Known, ch: Choices, then: str, current: str) -> Vec<kit.html.Html> {
     let about: Vec<kit.html.Html> = [
         change_row("Title", old.page.title, page.title),
         change_row("Title in search results", old.page.seo.title, page.seo.title),
         change_row("Description", old.page.seo.description, page.seo.description),
     ]
     for r in change_rows(old.template.fields, old.page.fields, page.fields, ch) { about.push(r.clone()) }
-    let sections: Vec<kit.html.Html> = [change_section("Page", about)]
+    let sections: Vec<kit.html.Html> = [change_section("Page", about, then, current)]
     let order_then: Vec<str> = []
     let order_now: Vec<str> = []
     for c in old.page.components {
         let def = old.component_types.find({ t => t.id == c.type_id }) ?? ComponentType { id: "", name: "Component" }
-        let current = page.components.find({ n => n.id == c.id })
-        let fields = if current is .Some(n) { n.fields } else { empty_fields() }
-        let name = if current is .None { "${def.name} (no longer in the draft)" } else { def.name }
-        if current is .Some(_) { order_then.push(c.id.clone()) }
-        sections.push(change_section(name, change_rows(def.fields, c.fields, fields, ch)))
+        let match_now = page.components.find({ n => n.id == c.id })
+        let fields = if match_now is .Some(n) { n.fields } else { empty_fields() }
+        let name = if match_now is .None { "${def.name} (removed since)" } else { def.name }
+        if match_now is .Some(_) { order_then.push(c.id.clone()) }
+        sections.push(change_section(name, change_rows(def.fields, c.fields, fields, ch), then, current))
     }
     for c in page.components {
         if c.hidden { continue }
@@ -133,9 +131,16 @@ fn history_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { 
             continue
         }
         let def = k.component_type(c.type_id) ?? ComponentType { id: "", name: "Component" }
-        sections.push(change_section("${def.name} (added since)", change_rows(def.fields, empty_fields(), c.fields, ch)))
+        sections.push(change_section("${def.name} (added since)", change_rows(def.fields, empty_fields(), c.fields, ch), then, current))
     }
     if order_then != order_now { sections.push(kit.html"<p class=\"banner\">The components are in another order now, or some are hidden.</p>") }
+    sections
+}
+
+fn history_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let page = load_page(ctx.actor, id)?
+    let old = history_snapshot(ctx.actor, id, entry)?
+    let sections = page_changes(old, page, known()?, choices()?, "In this version", "In the draft now")
     version_screen(ctx, "Earlier version of ${page.title}", "/admin", "/admin/pages/$id/history", old.page.revision, sections)
 }
 

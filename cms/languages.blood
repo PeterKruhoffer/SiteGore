@@ -86,11 +86,11 @@ priv fn translation_source(actor: Actor, id: str) -> Page needs { sql.Db } fails
     from_doc<Snapshot>(live)?.page
 }
 
-/// Records that the page `id` says what `source` says now.
+/// Records that the page `id` says what `source` says now, and keeps that to compare with later.
 fn note_source(id: str, source: Page) -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql"""
-        INSERT INTO translation_sources(page_id, source_id, revision, digest) VALUES($id, ${source.id}, ${source.revision}, ${content_digest(source)})
-        ON CONFLICT (page_id) DO UPDATE SET source_id = excluded.source_id, revision = excluded.revision, digest = excluded.digest
+        INSERT INTO translation_sources(page_id, source_id, revision, doc) VALUES($id, ${source.id}, ${source.revision}, ${std.json.encode<Page>(source)})
+        ON CONFLICT (page_id) DO UPDATE SET source_id = excluded.source_id, revision = excluded.revision, doc = excluded.doc
         """.exec()?
 }
 
@@ -199,17 +199,17 @@ pub fn mark_translated(actor: Actor, id: str) -> () needs { sql.Db } fails { sql
 }
 
 @derive(sql.Row)
-struct SourceRow { page_id: str, digest: str, doc: str }
+struct SourceRow { page_id: str, before: str, doc: str }
 
 /// The IDs of the translations whose source was published with other content since they were made or
 /// last marked up to date. Only sources published since are read.
 pub fn outdated_translations() -> Set<str> needs { sql.Db } fails { sql.Error, Fault } {
     let out: Set<str> = Set.new<str>()
     for row in sql"""
-        SELECT t.page_id, t.digest, s.doc FROM translation_sources t JOIN snapshots s ON s.page_id = t.source_id WHERE s.revision > t.revision
+        SELECT t.page_id, t.doc AS before, s.doc FROM translation_sources t JOIN snapshots s ON s.page_id = t.source_id WHERE s.revision > t.revision
         """.query_as<SourceRow>()?
     {
-        if content_digest(from_doc<Snapshot>(row.doc)?.page) != row.digest { let _ = out.insert(row.page_id.clone()) }
+        if content_digest(from_doc<Snapshot>(row.doc)?.page) != content_digest(from_doc<Page>(row.before)?) { let _ = out.insert(row.page_id.clone()) }
     }
     out
 }

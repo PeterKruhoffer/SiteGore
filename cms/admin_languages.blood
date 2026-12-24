@@ -39,17 +39,29 @@ fn outdated_banner(ctx: Ctx, page: Page) -> kit.html.Html needs { sql.Db } fails
     if ctx.languages.len() < 2 || !outdated_translations()?.contains(page.id) { return kit.html.none() }
     let source = sql"SELECT source_id FROM translation_sources WHERE page_id = ${page.id}".scalar<str>()?
     let from = from_doc<Page>(sql"SELECT doc FROM pages WHERE id = $source".scalar<str>()?)?
-    // The last version published before the translation was in step, compared with the page now.
-    let entry = sql"""
-        SELECT h.id FROM history h JOIN translation_sources t ON t.source_id = h.page_id
-        WHERE t.page_id = ${page.id} AND h.doc IS NOT NULL AND h.revision <= t.revision ORDER BY h.id DESC LIMIT 1
-        """.scalar_opt<i64>()?
-    let to = match entry { .Some(e) => "/admin/pages/$source/history/$e", .None => "/admin/pages/$source/history" }
-    let look = kit.html.when(ctx.actor.can_edit(from.slug), kit.html"<a class=\"button quiet\" href=\"$to\">See what changed</a>")
     kit.html"""
         <div class="banner warn"><p>The ${language_name(ctx, from.language)} version was published with changes after this one was translated.</p>
-        <div class="row">$look<button name="do" value="translated">Mark as up to date</button></div></div>
+        <div class="row"><a class="button quiet" href="/admin/pages/${page.id}/changes">See what changed</a><button name="do" value="translated">Mark as up to date</button></div></div>
         """
+}
+
+/// What changed in the page that page `id` was translated from: as it was then, and as it is live.
+/// Whoever may edit the translation may read this, because sites show it.
+fn source_changes_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let page = load_page(ctx.actor, id)?
+    let .Some(before) = sql"SELECT doc FROM translation_sources WHERE page_id = $id".scalar_opt<str>()? else { fail .Missing }
+    let .Some(doc) = sql"SELECT s.doc FROM snapshots s JOIN translation_sources t ON t.source_id = s.page_id WHERE t.page_id = $id".scalar_opt<str>()? else { fail .Missing }
+    let live = from_doc<Snapshot>(doc)?.page
+    let old = from_doc<Page>(before)?
+    old.components = visible_components(old.components)
+    let k = known()?
+    let then = Snapshot { page: old, template: k.template(old.template_id) ?? Template { id: "", name: "" }, component_types: k.component_types.clone() }
+    let sections = page_changes(then, live, k, choices()?, "When it was translated", "Live now")
+    let same = kit.html.when(!sections.any({ s => s.as_str().len() > 0 }), kit.html"<p class=\"empty\">No text has changed.</p>")
+    screen(ctx, "Changes in ${live.title}", "/admin/translations", false, kit.html"""
+        <header class="head"><a class="back" href="/admin/pages/$id" aria-label="Back to ${page.title}">${icon("back")}</a><h1>Changes in the ${language_name(ctx, live.language)} version</h1>
+        <form method="post" action="/admin/pages/$id">${token(ctx)}<input type="hidden" name="revision" value="${page.revision}"><button name="do" value="translated">Mark ${page.title} as up to date</button></form></header>$same$sections
+        """)
 }
 
 fn translate_screen(ctx: Ctx, id: str, code: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
