@@ -226,3 +226,25 @@ test "a long page list folds, opens around a page and finds words in any order" 
         }
     }
 }
+
+test "every screen of the admin opens on a small site" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            save_item_type(boss(), ItemType { id: "author", name: "Author", fields: [Field { name: "role", label: "Role", kind: .Text }] })?
+            let ana = create_item(boss(), "author", "Ana")?
+            publish_item(boss(), ana.id, 1)?
+            let v = visit("admin")?
+            for path in [
+                "/admin", "/admin?q=home", "/admin/pages/new", "/admin/pages/home", "/admin/pages/home/history", "/admin/pages/home/together", "/admin/pages/home/delete",
+                "/admin/items", "/admin/items/${ana.id}", "/admin/media", "/admin/media-picker?kind=file", "/admin/pick?kind=page", "/admin/pick?kind=path&q=h",
+                "/admin/reviews", "/admin/structure", "/admin/structure/template/standard", "/admin/structure/component/hero", "/admin/structure/item/author",
+                "/admin/members", "/admin/members/eddie", "/admin/connect", "/admin/account", "/admin/transfer", "/admin/find?q=ana", "/admin/trash",
+            ] { assert get(v, path).status == 200 }
+        }
+    }
+}

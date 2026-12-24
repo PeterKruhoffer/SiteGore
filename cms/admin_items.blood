@@ -46,8 +46,10 @@ fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.
     let problems = [kit.html"<li>${p.message}</li>" for p in check_item(item, def, k)]
     let on = pages_showing(id)?
     let shown = [kit.html"<li><a href=\"/admin/pages/${p.id}\">${p.title}</a> <span class=\"path\">${p.slug}</span></li>" for p in on.slice(0, std.num.min(on.len(), SHOWN_ON))]
+    // Arguments are worked out before the call, and a number below zero stops the process.
+    let more = if on.len() > SHOWN_ON { kit.html"<p class=\"hint\">and ${on.len() - SHOWN_ON} more live pages.</p>" } else { kit.html.none() }
     let users = if on.len() == 0 { kit.html"<p class=\"hint\">No live page shows it.</p>" }
-        else { kit.html"<ul>$shown</ul>${kit.html.when(on.len() > SHOWN_ON, kit.html"<p class=\"hint\">and ${on.len() - SHOWN_ON} more live pages.</p>")}" }
+        else { kit.html"<ul>$shown</ul>$more" }
     let publish = if ctx.actor.can_publish() { kit.html"<button name=\"do\" value=\"publish\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Publish</button>" }
         else { kit.html"<button name=\"do\" value=\"submit\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Send for review</button>" }
     let review = item_review_of(id)?
