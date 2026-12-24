@@ -65,7 +65,7 @@ pub fn parse_parts(raw: str) -> Vec<str> fails { Fault } {
 }
 
 /// Everything in `parts`. With `under`, content is the pages at and below that path and the
-/// items and media they reach; without it, every page, item and file. Revisions stay behind,
+/// items and media they reach, with the pictures of the structure's icons; without it, every page, item and file. Revisions stay behind,
 /// because they belong to an installation.
 pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool = true) -> Bundle needs { Files, sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
@@ -81,6 +81,11 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
         out.templates.sort_by { a, b => a.id.cmp(b.id) }
     }
     let refs = Refs {}
+    if parts.contains("structure") {
+        for t in k.item_types { collect_icon_media(t.fields, mut refs) }
+        for t in k.component_types { collect_icon_media(t.fields, mut refs) }
+        for t in k.templates { collect_icon_media(t.fields, mut refs) }
+    }
     let pages: Vec<Page> = []
     for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?

@@ -35,6 +35,34 @@ test("hostile links and HTML stay harmless", () => {
   assert.ok(richTextHtml(deep).length < 1000);
 });
 
+const icon = (id, ...marks) => ({ type: "icon", attrs: { id }, marks });
+
+test("icons come from the field's definition, wherever the field is", () => {
+  const icons = [
+    { id: "star", label: 'Star "gold"', src: "/icons/star.svg" }, { id: "drop", label: "Drop", src: "/media/m1/drop.png" },
+    { id: "bad", label: "Bad", src: "javascript:alert(1)" }, { id: "tel", label: "Tel", src: "tel:112" },
+  ];
+  const style = 'style="display:inline;width:1em;height:1em;object-fit:contain;vertical-align:-.15em"';
+  const value = doc(p(icon("star"), icon("drop", { type: "link", attrs: { href: "/x" } }), icon("bad"), icon("tel"), icon("gone")));
+  assert.equal(richTextHtml(value, "https://cms.example", icons),
+    `<p><img data-site-icon="star" src="/icons/star.svg" alt="Star &quot;gold&quot;" ${style}><a href="/x"><img data-site-icon="drop" src="https://cms.example/media/m1/drop.png" alt="Drop" ${style}></a></p>`);
+  assert.equal(richTextHtml(value), "<p></p>");
+
+  // The same ID is another picture in each definition, so a mix-up shows.
+  const field = (src) => ({ name: "body", label: "Body", kind: "richtext", richtext: { icons: [{ id: "star", label: "Star", src }] } });
+  const fields = { body: doc(p(icon("star"))) };
+  const page = { id: "p", fields, components: [{ id: "a", type_id: "same", region: "main", parent: null, fields: { ...fields, rows: [fields], person: "i" } }] };
+  const v = view({
+    page, template: { fields: [field("/page.svg")] }, media: [], links: [],
+    component_types: [{ id: "same", fields: [field("/component.svg"), { name: "rows", fields: [field("/row.svg")] }] }],
+    items: [{ id: "i", type_id: "same", name: "I", fields, definitions: [field("/item.svg")], media: [] }],
+  }, { publicUrl: "https://cms.example" });
+  const [c] = page.components;
+  for (const [source, src] of [[page, "/page.svg"], [c, "/component.svg"], [v.entries(c, "rows")[0], "/row.svg"], [v.items(c, "person")[0], "/item.svg"]]) {
+    assert.match(v.richText(source, "body").html, new RegExp(`src="${src}"`));
+  }
+});
+
 const content = (preview) => ({
   page: {
     id: "p", slug: "/", title: "Home", fields: { nav_title: "" },

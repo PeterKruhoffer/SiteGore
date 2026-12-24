@@ -63,7 +63,8 @@ pub fn media_url(public_url: str, m: Media) -> str {
     "$public_url/media/${m.id}/${encode(m.filename)}"
 }
 
-/// Rich text as markup, with media links pointing at the CMS.
-pub fn rich(value: str, public_url: str) -> html.Html {
-    html.Html.trusted(rich_text_html(value, public_url).into_str())
+/// Rich text as markup, with media links and icons pointing at the CMS. Pass the field's icons,
+/// from [[icons_of]].
+pub fn rich(value: str, public_url: str, icons: Vec<RichIcon> = []) -> html.Html {
+    html.Html.trusted(rich_text_html(value, public_url, icons).into_str())
 }

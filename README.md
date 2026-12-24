@@ -81,7 +81,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-ch
 - **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
 - **Shared content**, such as an author or product, written once and shown on many pages.
 - **Media** in the database, or in an S3-compatible bucket such as AWS S3, Cloudflare R2 or Railway Buckets: images and PDFs up to 10 MB, recognised by content, not by name. See [media storage](docs/deployment.md#media-storage).
-- **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field. A save made from an outdated copy is refused, so nobody overwrites a colleague. A rich-text field can limit which formats editors may use.
+- **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field. A save made from an outdated copy is refused, so nobody overwrites a colleague. A rich-text field can limit which formats editors may use, and offer [icons](#icons-inside-text) to put in the text.
 - **Agents** over MCP, with a personal token or by signing in from Claude or ChatGPT. They read content and, when allowed, write drafts and send them for review. Rich text can be sent as Markdown or HTML. No tool publishes, approves or deletes.
 - **Moving content** between installations as one JSON file, with a list of what would change before anything does.
 - **Structure in Git**: `sitegore pull` and `push` keep templates, component types and kinds of shared content as one JSON file each, from any computer through the CMS's address and a structure key, and stop when both sides changed the same one. See [Keep structure in Git](docs/structure-in-git.md).
@@ -103,6 +103,14 @@ Every request carries `Authorization: Bearer` and an API key from **Connected si
 Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
 
 A site that wants editing on the page puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on the element that shows a field, and loads `/assets/bridge.js` from the CMS on its preview page only. `data-sg-region="<region>"` on the element that holds a region's components lets editors drag into it while it is empty. The top of that file describes both marks, fields inside groups and empty fields.
+
+### Icons inside text
+
+An administrator gives a rich-text field its icons under **Structure**: a name, an ID and a picture. The picture is a file from the media library, a path on your site such as `/icons/star.svg`, or a full `https://` address. The library takes no SVG, so SVG icons live on your site or elsewhere on the web. Editors then find the icons in the toolbar, in the form and on the page. A field without icons shows no button.
+
+The text stores only the ID, as `{"type":"icon","attrs":{"id":"star"}}`, and the field's definition has the rest under `richtext.icons`, as in BaddieCore. Both kits turn it into an `img` with `data-site-icon`, as tall as the text; to change its size in your CSS, use `!important`. The JavaScript kit's `view` finds the icons itself. In Blood, pass `kit.icons_of(fields, "body")` to `kit.rich`. Answers from `/query` and `/pages` hold no template definitions, so pass the icons to `richTextHtml` yourself there. Code of your own must put the CMS's address in front of a picture under `/media/`.
+
+Agents and imports write an icon as `:star:` in Markdown and `<img data-site-icon="star">` in HTML. An icon that a draft uses cannot be removed from its field, and a picture that an icon uses cannot be deleted from the library.
 
 ### JavaScript sites
 

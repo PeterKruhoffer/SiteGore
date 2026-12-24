@@ -60,7 +60,8 @@ priv fn read_fields(f: Form, prefix: str) -> Vec<Field> {
         // The boxes are on the form only once the field was rich text; all of them means no setting.
         if kind == .Richtext && f.has("$at.formats-shown") {
             let on = [x.clone() for x in RICH_FEATURES if f.all("$at.formats").contains(x)]
-            if on.len() < RICH_FEATURES.len() { field.richtext = .Some(RichTextOptions { features: on }) }
+            let icons = read_icons(f, at)
+            if on.len() < RICH_FEATURES.len() || icons.len() > 0 { field.richtext = .Some(RichTextOptions { features: on, icons }) }
         }
         if kind == .Item || kind == .Items { field.item_types = f.all("$at.types") }
         out.push(field)
@@ -68,7 +69,41 @@ priv fn read_fields(f: Form, prefix: str) -> Vec<Field> {
     out
 }
 
-priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, in_group: bool) -> kit.html.Html {
+/// The icons under a rich-text field. A row left empty is no icon.
+priv fn read_icons(f: Form, at: str) -> Vec<kit.RichIcon> {
+    let out: Vec<kit.RichIcon> = []
+    for n in f.all("$at.icon") {
+        let label = f.get("$at.icon.$n.label").trim()
+        let src = f.get("$at.icon.$n.src").trim()
+        let id = f.get("$at.icon.$n.id").trim()
+        if label.len() == 0 && src.len() == 0 && id.len() == 0 { continue }
+        out.push(kit.RichIcon { id: if id.len() > 0 { id } else { slugify(label) }, label, src })
+    }
+    out
+}
+
+/// The icons of the rich-text field `d` at `at`, each with its picture, name and ID.
+priv fn icon_rows(d: Field, at: str, site: str) -> kit.html.Html {
+    let rows: Vec<kit.html.Html> = []
+    let icons = rich_icons(d)
+    for n in 0..icons.len() {
+        let i = icons[n].clone()
+        rows.push(kit.html"""
+            <li class="icon-row" data-icon-row data-site="$site"><input type="hidden" name="$at.icon" value="$n"><span class="shown"><img src="${icon_src(i.src, site)}" alt=""${flag("hidden", i.src.len() == 0)}></span>
+            <label class="field"><span>Icon name</span><input name="$at.icon.$n.label" value="${i.label}"></label>
+            <label class="field"><span>Picture</span><input name="$at.icon.$n.src" value="${i.src}" placeholder="/icons/star.svg or https://…" autocapitalize="none" data-icon-src></label>
+            <button type="button" class="quiet" data-choose-icon>From the library…</button>
+            <label class="field"><span>ID in the API</span><input name="$at.icon.$n.id" value="${i.id}" placeholder="from the name" autocapitalize="none"></label>
+            <button name="do" value="drop-icon:$at:$n" class="icon" aria-label="Remove the icon ${i.label}">${icon("trash")}</button></li>
+            """)
+    }
+    kit.html"""
+        <fieldset class="icon-rows"><legend>Icons editors may put in the text</legend><ul>$rows</ul>
+        <button name="do" value="add-icon:$at" class="add">${icon("plus")}Add icon</button></fieldset>
+        """
+}
+
+priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, site: str, in_group: bool) -> kit.html.Html {
     let rows: Vec<kit.html.Html> = []
     let last = fields.len()
     for i in 0..last {
@@ -85,13 +120,13 @@ priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, in_group: bool) ->
             let types = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$at.types\" value=\"${t.id}\"${flag("checked", d.item_types.contains(t.id))}><span>${t.name}</span></label>" for t in k.item_types]
             more = if types.len() == 0 { kit.html"<p class=\"hint\">Add a kind of shared content first.</p>" } else { kit.html"<fieldset class=\"checks\"><legend>Accepts</legend>$types</fieldset>" }
         }
-        if d.kind == .Group { more = kit.html"<div class=\"sub-fields\">${field_rows(d.fields, "$at.sub", k, true)}</div>" }
+        if d.kind == .Group { more = kit.html"<div class=\"sub-fields\">${field_rows(d.fields, "$at.sub", k, site, true)}</div>" }
         if d.kind == .Richtext {
             let allowed = rich_features(d)
             let names: [(str, str); 9] = [("bold", "Bold"), ("italic", "Italic"), ("underline", "Underline"), ("strike", "Strikethrough"), ("heading", "Headings"),
                 ("bullet_list", "Bulleted lists"), ("ordered_list", "Numbered lists"), ("blockquote", "Quotes"), ("link", "Links")]
             let boxes = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$at.formats\" value=\"${n.0}\"${flag("checked", allowed.contains(n.0))}><span>${n.1}</span></label>" for n in names]
-            more = kit.html"<fieldset class=\"checks\"><legend>Formats editors may use</legend><input type=\"hidden\" name=\"$at.formats-shown\" value=\"1\">$boxes</fieldset>"
+            more = kit.html"<fieldset class=\"checks\"><legend>Formats editors may use</legend><input type=\"hidden\" name=\"$at.formats-shown\" value=\"1\">$boxes</fieldset>${icon_rows(d, at, site)}"
         }
         let required = kit.html.when(d.kind != .Boolean, kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$at.required\" value=\"true\"${flag("checked", d.required)}><span>Required</span></label>")
         rows.push(kit.html"""
@@ -104,26 +139,33 @@ priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, in_group: bool) ->
     kit.html"<ol class=\"def-rows\">$rows</ol><button name=\"do\" value=\"add:$prefix\" class=\"add\">${icon("plus")}Add field</button>"
 }
 
-/// Applies `add:d`, `up:d.2` or `drop:d.2.sub.0` to the fields.
+/// Applies `add:d`, `up:d.2`, `drop:d.2.sub.0`, `add-icon:d.2` or `drop-icon:d.2:0` to the fields.
 priv fn change_fields(mut fields: Vec<Field>, act: str) {
     let parts = std.text.split(act, ":")
     if parts.len() < 2 { return }
     let path = std.text.split(parts[1], ".")
     if path[0] != "d" { return }
+    let icon = if parts.len() > 2 { std.num.parse_u64(parts[2]) ?? 0 } else { 0 }
     let at = if path.len() > 1 { std.num.parse_u64(path[1]) ?? 0 } else { 0 }
     if path.len() > 2 {
         if at >= fields.len() { return }
         let inner = fields[at].fields.clone()
-        change_row_list(mut inner, parts[0], if path.len() > 3 { std.num.parse_u64(path[3]) ?? 0 } else { 0 })
+        change_row_list(mut inner, parts[0], if path.len() > 3 { std.num.parse_u64(path[3]) ?? 0 } else { 0 }, icon)
         fields[at].fields = inner
         return
     }
-    change_row_list(mut fields, parts[0], at)
+    change_row_list(mut fields, parts[0], at, icon)
 }
 
-priv fn change_row_list(mut fields: Vec<Field>, verb: str, at: u64) {
+priv fn change_row_list(mut fields: Vec<Field>, verb: str, at: u64, icon: u64) {
     if verb == "add" { fields.push(Field { name: "", label: "", kind: .Text }) }
     if at >= fields.len() { return }
+    if verb == "add-icon" || verb == "drop-icon" {
+        let options = fields[at].richtext.clone() ?? RichTextOptions {}
+        if verb == "add-icon" { options.icons.push(kit.RichIcon { id: "" }) }
+        if verb == "drop-icon" && icon < options.icons.len() { let _ = try options.icons.remove(icon) }
+        fields[at].richtext = .Some(options)
+    }
     if verb == "drop" { let _ = try fields.remove(at) }
     if verb == "up" && at > 0 { fields.swap(at, at - 1) }
     if verb == "down" && at + 1 < fields.len() { fields.swap(at, at + 1) }
@@ -156,17 +198,17 @@ priv fn definition_id(id: str, f: Form, taken: str -> bool) -> str fails { Fault
 
 fn component_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    if id == "new" { return show_component_type(ctx, id, ComponentType { id: "", name: "", fields: [Field { name: "title", label: "Title", kind: .Text }] }, k, "") }
+    if id == "new" { return show_component_type(ctx, id, ComponentType { id: "", name: "", fields: [Field { name: "title", label: "Title", kind: .Text }] }, k, "")? }
     let .Some(def) = k.component_type(id) else { fail .Missing }
-    show_component_type(ctx, id, def, k, definition_revision<ComponentType>(def))
+    show_component_type(ctx, id, def, k, definition_revision<ComponentType>(def))?
 }
 
-priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known, seen: str) -> http.Response {
+priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known, seen: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let renderer = kit.html"<label class=\"field short\"><span>Renderer</span><input name=\"renderer\" value=\"${def.renderer}\"><small>What your site calls the code that draws it.</small></label>"
     let extra = kit.html"""
         $renderer<h2>Regions inside it</h2><p class="hint">Give it a region to let it hold other components, such as the panels of an accordion or the columns of a row. Most components have none. Components nest at most $MAX_NESTING levels deep.</p>${region_rows(def.regions, k)}
         """
-    definition_screen(ctx, "component", id, seen, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
+    definition_screen(ctx, "component", id, seen, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, site_origin()?, false))
 }
 
 fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -181,7 +223,7 @@ fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sq
     if act != "save" {
         change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)
-        return show_component_type(ctx, id, def, k, f.get("revision"))
+        return show_component_type(ctx, id, def, k, f.get("revision"))?
     }
     def.id = definition_id(id, f, { made => k.component_type(made) is .Some(_) })?
     check_unchanged<ComponentType>(k.component_type(def.id), f.get("revision"))?
@@ -191,13 +233,13 @@ fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sq
 
 fn item_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    if id == "new" { return show_item_type(ctx, id, ItemType { id: "", name: "" }, k, "") }
+    if id == "new" { return show_item_type(ctx, id, ItemType { id: "", name: "" }, k, "")? }
     let .Some(def) = k.item_type(id) else { fail .Missing }
-    show_item_type(ctx, id, def, k, definition_revision<ItemType>(def))
+    show_item_type(ctx, id, def, k, definition_revision<ItemType>(def))?
 }
 
-priv fn show_item_type(ctx: Ctx, id: str, def: ItemType, k: Known, seen: str) -> http.Response {
-    definition_screen(ctx, "item", id, seen, "New kind of shared content", def.name, def.description, kit.html.none(), field_rows(def.fields, "d", k, false))
+priv fn show_item_type(ctx: Ctx, id: str, def: ItemType, k: Known, seen: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    definition_screen(ctx, "item", id, seen, "New kind of shared content", def.name, def.description, kit.html.none(), field_rows(def.fields, "d", k, site_origin()?, false))
 }
 
 fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -210,7 +252,7 @@ fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db 
     let def = ItemType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), fields: read_fields(f, "d") }
     if act != "save" {
         change_fields(mut def.fields, act)
-        return show_item_type(ctx, id, def, k, f.get("revision"))
+        return show_item_type(ctx, id, def, k, f.get("revision"))?
     }
     def.id = definition_id(id, f, { made => k.item_type(made) is .Some(_) })?
     check_unchanged<ItemType>(k.item_type(def.id), f.get("revision"))?
@@ -222,10 +264,10 @@ fn template_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { 
     let k = known()?
     if id == "new" {
         let all = [t.id.clone() for t in k.component_types]
-        return show_template(ctx, id, Template { id: "", name: "", regions: [Region { name: "main", allowed_component_types: all }] }, k, "")
+        return show_template(ctx, id, Template { id: "", name: "", regions: [Region { name: "main", allowed_component_types: all }] }, k, "")?
     }
     let .Some(def) = k.template(id) else { fail .Missing }
-    show_template(ctx, id, def, k, definition_revision<Template>(def))
+    show_template(ctx, id, def, k, definition_revision<Template>(def))?
 }
 
 /// The rows that edit `regions`, shared by templates and component types.
@@ -255,9 +297,9 @@ priv fn change_regions(mut regions: Vec<Region>, act: str) {
     }
 }
 
-priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known, seen: str) -> http.Response {
+priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known, seen: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let extra = kit.html"<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p>${region_rows(def.regions, k)}"
-    definition_screen(ctx, "template", id, seen, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, false))
+    definition_screen(ctx, "template", id, seen, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, site_origin()?, false))
 }
 
 fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -271,7 +313,7 @@ fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db }
     if act != "save" {
         change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)
-        return show_template(ctx, id, def, k, f.get("revision"))
+        return show_template(ctx, id, def, k, f.get("revision"))?
     }
     def.id = definition_id(id, f, { made => k.template(made) is .Some(_) })?
     check_unchanged<Template>(k.template(def.id), f.get("revision"))?

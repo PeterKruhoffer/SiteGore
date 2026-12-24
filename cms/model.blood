@@ -33,15 +33,21 @@ pub struct Field {
     @std.Json(omit_empty: true) options: Vec<Choice> = [],
     @std.Json(omit_empty: true) fields: Vec<Field> = [],
     @std.Json(omit_empty: true) item_types: Vec<str> = [],
-    /// Which formats a rich-text field allows; without it, every one.
+    /// Which formats a rich-text field allows and which icons it offers; without it, every format
+    /// and no icon.
     @std.Json(omit_empty: true) richtext: Option<RichTextOptions> = .None,
 }
 
-/// A rich-text field's settings, as BaddieCore writes them: `{"features": ["bold", "link"]}`.
+/// A rich-text field's settings, as BaddieCore writes them: `{"features": ["bold", "link"],
+/// "icons": [{"id": "star", "label": "Star", "src": "/icons/star.svg"}]}`. Without `features`,
+/// every format is allowed.
 @derive(Eq, std.Json)
 pub struct RichTextOptions {
-    features: Vec<str>,
+    features: Vec<str> = every_format(),
+    @std.Json(omit_empty: true) icons: Vec<kit.RichIcon> = [],
 }
+
+pub fn every_format() -> Vec<str> { [f.clone() for f in RICH_FEATURES] }
 
 @derive(Eq, std.Json)
 pub struct ComponentType {

@@ -38,7 +38,7 @@ priv fn demo_menu_fields() -> Vec<Field> {
 }
 
 // Rich text from a little markup: blank lines between paragraphs, `## ` and `### ` headings,
-// `- ` list items, `> ` quotes, and **bold**, *italic* and [links](/path) inside a line.
+// `- ` list items, `> ` quotes, and **bold**, *italic*, [links](/path) and :icons: inside a line.
 
 priv fn demo_rich_mark(kind: str) -> str { "{\"type\":\"$kind\"}" }
 
@@ -73,6 +73,16 @@ priv fn demo_rich_inline(line: str) -> str {
             italic = !italic
             i += 1
             continue
+        }
+        if b == ':' {
+            let end = line.find_from(":", i + 1) ?? line.len()
+            if end < line.len() && is_icon_id(line[i + 1..end].clone()) {
+                if run.len() > 0 { nodes.push(demo_rich_text_node(run, bold, italic, "")) }
+                run = ""
+                nodes.push("{\"type\":\"icon\",\"attrs\":{\"id\":\"${line[i + 1..end]}\"}}")
+                i = end + 1
+                continue
+            }
         }
         if b == '[' {
             let close = line.find_from("](", i) ?? 0
@@ -337,10 +347,22 @@ priv fn fill_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random }
     let portrait_ines = demo_image(actor, "ines-ferreira.png", "Portrait of Ines Ferreira", art_portrait(400, 3))?
     let portrait_hector = demo_image(actor, "hector-gash.png", "Portrait of Hector Gash", art_portrait(400, 4))?
 
+    let icons: Vec<kit.RichIcon> = [
+        kit.RichIcon { id: "drop", label: "Drop", src: "/media/${demo_image(actor, "icon-drop.png", "", art_icon(1))?}" },
+        kit.RichIcon { id: "clock", label: "Clock", src: "/media/${demo_image(actor, "icon-clock.png", "", art_icon(2))?}" },
+        kit.RichIcon { id: "door", label: "Door", src: "/media/${demo_image(actor, "icon-door.png", "", art_icon(3))?}" },
+    ]
+
     // What editors build with.
     for t in demo_item_types() { save_item_type(demo_actor(), t)? }
     for t in demo_component_types() { save_component_type(demo_actor(), t)? }
     let k = known()?
+    if k.component_type("text") is .Some(text) {
+        for i in 0..text.fields.len() {
+            if text.fields[i].kind == .Richtext { text.fields[i].richtext = .Some(RichTextOptions { icons: icons.clone() }) }
+        }
+        save_component_type(demo_actor(), text)?
+    }
     let all_types: Vec<str> = [t.id.clone() for t in k.component_types if t.id != "accordion_section"]
     if k.template("standard") is .Some(standard) {
         standard.regions = [Region { name: "main", allowed_component_types: all_types.clone(), max_components: 30 }]
@@ -483,9 +505,9 @@ priv fn fill_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random }
     let costume = demo_inside_of(plan, "sections", demo_component("accordion_section", [("title", demo_js("Testing on a costume"))]))
     visit.components.push(plan.clone())
     visit.components.push(hours.clone())
-    visit.components.push(demo_inside_of(hours, "content", demo_text_block("", "- Monday to Friday, 9 am to 6 pm\n- Saturday, 10 am to 4 pm\n- Sunday, by appointment, for productions in trouble\n- 31 October: open until midnight, God help us")))
+    visit.components.push(demo_inside_of(hours, "content", demo_text_block("", ":clock: Last samples half an hour before closing.\n\n- Monday to Friday, 9 am to 6 pm\n- Saturday, 10 am to 4 pm\n- Sunday, by appointment, for productions in trouble\n- 31 October: open until midnight, God help us")))
     visit.components.push(route.clone())
-    visit.components.push(demo_inside_of(route, "content", demo_text_block("", "We are at **13 Cowcross Street, London EC1**, two minutes from Farringdon station. Look for the red door; it was not always red.\n\nThere is nowhere to park, so come by train, and let us deliver anything heavier than a bottle.")))
+    visit.components.push(demo_inside_of(route, "content", demo_text_block("", "We are at **13 Cowcross Street, London EC1**, two minutes from Farringdon station. Look for the :door: red door; it was not always red.\n\nThere is nowhere to park, so come by train, and let us deliver anything heavier than a bottle.")))
     visit.components.push(costume.clone())
     visit.components.push(demo_inside_of(costume, "content", demo_text_block("", "Bring the costume and a description of the scene. Ines will test the shade on a hidden seam, wash it out in front of you and tell you which shade comes out of that fabric, and how.")))
     visit.components.push(demo_inside_of(costume, "content", demo_quote_block("Silk forgives Arterial. Nothing forgives Old Wound. Test first, and bring biscuits.", "Ines Ferreira", "Aftercare & Wardrobe")))
@@ -495,7 +517,7 @@ priv fn fill_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random }
     // Journal articles.
     let _ = demo_page(actor, "The viscosity question", "/journal/the-viscosity-question", "article",
         demo_article_fields(DemoArticle { teaser: "Why corn syrup still beats everything a laboratory has sent us, and the one time it didn't.", date: "2026-11-28", category: craft.clone(), author: barnaby.clone(), image: img_viscosity.clone() }), [
-        demo_text_block("", "Every few years a laboratory writes to us with a new thickener. It is always cheaper, always more stable, and always behaves on stage like cold gravy. We test every one, because Ottilie insists, and we go back to syrup, because it works.\n\n## Thin is a lie\n\nReal blood is only a little thicker than water, but on stage it has to *read* as thick. Under hot lights, from thirty rows back, a truthful blood looks like a spilled drink. So we cheat:\n\n- **Arterial** pours at about the speed of single cream.\n- **Venous** is closer to warm honey.\n- **Old Wound** does not pour at all, and should not be asked to.\n\n## The one time it didn't\n\nIn 2011 a heatwave took the rehearsal room to 34 degrees and No. 3 ran like water. We added a pinch of something we will not name, and it has been in the recipe ever since."),
+        demo_text_block("", "Every few years a laboratory writes to us with a new thickener. It is always cheaper, always more stable, and always behaves on stage like cold gravy. We test every one, because Ottilie insists, and we go back to syrup, because it works.\n\n## Thin is a lie\n\nReal blood is only a little thicker than water, but on stage it has to *read* as thick. Under hot lights, from thirty rows back, a truthful blood looks like a spilled drink. So we cheat:\n\n- :drop: **Arterial** pours at about the speed of single cream.\n- :drop: **Venous** is closer to warm honey.\n- :drop: **Old Wound** does not pour at all, and should not be asked to.\n\n## The one time it didn't\n\nIn 2011 a heatwave took the rehearsal room to 34 degrees and No. 3 ran like water. We added a pinch of something we will not name, and it has been in the recipe ever since."),
         demo_quote_block("If you can see it move from the back of the circle, it is too thin. If you can't, it is too thick. There is a week of rehearsals between the two.", "Barnaby Clott", "Master Mixer"),
     ], Seo {}, true)?
 
@@ -729,9 +751,10 @@ priv fn demo_png_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
     demo_push_be32(mut out, demo_crc32(body))
 }
 
-/// The canvas as a PNG, each row stored as differences from the pixel to its left.
+/// The canvas as a PNG, each row stored as differences from the pixel to its left. Pixels of the
+/// color `clear` are see-through.
 @overflow(wrap)
-priv fn DemoCanvas.png(cv: DemoCanvas) -> Vec<u8> {
+priv fn DemoCanvas.png(cv: DemoCanvas, clear: Option<u32> = .None) -> Vec<u8> {
     let raw: Vec<u8> = Vec.with_capacity(cv.h * (cv.w * 3 + 1))
     let stride = cv.w * 3
     for y in 0..cv.h {
@@ -748,9 +771,27 @@ priv fn DemoCanvas.png(cv: DemoCanvas) -> Vec<u8> {
     demo_push_be32(mut head, cv.h.to_u32())
     for b in [8u8, 2, 0, 0, 0] { head.push(b) }
     demo_png_chunk(mut out, "IHDR", head)
+    if clear is .Some(c) { demo_png_chunk(mut out, "tRNS", [0, (c >> 16).to_u8(), 0, ((c >> 8) & 0xff).to_u8(), 0, (c & 0xff).to_u8()]) }
     demo_png_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
     demo_png_chunk(mut out, "IEND", [])
     out
+}
+
+/// A round icon for use inside text: a drop, a clock or a door.
+priv fn art_icon(which: u64) -> Vec<u8> {
+    let cv = DemoCanvas.new(96, 96, 0xffffff)
+    cv.fill(.Circle { x: 48.0, y: 48.0, r: 48.0 }, ARTERIAL, 1.0)
+    if which == 1 { cv.fill(.Drop { x: 48.0, y: 57.0, r: 17.0 }, PAPER, 1.0) }
+    if which == 2 {
+        cv.fill(.Ring { x: 48.0, y: 48.0, r: 31.0, width: 7.0 }, PAPER, 1.0)
+        cv.fill(.Rect { x0: 44.5, y0: 28.0, x1: 51.5, y1: 51.5, r: 2.0 }, PAPER, 1.0)
+        cv.fill(.Rect { x0: 44.5, y0: 44.5, x1: 65.0, y1: 51.5, r: 2.0 }, PAPER, 1.0)
+    }
+    if which == 3 {
+        cv.fill(.Rect { x0: 31.0, y0: 19.0, x1: 65.0, y1: 77.0, r: 3.0 }, PAPER, 1.0)
+        cv.fill(.Circle { x: 57.0, y: 49.0, r: 4.0 }, ARTERIAL, 1.0)
+    }
+    cv.png(.Some(0xffffff))
 }
 
 /// A drop falling into a small pool, with a crown of droplets.

@@ -57,6 +57,9 @@ export function createClient({ url, key }) {
 const escape = (text) =>
   String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
+/** An address safe to load a picture from: a site path or an http(s) address. */
+const isSafeSrc = (url) => isSafeUrl(url) && /^(\/|https?:)/i.test(url);
+
 /** A link target safe to put in `href`: a site path, an anchor, or an http(s), mail or phone address. */
 export function isSafeUrl(url) {
   if (typeof url !== "string" || /[\x00-\x20\x7f\\]/.test(url)) return false;
@@ -67,12 +70,16 @@ export function isSafeUrl(url) {
 const BLOCKS = { paragraph: "p", bulletList: "ul", orderedList: "ol", listItem: "li", blockquote: "blockquote" };
 const MARKS = { bold: "strong", italic: "em", underline: "u", strike: "s" };
 const MAX_DEPTH = 20;
+/** How an icon sits in a line, whatever the site's own styles say about pictures. */
+const ICON_STYLE = "display:inline;width:1em;height:1em;object-fit:contain;vertical-align:-.15em";
 
 /**
  * A rich-text value as HTML, with all text escaped and unsafe links dropped. Links to the media
- * library get `cmsUrl` in front. A value that is not a rich-text document shows as paragraphs.
+ * library get `cmsUrl` in front, as do icons from it. `icons` are the field's, from
+ * `richtext.icons` in its definition; an icon not among them is left out. A value that is not a
+ * rich-text document shows as paragraphs.
  */
-export function richTextHtml(value, cmsUrl = "") {
+export function richTextHtml(value, cmsUrl = "", icons = []) {
   if (typeof value !== "string" || !value) return "";
   if (!value.startsWith("{")) {
     return value.split(/\r?\n/).filter((line) => line.trim()).map((line) => `<p>${escape(line)}</p>`).join("");
@@ -81,17 +88,23 @@ export function richTextHtml(value, cmsUrl = "") {
   try { doc = JSON.parse(value); } catch {}
   const children = (node, depth) =>
     depth > MAX_DEPTH || !Array.isArray(node?.content) ? "" : node.content.map((child) => html(child, depth + 1)).join("");
+  const fromCms = (url) => escape(url.startsWith("/media/") ? cmsUrl + url : url);
   const html = (node, depth) => {
-    if (node?.type === "text") {
+    if (node?.type === "text" || node?.type === "icon") {
+      const icon = node.type === "icon" && icons.find(({ id, src }) => id === node.attrs?.id && isSafeSrc(src));
+      if (node.type === "icon" && !icon) return "";
       let open = "", close = "";
       for (const mark of Array.isArray(node.marks) ? node.marks : []) {
         const href = mark?.attrs?.href;
         const tag = mark?.type === "link" ? isSafeUrl(href) && "a" : Object.hasOwn(MARKS, mark?.type) && MARKS[mark.type];
         if (!tag) continue;
-        open += tag === "a" ? `<a href="${escape(href.startsWith("/media/") ? cmsUrl + href : href)}">` : `<${tag}>`;
+        open += tag === "a" ? `<a href="${fromCms(href)}">` : `<${tag}>`;
         close = `</${tag}>` + close;
       }
-      return open + escape(typeof node.text === "string" ? node.text : "") + close;
+      const inner = icon
+        ? `<img data-site-icon="${escape(icon.id)}" src="${fromCms(icon.src)}" alt="${escape(icon.label ?? "")}" style="${ICON_STYLE}">`
+        : escape(typeof node.text === "string" ? node.text : "");
+      return open + inner + close;
     }
     if (node?.type === "hardBreak") return "<br>";
     const tag = node?.type === "heading" ? (node.attrs?.level === 3 ? "h3" : "h2") : Object.hasOwn(BLOCKS, node?.type) && BLOCKS[node.type];
@@ -130,15 +143,19 @@ export function view(content, { publicUrl }) {
   const mark = (attributes) => (on ? attributes : {});
   const name = (source, field) => (source.path ?? "") + field;
 
-  // An empty field shows editors a gap with the field's label, which typing replaces. A field its
-  // type does not define has no label and no gap.
-  const label = (source, field) => {
+  /** The field's definition, or undefined. A shared item carries its own. */
+  const definition = (source, field) => {
     const owner = source.of ?? source;
     const defs = owner === content.page
       ? content.template.fields
-      : content.component_types.find((type) => type.id === owner.type_id)?.fields;
+      : owner.definitions ?? content.component_types.find((type) => type.id === owner.type_id)?.fields;
     const group = source.of && defs?.find((def) => def.name === source.path.split("/")[0])?.fields;
-    const def = (group ?? defs ?? []).find((def) => def.name === field);
+    return (group ?? defs ?? []).find((def) => def.name === field);
+  };
+  // An empty field shows editors a gap with the field's label, which typing replaces. A field its
+  // type does not define has no label and no gap.
+  const label = (source, field) => {
+    const def = definition(source, field);
     return def ? def.label || def.name : "";
   };
   // Fields of shared items carry no marks: the item's own mark tells editors where to change them.
@@ -173,10 +190,10 @@ export function view(content, { publicUrl }) {
       const value = string(source, field);
       return { value, gap: gap(source, field, !value), attributes: fieldMarks(source, field, !value) };
     },
-    /** A rich-text field as safe HTML. */
+    /** A rich-text field as safe HTML, with the icons the field offers. */
     richText(source, field) {
-      const html = richTextHtml(string(source, field), cms);
-      const empty = !/<br>|[^\s<>](?![^<]*>)/.test(html);
+      const html = richTextHtml(string(source, field), cms, definition(source, field)?.richtext?.icons);
+      const empty = !/<br>|<img |[^\s<>](?![^<]*>)/.test(html);
       return { html: empty ? "" : html, gap: gap(source, field, empty), attributes: fieldMarks(source, field, empty) };
     },
     /** A picture field, with its alt text from the media library. */

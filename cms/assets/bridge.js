@@ -19,7 +19,7 @@
 //                 edit {component, field, value} | paste {html, text, component, field} | act {action, component}
 //                 act {action: "media", component, field} | act {action: "item", item}
 //                 act {action: "move", component, region, before}
-//   from the CMS  model {fields, parts, regions, formats} | highlight {component, scroll} | scroll {y} | insert {html}
+//   from the CMS  model {fields, parts, regions, formats, icons} | highlight {component, scroll} | scroll {y} | insert {html}
 (() => {
   const cms = new URL(document.currentScript.src).origin;
   if (window.parent === window) return;
@@ -35,6 +35,8 @@
   let regions = {};
   /** "<component> <field>" → the formats a rich-text field allows, space-separated. */
   let formats = {};
+  /** "<component> <field>" → the icons a rich-text field offers, as {label, html}. */
+  let icons = {};
   let active = "";
   /** The text being typed: {element, id, field, kind}. */
   let editing = null;
@@ -69,6 +71,8 @@
     button:disabled { opacity: .35; pointer-events: none; }
     input { width: 220px; height: 26px; margin: 4px; border: 0; border-radius: 4px; padding: 0 8px; font: 13px system-ui, sans-serif; }
     input[aria-invalid="true"] { outline: 2px solid #ff9a62; }
+    .icon { min-width: 40px; font-size: 20px; background: #fff; border-right: 1px solid #c9ced6; }
+    .icon:hover { background: #ffd9de; }
     .grip { cursor: grab; touch-action: none; user-select: none; }
     .grip:hover { color: #fff; }
     .bar.held { opacity: 0; pointer-events: none; }
@@ -344,9 +348,20 @@
     });
     tools.push(button("Heading", "H", () => { document.execCommand("formatBlock", false, document.queryCommandValue("formatBlock") === "h2" ? "p" : "h2"); showTextBar(); }));
     tools.push(button("Link", "Link", showLinkInput));
-    const allowed = formats[`${editing.id} ${editing.field}`]?.split(" ");
+    const own = `${editing.id} ${editing.field}`;
+    const allowed = formats[own]?.split(" ");
     const NEEDS = { Bold: "bold", Italic: "italic", Underline: "underline", "Bulleted list": "bullet_list", "Numbered list": "ordered_list", Heading: "heading", Link: "link" };
-    textBar.replaceChildren(...tools.filter((t) => !allowed || allowed.includes(NEEDS[t.title])));
+    textBar.replaceChildren(...tools.filter((t) => !allowed || allowed.includes(NEEDS[t.title])), ...(icons[own]?.length ? [button("Icon", "Icon", () => showIcons(icons[own]))] : []));
+    place();
+  };
+
+  const showIcons = (offered) => {
+    textBar.replaceChildren(button("Back to the formats", "‹", showTextBar), ...offered.map(({ label, html }) => {
+      const choice = button(label, "", () => { document.execCommand("insertHTML", false, html); showTextBar(); });
+      choice.className = "icon";
+      choice.innerHTML = html;
+      return choice;
+    }));
     place();
   };
 
@@ -480,7 +495,7 @@
     const { data } = event;
     if (data.type === "model") {
       letGo(false);
-      ({ fields, parts, regions = {}, formats = {} } = data);
+      ({ fields, parts, regions = {}, formats = {}, icons = {} } = data);
       for (const element of $$("[data-sg-field]")) element.classList.toggle("sg-text", typed(element));
       showComponentBar();
     }

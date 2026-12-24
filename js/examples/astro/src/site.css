@@ -8,6 +8,7 @@ main { max-width: 960px; margin: 0 auto; padding: 24px clamp(16px, 5vw, 48px) 80
 h1, h2, h3 { line-height: 1.15; margin: 0 0 0.4em; }
 h1 { font-size: clamp(2rem, 6vw, 3.2rem); }
 img { max-width: 100%; height: auto; border-radius: 12px; }
+img[data-site-icon] { border-radius: 0; }
 a { color: var(--red); }
 .block { margin-block: 40px; }
 .hero { display: grid; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: center; }

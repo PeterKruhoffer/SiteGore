@@ -4,13 +4,27 @@ namespace sitegore.kit
 /// How deep rich text may nest, for readers and writers alike.
 pub const MAX_RICH_DEPTH: u64 = 20
 
-/// `value` as HTML with all text escaped. Links under `/media/` get `cms_url` in front, because
-/// the CMS serves those files. A value that is not a rich-text document shows as plain paragraphs.
-pub fn rich_text_html(value: str, cms_url: str) -> http.SafeHtml {
+/// An icon that a rich-text field offers. A document holds only its `id`. `label` is its text for
+/// people who cannot see it, and `src` a picture: a path on the site, a full web address, or a
+/// file in the CMS's library as `/media/<id>/<filename>`.
+@derive(Eq, std.Json)
+pub struct RichIcon {
+    id: str,
+    label: str = "",
+    src: str = "",
+}
+
+/// How an icon sits in a line, whatever the site's own styles say about pictures.
+pub const ICON_STYLE: str = "display:inline;width:1em;height:1em;object-fit:contain;vertical-align:-.15em"
+
+/// `value` as HTML with all text escaped. Links and icons under `/media/` get `cms_url` in front,
+/// because the CMS serves those files. `icons` are the field's, from its definition; an icon not
+/// among them is left out. A value that is not a rich-text document shows as plain paragraphs.
+pub fn rich_text_html(value: str, cms_url: str, icons: Vec<RichIcon> = []) -> http.SafeHtml {
     let out = http.HtmlBuf.new()
     if value.starts_with("{") {
         let doc = std.json.Value.parse(value) ?? std.json.Value.Null
-        push_children(mut out, doc, cms_url, 0)
+        push_children(mut out, doc, cms_url, icons, 0)
     } else {
         for line in value.lines() {
             if line.trim().len() > 0 { out.elem("p", [], line) }
@@ -19,14 +33,18 @@ pub fn rich_text_html(value: str, cms_url: str) -> http.SafeHtml {
     out.finish()
 }
 
-/// `value` as one line of plain text, for excerpts and search.
-pub fn rich_text_plain(value: str) -> str {
+/// `value` as one line of plain text, for excerpts and search. Icons are left out, or written as
+/// `:id:` with `name_icons`.
+pub fn rich_text_plain(value: str, name_icons: bool = false) -> str {
     if !value.starts_with("{") { return value.clone() }
     let out = ""
     let doc = std.json.Value.parse(value) ?? std.json.Value.Null
-    push_plain(mut out, doc, 0)
+    push_plain(mut out, doc, name_icons, 0)
     out.trim()
 }
+
+/// Whether `value` shows nothing: neither words nor an icon.
+pub fn rich_text_is_empty(value: str) -> bool { rich_text_plain(value, true).trim().len() == 0 }
 
 /// A link target that is safe to put in `href`: a site path, an anchor, or an http(s) or mail address.
 pub fn is_safe_url(url: str) -> bool {
@@ -40,6 +58,11 @@ pub fn is_safe_url(url: str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("tel:")
 }
 
+/// An address that is safe to load a picture from: a site path or an http(s) address.
+pub fn is_safe_src(url: str) -> bool {
+    is_safe_url(url) && (url.starts_with("/") || std.text.lower(url).starts_with("http"))
+}
+
 pub fn type_of(node: std.json.Value) -> view str {
     if node.get_view("type") is .Some(t) {
         if t.as_str_view() is .Some(name) { return name }
@@ -47,19 +70,19 @@ pub fn type_of(node: std.json.Value) -> view str {
     ""
 }
 
-priv fn push_children(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, depth: u64) {
+priv fn push_children(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
     if depth > MAX_RICH_DEPTH { return }
     if node.get_view("content") is .Some(children) {
         for i in 0..children.len() {
-            if children.at_view(i) is .Some(child) { push_node(mut out, child, cms_url, depth + 1) }
+            if children.at_view(i) is .Some(child) { push_node(mut out, child, cms_url, icons, depth + 1) }
         }
     }
 }
 
-priv fn push_node(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, depth: u64) {
+priv fn push_node(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
     let kind = type_of(node)
-    if kind == "text" {
-        push_text(mut out, node, cms_url)
+    if kind == "text" || kind == "icon" {
+        push_inline(mut out, node, cms_url, icons)
         return
     }
     if kind == "hardBreak" {
@@ -74,7 +97,7 @@ priv fn push_node(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, dep
         else if kind == "blockquote" { "blockquote" }
         else { return }
     out.open(tag, [])
-    push_children(mut out, node, cms_url, depth)
+    push_children(mut out, node, cms_url, icons, depth)
     out.close(tag)
 }
 
@@ -85,6 +108,15 @@ pub fn heading_level(node: std.json.Value) -> i64 {
     2
 }
 
+/// The ID of an icon node, or "" for anything else.
+pub fn icon_id(node: std.json.Value) -> str {
+    if type_of(node) != "icon" { return "" }
+    if node.get_view("attrs") is .Some(attrs) {
+        if attrs.get_view("id") is .Some(id) { return id.as_str() ?? "" }
+    }
+    ""
+}
+
 pub fn mark_href(mark: std.json.Value) -> str {
     if mark.get_view("attrs") is .Some(attrs) {
         if attrs.get_view("href") is .Some(href) { return href.as_str() ?? "" }
@@ -92,7 +124,13 @@ pub fn mark_href(mark: std.json.Value) -> str {
     ""
 }
 
-priv fn push_text(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str) {
+/// `url`, with `cms_url` in front when the CMS serves it.
+priv fn from_cms(url: str, cms_url: str) -> str { if url.starts_with("/media/") { "$cms_url$url" } else { url.clone() } }
+
+/// A text or an icon, inside its marks.
+priv fn push_inline(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>) {
+    let picture = icons.find({ i => i.id == icon_id(node) && is_safe_src(i.src) })
+    if type_of(node) == "icon" && picture is .None { return }
     let opened: Vec<str> = []
     if node.get_view("marks") is .Some(marks) {
         for i in 0..marks.len() {
@@ -101,7 +139,7 @@ priv fn push_text(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str) {
             if kind == "link" {
                 let href = mark_href(mark)
                 if !is_safe_url(href) { continue }
-                out.open("a", [("href", if href.starts_with("/media/") { "$cms_url$href" } else { href })])
+                out.open("a", [("href", from_cms(href, cms_url))])
                 opened.push("a")
                 continue
             }
@@ -114,17 +152,20 @@ priv fn push_text(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str) {
             opened.push(tag.clone())
         }
     }
-    if node.get_view("text") is .Some(text) { out.text(text.as_str() ?? "") }
+    if picture is .Some(i) {
+        out.open("img", [("data-site-icon", i.id), ("src", from_cms(i.src, cms_url)), ("alt", i.label), ("style", ICON_STYLE)])
+    } else if node.get_view("text") is .Some(text) { out.text(text.as_str() ?? "") }
     opened.reverse()
     for tag in opened { out.close(tag) }
 }
 
-priv fn push_plain(mut out: str, node: std.json.Value, depth: u64) {
+priv fn push_plain(mut out: str, node: std.json.Value, name_icons: bool, depth: u64) {
     if depth > MAX_RICH_DEPTH { return }
     if node.get_view("text") is .Some(text) { out.push(text.as_str() ?? "") }
+    if name_icons && type_of(node) == "icon" { out.push(":${icon_id(node)}:") }
     if node.get_view("content") is .Some(children) {
         for i in 0..children.len() {
-            if children.at_view(i) is .Some(child) { push_plain(mut out, child, depth + 1) }
+            if children.at_view(i) is .Some(child) { push_plain(mut out, child, name_icons, depth + 1) }
         }
         out.push(" ")
     }
