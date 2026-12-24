@@ -83,7 +83,7 @@ pub fn find_content(actor: Actor, query: str, limit: u64) -> Vec<Find> needs { s
 
 /// A live page that search found, with the page fields a result list shows.
 @derive(std.Json)
-pub struct SearchResult { id: str, title: str, slug: str, template_id: str, fields: std.json.Value, excerpt: str }
+pub struct SearchResult { id: str, title: str, slug: str, template_id: str, fields: std.json.Value, excerpt: str, @std.Json(omit_empty: true) language: str = "" }
 
 @derive(std.Json)
 pub struct SearchAnswer { results: Vec<SearchResult>, total: i64, offset: i64, limit: i64 }
@@ -102,20 +102,24 @@ pub fn search_live(raw: str) -> SearchAnswer needs { sql.Db } fails { sql.Error,
     let limit = whole(raw, "limit", 20)?
     if limit < 1 || limit > 100 { fail .Bad { message: "limit must be a number from 1 to 100" } }
     let offset = whole(raw, "offset", 0)?
+    let all = languages()?
+    let code = fn_param(raw, "language")
+    let any = code.len() == 0
+    let language = if any { "" } else { stored_language(all, code)? }
     let total = sql"""
-        SELECT count(*) FROM snapshots WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template)
+        SELECT count(*) FROM snapshots WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template) AND ($any OR language = $language)
         """.scalar<i64>()?
     let results: Vec<SearchResult> = []
     for r in sql"""
         SELECT s.summary, ts_headline('simple', coalesce(s.search_text, ''), search_query($value), 'MaxFragments=1, MaxWords=30, MinWords=12, StartSel="", StopSel=""') AS excerpt
         FROM (SELECT page_id, summary, search_text, slug, ts_rank(words, search_query($value)) AS rank FROM snapshots
-            WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template)
+            WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template) AND ($any OR language = $language)
             ORDER BY rank DESC, slug LIMIT $limit OFFSET $offset) s
         ORDER BY s.rank DESC, s.slug
         """.query_as<LiveFound>()?
     {
         let page = from_doc<Snapshot>(r.summary)?.page
-        results.push(SearchResult { id: page.id.clone(), title: page.title.clone(), slug: page.slug.clone(), template_id: page.template_id.clone(), fields: page.fields.clone(), excerpt: r.excerpt.clone() })
+        results.push(SearchResult { id: page.id.clone(), title: page.title.clone(), slug: page.slug.clone(), template_id: page.template_id.clone(), fields: page.fields.clone(), excerpt: r.excerpt.clone(), language: language_code(all, page.language) })
     }
     SearchAnswer { results, total, offset, limit }
 }

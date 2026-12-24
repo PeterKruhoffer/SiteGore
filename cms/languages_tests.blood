@@ -1,0 +1,134 @@
+/// Languages against a real database.
+namespace sitegore
+
+fn danish_and_english() needs { sql.Db } fails { sql.Error, Fault } {
+    save_languages(boss(), [Language { code: "da", name: "Dansk" }, Language { code: "en", name: "English" }])?
+}
+
+test "a translation is outdated only once its source is published with other content" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                danish_and_english()?
+                let about = page_at("Om os", "/om-os")?
+                publish_now(about)?
+                let en = create_translation(boss(), about.id, "en", "About us", "")?
+                assert en.slug == "/en/about-us"
+                assert en.language == "en"
+                assert !outdated_translations()?.contains(en.id)
+
+                // Publishing again, and moving, say nothing new.
+                let draft = load_page(boss(), about.id)?
+                draft.slug = "/om"
+                let _ = save_page(boss(), draft)?
+                publish_now(about)?
+                assert !outdated_translations()?.contains(en.id)
+
+                // A draft edit does not count until it is live.
+                let edited = load_page(boss(), about.id)?
+                edited.title = "Om butikken"
+                let _ = save_page(boss(), edited)?
+                assert !outdated_translations()?.contains(en.id)
+                publish_now(about)?
+                assert outdated_translations()?.contains(en.id)
+                mark_translated(boss(), en.id)?
+                assert !outdated_translations()?.contains(en.id)
+            }
+        }
+    }
+}
+
+test "a page has one version per language, and a save keeps its language" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                danish_and_english()?
+                let en_home = create_translation(boss(), "home", "en", "Welcome", "")?
+                assert en_home.slug == "/en"
+                let shop = page_at("Butik", "/butik")?
+                let en = create_translation(boss(), shop.id, "en", "Shop", "")?
+                assert en.slug == "/en/shop"
+                let again: Option<bool> = try { let _ = create_translation(boss(), en.id, "en", "Store", "/store")?; true }
+                assert again is .None
+                let back: Option<bool> = try { let _ = create_translation(boss(), en.id, "da", "Butik 2", "/butik-2")?; true }
+                assert back is .None
+
+                // A client that does not know languages sends the page without them.
+                let plain = load_page(boss(), en.id)?
+                plain.language = ""
+                plain.translation_group = ""
+                let _ = save_page(boss(), plain)?
+                let kept = load_page(boss(), en.id)?
+                assert kept.language == "en"
+                assert kept.group() == shop.id
+                // The main language stores nothing.
+                assert !std.json.encode<Page>(load_page(boss(), shop.id)?).contains("language")
+                let removed: Option<bool> = try { save_languages(boss(), [Language { code: "da", name: "Dansk" }])?; true }
+                assert removed is .None
+            }
+        }
+    }
+}
+
+test "sites find a page's other versions and links lead to the reader's language" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let about = page_at("Om os", "/om-os")?
+                publish_now(about)?
+                // One language: answers say nothing about languages.
+                let .Some(alone) = live_content("/om-os")? else { fail Fault.Missing }
+                let plain = std.json.encode<Content>(alone)
+                assert !plain.contains("language")
+                assert !plain.contains("translation")
+
+                danish_and_english()?
+                let en = create_translation(boss(), about.id, "en", "About us", "")?
+                assert live_content_in("/om-os", "en")? is .None
+                publish_now(en)?
+                let .Some(danish) = live_content("/om-os")? else { fail Fault.Missing }
+                assert danish.language == "da"
+                assert danish.translations == [PageVersion { language: "en", id: en.id.clone(), slug: "/en/about-us", title: "About us" }]
+                let .Some(english) = live_content_in("/om-os", "en")? else { fail Fault.Missing }
+                assert english.page.id == en.id
+                assert english.translations[0].slug == "/om-os"
+
+                // A field that names the Danish page leads an English reader to the English one.
+                assert live_links([about.id.clone()], "en")? == [PageLink { id: about.id.clone(), slug: "/en/about-us", title: "About us" }]
+                assert live_links([about.id.clone()], "")?[0].slug == "/om-os"
+
+                let listed = query_pages(Query { language: .Some("en") }, live_summaries()?)?
+                assert listed.total == 1
+                assert listed.pages[0].language == "en"
+                assert query_pages(Query {}, live_summaries()?)?.total == 2
+                assert search_live("q=about&language=en")?.total == 1
+                assert search_live("q=about&language=da")?.total == 0
+
+                let hook = create_webhook(boss(), "https://example.com/hook")?
+                assert hook.len() > 0
+                unpublish_page(boss(), en.id, "")?
+                assert sql"SELECT payload FROM deliveries ORDER BY id DESC LIMIT 1".scalar<str>()?.contains("\"paths\":[\"/en/about-us\",\"/om-os\"]")
+                let .Some(after) = live_content("/om-os")? else { fail Fault.Missing }
+                assert after.translations.len() == 0
+            }
+        }
+    }
+}

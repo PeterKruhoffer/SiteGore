@@ -125,6 +125,9 @@ pub fn save_page(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.
     claim_paths(actor, page, .Some(old.clone()))?
     page.revision = old.revision + 1
     page.published_revision = old.published_revision
+    // A save never changes these, and a client that does not know them leaves them out.
+    page.language = old.language.clone()
+    page.translation_group = old.translation_group.clone()
     store_page(actor, page, k)?
     page
 }
@@ -158,6 +161,7 @@ pub fn duplicate_page(actor: Actor, id: str) -> Page needs { sql.Db, std.sys.Clo
     page.title = "${page.title} (copy)"
     page.slug = slug
     page.aliases = []
+    page.translation_group = ""
     page.revision = 1
     page.published_revision = .None
     for c in mut page.components { c.id = random_hex(6) }

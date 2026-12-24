@@ -68,7 +68,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 9, name: "openid", up: OPENID },
         sql.Migration { version: 10, name: "devices", up: DEVICES },
         sql.Migration { version: 11, name: "draft aliases", up: DRAFT_ALIASES },
-        sql.Migration { version: 12, name: "groups", up: GROUPS }])?
+        sql.Migration { version: 12, name: "groups", up: GROUPS },
+        sql.Migration { version: 13, name: "languages", up: LANGUAGES }])?
 }
 
 const UNDO: str = """
@@ -175,4 +176,18 @@ const GROUPS: str = """
             SELECT jsonb_array_elements_text(paths::jsonb) AS p FROM members WHERE id = member
             UNION
             SELECT jsonb_array_elements_text(g.paths::jsonb) FROM member_groups mg JOIN groups g ON g.id = mg.group_id WHERE mg.member_id = member) x';
+    """
+
+/// Which language each page is in and which pages are versions of one another, read from their
+/// documents, and what each translation was last brought in step with. See languages.blood.
+const LANGUAGES: str = """
+    ALTER TABLE pages ADD COLUMN language TEXT GENERATED ALWAYS AS (coalesce(doc::jsonb ->> 'language', '')) STORED,
+        ADD COLUMN translation_group TEXT GENERATED ALWAYS AS (coalesce(doc::jsonb ->> 'translation_group', id)) STORED;
+    CREATE UNIQUE INDEX pages_versions ON pages(translation_group, language);
+    ALTER TABLE snapshots ADD COLUMN language TEXT GENERATED ALWAYS AS (coalesce(doc::jsonb -> 'page' ->> 'language', '')) STORED,
+        ADD COLUMN translation_group TEXT GENERATED ALWAYS AS (coalesce(doc::jsonb -> 'page' ->> 'translation_group', page_id)) STORED;
+    CREATE INDEX snapshots_versions ON snapshots(translation_group);
+    CREATE TABLE translation_sources(
+        page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, source_id TEXT NOT NULL, revision BIGINT NOT NULL,
+        digest TEXT NOT NULL);
     """

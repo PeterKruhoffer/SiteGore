@@ -92,6 +92,7 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
     let _ = sql"UPDATE reviews SET status = 'approved', reviewed_by = $actor_id WHERE page_id = $id AND status = 'submitted' AND revision <= $revision".exec()?
     add_history(snap.page, "published", actor_id, via, .Some(doc))?
     for path in before { if !paths.contains(path) { paths.push(path.clone()) } }
+    for path in version_paths(snap.page)? { if !paths.contains(path) { paths.push(path.clone()) } }
     paths.sort()
     announce(Event { event: "page.published", page_id: .Some(id), revision: .Some(revision), slug: .Some(slug), paths })?
 }
@@ -198,6 +199,7 @@ pub fn unpublish_page(actor: Actor, id: str, via: str) -> () needs { sql.Db, std
 priv fn take_offline(actor_id: str, page: Page, via: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let paths = live_paths(page.id)?
     if paths.len() == 0 { return }
+    for path in version_paths(page)? { paths.push(path.clone()) }
     paths.sort()
     let _ = sql"DELETE FROM snapshots WHERE page_id = ${page.id}".exec()?
     set_published(page.id, .None)?

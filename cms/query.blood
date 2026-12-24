@@ -11,6 +11,8 @@ pub struct PageSummary {
     template_id: str,
     revision: i64,
     fields: std.json.Value,
+    /// Left out while the site has one language.
+    @std.Json(omit_empty: true) language: str = "",
 }
 
 @derive(std.Json)
@@ -49,6 +51,8 @@ pub struct Query {
     /// Any of these templates or item types; empty means all.
     types: Vec<str> = [],
     token: Option<str> = .None,
+    /// The code of the language to list pages in; `.None` lists every language.
+    language: Option<str> = .None,
     equals: Vec<Filter> = [],
     ranges: Vec<Range> = [],
     sort: Vec<SortKey> = [],
@@ -73,7 +77,7 @@ pub fn Query.parse(raw: str, of_pages: bool) -> Query fails { Fault } {
     for pair in http.Form.parse(raw) {
         let key = pair.0.clone()
         let value = pair.1.clone()
-        if key == "parent" || key == "under" || key == "token" || key == "sort" || key == "fields" || key == "limit" || key == "offset" {
+        if key == "parent" || key == "under" || key == "token" || key == "language" || key == "sort" || key == "fields" || key == "limit" || key == "offset" {
             if seen.contains(key) { fail .Bad { message: "$key can appear only once" } }
             seen.push(key.clone())
         }
@@ -84,6 +88,8 @@ pub fn Query.parse(raw: str, of_pages: bool) -> Query fails { Fault } {
             q.types.push(value)
         } else if key == "token" && !of_pages {
             q.token = .Some(value)
+        } else if key == "language" && of_pages {
+            q.language = .Some(value)
         } else if key == "limit" {
             q.limit = std.num.parse_u64(value) ?? 0
             if q.limit < 1 || q.limit > 100 { fail .Bad { message: "limit must be a number from 1 to 100" } }
@@ -228,12 +234,15 @@ pub fn live_summaries() -> Vec<Snapshot> needs { sql.Db } fails { sql.Error, Fau
 
 pub fn query_pages(q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
     let entries: Vec<Entry> = []
+    let all = languages()?
+    let wanted: Option<str> = match q.language { .Some(code) => .Some(stored_language(all, code)?), .None => .None }
     for i in 0..snaps.len() {
         let page = snaps[i].page
         let slug = page.slug
         if q.parent is .Some(p) { if slug == p || slug == "/" || parent_path(slug) != p { continue } }
         if q.under is .Some(u) { if slug == u || !is_within(slug, u) { continue } }
         if q.types.len() > 0 && !q.types.contains(page.template_id) { continue }
+        if wanted is .Some(w) { if page.language != w { continue } }
         if q.matches(page.fields) { entries.push(q.entry(page.title, page.slug, page.fields, i)) }
     }
     let (picked, total) = q.run(move entries)
@@ -247,12 +256,12 @@ pub fn query_pages(q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } f
         for m in snaps[i].media {
             if refs.media.contains(m.id) && !media.any({ x => x.id == m.id }) { media.push(m.clone()) }
         }
-        pages.push(PageSummary { id: page.id, title: page.title, slug: page.slug, template_id: page.template_id, revision: page.revision, fields })
+        pages.push(PageSummary { id: page.id, title: page.title, slug: page.slug, template_id: page.template_id, revision: page.revision, fields, language: language_code(all, page.language) })
     }
     media.sort_by { a, b => a.id.cmp(b.id) }
     let items = resolve_items(refs.items, false)?
     for item in items { collect_refs(item.definitions, item.fields, mut refs) }
-    Listing { pages, total, offset: q.offset, limit: q.limit, media, links: live_links(refs.pages)?, items }
+    Listing { pages, total, offset: q.offset, limit: q.limit, media, links: live_links(refs.pages, wanted ?? "")?, items }
 }
 
 pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails { sql.Error, Fault } {
@@ -277,5 +286,5 @@ pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails
     }
     let related = resolve_items(refs.items, drafts)?
     for item in related { collect_refs(item.definitions, item.fields, mut refs) }
-    ItemListing { items, total, offset: q.offset, limit: q.limit, related, links: live_links(refs.pages)? }
+    ItemListing { items, total, offset: q.offset, limit: q.limit, related, links: live_links(refs.pages, "")? }
 }

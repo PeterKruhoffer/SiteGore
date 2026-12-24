@@ -49,11 +49,17 @@ priv fn live(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> ht
     let query = std.bytes.to_str(req.query()) ?? ""
     if route == "content" {
         let slug = param(req, "slug")
+        let language = param(req, "language")
+        if language.len() > 0 {
+            if live_content_in(slug, language)? is .Some(content) { return http.Response.json<Content>(200, content) }
+            return api_error(404, "nothing is published in $language for $slug")
+        }
         if live_content(slug)? is .Some(content) { return http.Response.json<Content>(200, content) }
         return http.Response.json<ApiError>(404, ApiError { error: "nothing is published at $slug", redirect: alias_target(slug)? })
     }
     if route == "pages" {
-        let q = Query { limit: std.u64.MAX, sort: [] }
+        let language = param(req, "language")
+        let q = Query { limit: std.u64.MAX, sort: [], language: if language.len() > 0 { .Some(language) } else { .None } }
         return http.Response.json<Vec<PageSummary>>(200, kept.with_try({ mut a => a.list(q)? }).pages)
     }
     if route == "query" {
@@ -75,7 +81,7 @@ priv fn live(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> ht
         let refs = Refs {}
         collect_refs(item.definitions, item.fields, mut refs)
         for other in found { collect_refs(other.definitions, other.fields, mut refs) }
-        return http.Response.json<OneItem>(200, OneItem { item, related: found, links: live_links(refs.pages)? })
+        return http.Response.json<OneItem>(200, OneItem { item, related: found, links: live_links(refs.pages, "")? })
     }
     if route == "preview" {
         let .Some(p) = read_preview_token(param(req, "token"))? else { return api_error(403, "the preview link is invalid or has expired") }

@@ -2,9 +2,16 @@
 /// are live right now.
 namespace sitegore
 
-pub fn live_links(ids: Vec<str>) -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
+/// Where links to the pages `ids` lead for a reader of `language`, as pages store it: to the live
+/// version in that language, or else to the page itself. Each keeps the ID that the field holds.
+pub fn live_links(ids: Vec<str>, language: str) -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
     if ids.len() == 0 { return [] }
-    sql"SELECT page_id AS id, slug, title FROM snapshots WHERE page_id IN ${sql.list(ids)} ORDER BY page_id".query_as<PageLink>()?
+    sql"""
+        SELECT p.id, coalesce(v.slug, s.slug) AS slug, coalesce(v.title, s.title) AS title FROM pages p
+            LEFT JOIN snapshots s ON s.page_id = p.id
+            LEFT JOIN snapshots v ON v.translation_group = p.translation_group AND v.language = $language
+        WHERE p.id IN ${sql.list(ids)} AND coalesce(v.slug, s.slug) IS NOT NULL ORDER BY p.id
+        """.query_as<PageLink>()?
 }
 
 /// The pages that items link to.
@@ -16,15 +23,26 @@ pub fn content_of(snap: Snapshot, drafts: bool) -> Content needs { sql.Db } fail
     let refs = page_refs(snap.page, snap.template, snap.component_types)
     let items = resolve_items(refs.items, drafts)?
     add_item_pages(items, mut refs)
+    let all = languages()?
     Content {
         page: snap.page.clone(), template: snap.template.clone(), component_types: snap.component_types.clone(),
-        media: snap.media.clone(), links: live_links(refs.pages)?, items,
+        media: snap.media.clone(), links: live_links(refs.pages, snap.page.language)?, items,
+        language: language_code(all, snap.page.language), translations: if all.len() == 0 { [] } else { live_versions(all, snap.page)? },
     }
 }
 
 pub fn live_content(slug: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM snapshots WHERE slug = $slug".scalar_opt<str>()? else { return .None }
     .Some(content_of(from_doc<Snapshot>(doc)?, false)?)
+}
+
+/// The live version in the language `code` of the page that is live at `slug`.
+pub fn live_content_in(slug: str, code: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
+    let language = stored_language(languages()?, code)?
+    let .Some(there) = sql"""
+        SELECT v.slug FROM snapshots s JOIN snapshots v ON v.translation_group = s.translation_group WHERE s.slug = $slug AND v.language = $language
+        """.scalar_opt<str>()? else { return .None }
+    live_content(there)?
 }
 
 /// Where a live alias leads.

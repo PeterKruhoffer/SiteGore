@@ -111,6 +111,11 @@ pub struct Page {
     fields: std.json.Value,
     revision: i64,
     published_revision: Option<i64> = .None,
+    /// The code of the language it is written in; empty for the site's main language.
+    @std.Json(omit_empty: true) language: str = "",
+    /// The ID of the page its language versions started from; empty on that page itself. See
+    /// languages.blood.
+    @std.Json(omit_empty: true) translation_group: str = "",
 }
 
 @derive(Eq, std.Json)
@@ -171,6 +176,10 @@ pub struct PublishedItem {
     @std.Json(omit_empty: true) unpublished: Option<bool> = .None,
 }
 
+/// Another language version of a page, as it is live.
+@derive(Eq, std.Json, sql.Row)
+pub struct PageVersion { language: str, id: str, slug: str, title: str }
+
 /// What a site renders: a snapshot plus the links and items that are live right now.
 @derive(std.Json)
 pub struct Content {
@@ -180,6 +189,9 @@ pub struct Content {
     media: Vec<Media> = [],
     links: Vec<PageLink> = [],
     items: Vec<PublishedItem> = [],
+    /// The page's language and its other live versions; left out while the site has one language.
+    @std.Json(omit_empty: true) language: str = "",
+    @std.Json(omit_empty: true) translations: Vec<PageVersion> = [],
 }
 
 @derive(Copy, Eq, Show)
