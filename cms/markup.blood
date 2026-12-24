@@ -725,12 +725,27 @@ pub fn convert_markup(defs: Vec<Field>, values: std.json.Value) -> std.json.Valu
     out.finish()
 }
 
+/// `defs` with starting values sent as Markdown or HTML turned into documents.
+pub fn convert_starting_values(defs: Vec<Field>) -> Vec<Field> {
+    let out = defs.clone()
+    for i in 0..out.len() {
+        out[i].fields = convert_starting_values(out[i].fields)
+        let .Some(value) = out[i].starting_value else { continue }
+        let one = std.json.object()
+        one.push(out[i].name, value.clone())
+        if convert_markup([out[i].clone()], one.finish()).get_view(out[i].name) is .Some(v) { out[i].starting_value = .Some(v.to_owned()) }
+    }
+    out
+}
+
 /// A page with rich-text values sent as Markdown or HTML turned into documents.
 pub fn convert_page_markup(mut page: Page, k: Known) {
     if k.template(page.template_id) is .Some(t) { page.fields = convert_markup(t.fields, page.fields) }
-    for i in 0..page.components.len() {
-        if k.component_type(page.components[i].type_id) is .Some(def) {
-            page.components[i].fields = convert_markup(def.fields, page.components[i].fields)
-        }
+    convert_component_markup(mut page.components, k)
+}
+
+pub fn convert_component_markup(mut components: Vec<Component>, k: Known) {
+    for i in 0..components.len() {
+        if k.component_type(components[i].type_id) is .Some(def) { components[i].fields = convert_markup(def.fields, components[i].fields) }
     }
 }

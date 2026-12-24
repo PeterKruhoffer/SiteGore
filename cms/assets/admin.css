@@ -52,6 +52,7 @@ button.icon:hover, a.icon:hover { background: var(--sunk); color: var(--ink); }
 .button:focus-within { outline: 2px solid var(--note); outline-offset: 2px; }
 .field { display: grid; gap: 5px; margin: 0 0 16px; min-width: 0; }
 .field > span:first-child, legend { font-weight: 550; font-size: .9rem; }
+.check > small { flex-basis: 100%; margin: -5px 0 0 24px; } [data-count] { justify-self: end; font-variant-numeric: tabular-nums; } small.full { color: var(--warn); font-weight: 550; }
 .req { margin-left: 7px; color: var(--soft); font-weight: 400; font-size: .8rem; }
 input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea { width: 100%; min-height: 36px; padding: 6px 10px; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--sheet); min-width: 0; }
 textarea { resize: vertical; field-sizing: content; }
@@ -118,7 +119,7 @@ main > section { margin-bottom: 32px; } main > section > .head { margin-bottom: 
 .definition > h2 { margin: 26px 0 8px; } .definition > .tools { margin-top: 28px; }
 .def-rows { display: grid; gap: 10px; margin: 10px 0; } .def-row { background: var(--sheet); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
 .def-main { display: grid; grid-template-columns: 1.3fr 1fr 1fr auto auto; gap: 0 12px; align-items: end; } .def-main .field { margin: 0; } .def-main .check { margin: 0 0 8px; } .def-tools { display: flex; justify-self: end; grid-column: -2; }
-.def-main + * { margin: 14px 0 0; } .sub-fields .def-row { background: var(--paper); }
+.def-main + *, .guide { margin: 14px 0 0; } .guide > summary { cursor: pointer; color: var(--soft); font-size: .867rem; width: fit-content; } .guide > summary:hover { color: var(--ink); } .guide[open] > summary { margin-bottom: 12px; } .guide > :last-child { margin-bottom: 0; } .guide-row { display: grid; grid-template-columns: 1fr; gap: 0 12px; } .guide-row:has(.field + .field) { grid-template-columns: minmax(0, 1fr) 150px; } .sub-fields .def-row { background: var(--paper); }
 .icon-rows { border: 0; padding: 0; margin: 14px 0 0; } .icon-rows legend { margin-bottom: 5px; } .icon-rows ul { list-style: none; padding: 0; display: grid; gap: 10px; } .icon-rows ul:not(:empty) { margin-bottom: 10px; }
 .icon-row { display: grid; grid-template-columns: 24px 1fr 1.6fr auto 1fr auto; gap: 0 12px; align-items: end; } .icon-row .field { margin: 0; } .icon-row .shown { height: 32px; } .icon-row img { width: 24px; height: 24px; object-fit: contain; }
 .icon-choices { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; } .icon-choices button { width: 44px; height: 44px; padding: 0; font-size: 24px; line-height: 1; background: #fff; }

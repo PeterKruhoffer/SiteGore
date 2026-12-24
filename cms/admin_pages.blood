@@ -58,7 +58,7 @@ fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails
         parents.push(kit.html"<option value=\"${p.slug}\" data-template=\"$template\"${flag("selected", p.slug == below)}>${p.slug} ${p.title}</option>")
     }
     for path in ctx.actor.paths { parents.push(option(path, path, path == below)) }
-    let templates = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", t.id == chosen)}><b>${t.name}</b><span>${t.description}</span></label>" for t in k.templates]
+    let templates = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", t.id == chosen)}><b>${t.name}</b><span>${t.description}</span>${starts_with(t, k)}</label>" for t in k.templates]
     screen(ctx, "New page", "/admin", false, kit.html"""
         <form class="narrow" method="post" action="/admin/pages/new">${token(ctx)}<h1>New page</h1>
         <label class="field"><span>Title</span><input name="title" required autofocus data-slug-source></label>
@@ -67,6 +67,15 @@ fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails
         <fieldset class="picks"><legend>Template</legend>$templates</fieldset>
         <div class="row"><button class="primary">Create page</button><a class="button quiet" href="/admin">Cancel</a></div></form>
         """)
+}
+
+priv fn starts_with(t: Template, k: Known) -> kit.html.Html {
+    kit.html.when(t.starting_components.len() > 0, kit.html"<span>Starts with ${starting_names(t.starting_components, k)}</span>")
+}
+
+/// The components placed on the page itself, by name: `Hero, Text, Text`.
+fn starting_names(components: Vec<Component>, k: Known) -> str {
+    std.text.join([type_name(k, c) for c in components if c.parent is .None], ", ")
 }
 
 fn create_page_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -239,7 +248,8 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
         if !place.allowed_component_types.contains(parts[2]) { fail .Bad { message: "That component is not allowed in $target" } }
         let id = random_hex(6)
         let after: str = if parts.len() > 4 { parts[4].clone() } else { "" }
-        let fresh = Component { id: id.clone(), type_id: parts[2].clone(), slot: target.clone(), parent: within.clone(), fields: empty_fields() }
+        let fields = match k.component_type(parts[2]) { .Some(def) => starting_fields(def.fields, k), .None => empty_fields() }
+        let fresh = Component { id: id.clone(), type_id: parts[2].clone(), slot: target.clone(), parent: within.clone(), fields }
         let .Some(at) = page.components.find_index({ c => c.id == after && c.slot == target && c.parent == within }) else {
             page.components.push(fresh)
             return "c-$id"
@@ -257,10 +267,14 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
         // entry-add:c.<id>.<group>, and the others with .<number> after it.
         let path = std.text.split(target, ".")
         let index: Option<u64> = if verb == "entry-add" { .None } else { (try std.num.parse_u64(path[path.len() - 1])).ok() }
-        if path[0] == "f" && path.len() >= 2 { page.fields = change_entries(page.fields, verb, path[1], index) }
+        if path[0] == "f" && path.len() >= 2 {
+            if k.template(page.template_id) is .Some(t) { page.fields = change_entries(t.fields, page.fields, verb, path[1], index, k) }
+        }
         if path[0] == "c" && path.len() >= 3 {
             if page.components.find_index({ c => c.id == path[1] }) is .Some(i) {
-                page.components[i].fields = change_entries(page.components[i].fields, verb, path[2], index)
+                if k.component_type(page.components[i].type_id) is .Some(def) {
+                    page.components[i].fields = change_entries(def.fields, page.components[i].fields, verb, path[2], index, k)
+                }
                 return "c-${path[1]}"
             }
         }
@@ -528,7 +542,7 @@ priv fn details_pane(page: Page, template: Template, ch: Choices) -> kit.html.Ht
 }
 
 priv fn search_pane(page: Page, ch: Choices) -> kit.html.Html {
-    let image = media_input(.Media, "seo.image", page.seo.image ?? "", kit.html"Image when shared", ch)
+    let image = media_input(.Media, "seo.image", page.seo.image ?? "", kit.html"Image when shared", ch, kit.html.none())
     kit.html"""
         <label class="field"><span>Title in search results</span><input name="seo.title" value="${page.seo.title}" placeholder="${page.title}"></label>
         <label class="field"><span>Description</span><textarea name="seo.description" rows="3">${page.seo.description}</textarea><small>About 150 characters show in search results.</small></label>$image

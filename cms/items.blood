@@ -42,7 +42,9 @@ pub fn list_item_history(id: str) -> Vec<HistoryRow> needs { sql.Db } fails { sq
 pub fn create_item(actor: Actor, type_id: str, name: str) -> Item needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let item = Item { id: "${slug_or(name, "item")}-${random_hex(4)}", type_id: type_id.clone(), name: name.trim(), fields: empty_fields(), revision: 1 }
     if item.name.len() == 0 { fail .Bad { message: "Give it a name" } }
-    if known()?.item_type(type_id) is .None { fail .Bad { message: "Choose what kind of content it is" } }
+    let k = known()?
+    let .Some(def) = k.item_type(type_id) else { fail .Bad { message: "Choose what kind of content it is" } }
+    item.fields = starting_fields(def.fields, k)
     store_item(actor, item)?
     item
 }
@@ -231,7 +233,7 @@ pub fn resolve_items(ids: Vec<str>, drafts: bool) -> Vec<PublishedItem> needs { 
 pub fn published_item(s: ItemSnapshot) -> PublishedItem {
     PublishedItem {
         id: s.item.id.clone(), type_id: s.item.type_id.clone(), name: s.item.name.clone(), fields: s.item.fields.clone(),
-        revision: s.item.revision, definitions: s.item_type.fields.clone(), media: s.media.clone(),
+        revision: s.item.revision, definitions: site_fields(s.item_type.fields), media: s.media.clone(),
     }
 }
 

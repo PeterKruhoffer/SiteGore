@@ -90,7 +90,7 @@ fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     if parts[0].starts_with("entry-") && parts.len() > 1 {
         let path = std.text.split(parts[1], ".")
         let index: Option<u64> = if parts[0] == "entry-add" { .None } else { (try std.num.parse_u64(path[path.len() - 1])).ok() }
-        if path.len() >= 2 { next.fields = change_entries(next.fields, parts[0], path[1], index) }
+        if path.len() >= 2 { next.fields = change_entries(def.fields, next.fields, parts[0], path[1], index, k) }
     }
     if next != item { item = save_item(ctx.actor, move next)? }
     if quick {

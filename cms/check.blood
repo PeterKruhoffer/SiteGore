@@ -3,12 +3,14 @@ namespace sitegore
 
 /// One thing wrong with a draft. `at` is the component it belongs to, or "" for the page itself.
 /// `missing` marks a required value that is still empty: a draft may have those, a publication not.
+/// `gone` marks a value that names a file, page or shared item this installation does not have.
 @derive(Eq, Show)
 pub struct Problem {
     at: str,
     field: str,
     message: str,
     missing: bool = false,
+    gone: bool = false,
 }
 
 /// The media, pages and items that field values name.
@@ -271,6 +273,35 @@ priv fn wrong(mut out: Vec<Problem>, at: str, field: str, move message: str) {
     out.push(Problem { at: at.clone(), field: field.clone(), message })
 }
 
+priv fn gone(mut out: Vec<Problem>, at: str, field: str, move message: str) {
+    out.push(Problem { at: at.clone(), field: field.clone(), message, gone: true })
+}
+
+/// How long `text` is as browsers count it for `maxlength`: most characters count as one, those
+/// outside the Basic Multilingual Plane, such as emoji, as two, and a line end as one.
+pub fn text_length(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { if c != 13 { n += if c > 0xFFFF { 2 } else { 1 } } }
+    n
+}
+
+/// The [[text_length]] of the words in a rich text. Formats and new paragraphs count nothing.
+pub fn rich_length(raw: str) -> u64 {
+    if !raw.starts_with("{") { return text_length(raw) }
+    rich_node_length(std.json.Value.parse(raw) ?? .Null, 0)
+}
+
+priv fn rich_node_length(node: std.json.Value, depth: u64) -> u64 {
+    if depth > sitegore.kit.MAX_RICH_DEPTH { return 0 }
+    let n = text_length(text_of(node, "text"))
+    if node.get_view("content") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { n += rich_node_length(child, depth + 1) }
+        }
+    }
+    n
+}
+
 /// `prefix` is the group entry the values sit in, such as `cards/0/`.
 fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str, prefix: str, mut out: Vec<Problem>) {
     for def in defs {
@@ -282,6 +313,10 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
             continue
         }
         let .Some(value) = values.get_view(def.name) else { continue }
+        if def.max_length is .Some(max) {
+            let n = if def.kind == .Richtext { rich_length(raw) } else { text_length(raw) }
+            if n > max { wrong(mut out, at, path, "${def.label} holds at most $max characters, and has $n") }
+        }
         match def.kind {
             .Text | .Textarea => if !value.is_str() { wrong(mut out, at, path, "${def.label} must be text") },
             .Boolean => if !value.is_bool() { wrong(mut out, at, path, "${def.label} must be yes or no") },
@@ -289,13 +324,13 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
             .Url => if !sitegore.kit.is_safe_url(raw) {
                 wrong(mut out, at, path, "${def.label} must be a path such as /about, or a full https:// address")
             } else if is_media_path(raw) is .Some(id) {
-                if !known.media.contains(id) { wrong(mut out, at, path, "${def.label} links to a file that is no longer in the library") }
+                if !known.media.contains(id) { gone(mut out, at, path, "${def.label} links to a file that is no longer in the library") }
             },
             .Date => if !is_date(raw) { wrong(mut out, at, path, "${def.label} must be a date such as 2026-12-24") },
             .Select => if !def.options.any({ o => o.value == raw }) { wrong(mut out, at, path, "${def.label} must be one of its options") },
-            .Media => if !known.is_image(raw) { wrong(mut out, at, path, "${def.label} names an image that is no longer in the library") },
-            .File => if (known.media.get_cloned(raw) ?? "") != "application/pdf" { wrong(mut out, at, path, "${def.label} names a PDF that is no longer in the library") },
-            .Page => if !known.pages.contains(raw) { wrong(mut out, at, path, "${def.label} links to a page that no longer exists") },
+            .Media => if !known.is_image(raw) { gone(mut out, at, path, "${def.label} names an image that is no longer in the library") },
+            .File => if (known.media.get_cloned(raw) ?? "") != "application/pdf" { gone(mut out, at, path, "${def.label} names a PDF that is no longer in the library") },
+            .Page => if !known.pages.contains(raw) { gone(mut out, at, path, "${def.label} links to a page that no longer exists") },
             .Item => check_item_ref(def, raw, known, at, path, mut out),
             .Items => for i in 0..value.len() {
                 if value.at_view(i) is .Some(v) { check_item_ref(def, v.as_str() ?? "", known, at, path, mut out) }
@@ -305,7 +340,7 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
                 let refs = Refs {}
                 collect_refs([def.clone()], values, mut refs)
                 for id in refs.media {
-                    if !known.media.contains(id) { wrong(mut out, at, path, "${def.label} links to a file that is no longer in the library") }
+                    if !known.media.contains(id) { gone(mut out, at, path, "${def.label} links to a file that is no longer in the library") }
                 }
             },
             .Group => if !value.is_array() {
@@ -321,7 +356,7 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
 
 priv fn check_item_ref(def: Field, id: str, known: Known, at: str, path: str, mut out: Vec<Problem>) {
     match known.items.get_cloned(id) {
-        .None => wrong(mut out, at, path, "${def.label} names shared content that no longer exists"),
+        .None => gone(mut out, at, path, "${def.label} names shared content that no longer exists"),
         .Some(type_id) => if !def.item_types.contains(type_id) { wrong(mut out, at, path, "${def.label} does not accept that kind of shared content") },
     }
 }
@@ -456,6 +491,17 @@ pub fn check_definition_fields(fields: Vec<Field>, known: Known, in_group: bool)
             }
             check_icons(f.label, rt.icons, known)?
         }
+        if f.max_length is .Some(max) {
+            if f.kind != .Text && f.kind != .Textarea && f.kind != .Richtext { fail .Bad { message: "${f.label}: only text, long text and rich text have a maximum length" } }
+            if max == 0 { fail .Bad { message: "${f.label} must hold at least one character" } }
+        }
+        if f.starting_value is .Some(value) {
+            if !can_start(f.kind) { fail .Bad { message: "${f.label}: a field of this kind cannot have a starting value" } }
+            if f.kind != .Boolean && f.kind != .Number && !value.is_str() { fail .Bad { message: "The starting value of ${f.label} must be text" } }
+            let problems: Vec<Problem> = []
+            check_values([f.clone()], starting_values([f.clone()]), known, "", "", mut problems)
+            for p in problems { if !p.missing && !p.gone { fail .Bad { message: "The starting value does not fit. ${p.message}" } } }
+        }
         if f.kind == .Group {
             if in_group { fail .Bad { message: "${f.label}: a group cannot hold another group" } }
             if f.fields.len() == 0 { fail .Bad { message: "${f.label} needs at least one field of its own" } }
@@ -489,6 +535,84 @@ pub fn is_icon_id(id: str) -> bool {
     if id.len() == 0 || id.len() > 200 { return false }
     for i in 0..id.len() { if !(std.text.is_ascii_alnum(id.byte(i)) || id.byte(i) == '-' || id.byte(i) == '_') { return false } }
     true
+}
+
+/// Whether a field of this kind may have a starting value. Those that name a page, a file or
+/// shared content may not: a definition moves between installations, and what it names does not.
+pub fn can_start(kind: Kind) -> bool {
+    match kind {
+        .Text | .Textarea | .Url | .Richtext | .Boolean | .Number | .Date | .Select => true,
+        .Media | .File | .Page | .Item | .Items | .Group => false,
+    }
+}
+
+priv fn starting_values(defs: Vec<Field>) -> std.json.Value {
+    let out = std.json.object()
+    for def in defs { if def.starting_value is .Some(v) { out.push(def.name, v.clone()) } }
+    out.finish()
+}
+
+/// What `defs` hold in a new page, component, shared item or group entry.
+pub fn starting_fields(defs: Vec<Field>, known: Known) -> std.json.Value { without_gone(defs, starting_values(defs), known) }
+
+/// `values` without those that name a file, page or shared item that is not here. Rich text that
+/// links to such a file keeps its words and loses its links.
+priv fn without_gone(defs: Vec<Field>, values: std.json.Value, known: Known) -> std.json.Value {
+    let out = std.json.object()
+    for def in defs {
+        let .Some(value) = values.get_view(def.name) else { continue }
+        let problems: Vec<Problem> = []
+        check_values([def.clone()], values, known, "", "", mut problems)
+        if !problems.any({ p => p.gone }) { out.push(def.name, value.to_owned()); continue }
+        if def.kind == .Items || def.kind == .Group {
+            let kept: Vec<str> = []
+            for i in 0..value.len() {
+                let .Some(v) = value.at_view(i) else { break }
+                if def.kind == .Group { kept.push(without_gone(def.fields, v, known).encode()) }
+                else if known.items.contains(v.as_str() ?? "") { kept.push(v.encode()) }
+            }
+            out.push(def.name, std.json.Value.parse("[${std.text.join(kept, ",")}]") ?? std.json.Value.Null)
+        }
+        if def.kind == .Richtext {
+            let plain = [f.clone() for f in rich_features(def) if f != "link"]
+            out.push(def.name, std.json.Value.Str(html_to_rich(sitegore.kit.rich_text_html(value.as_str() ?? "", "", rich_icons(def)).into_str(), plain, rich_icon_ids(def))))
+        }
+    }
+    out.finish()
+}
+
+/// The components a new page on `template` starts with, under IDs of their own.
+pub fn starting_components(template: Template, known: Known) -> Vec<Component> needs { std.sys.Random } {
+    let out = template.starting_components.clone()
+    for i in 0..out.len() {
+        if known.component_type(out[i].type_id) is .Some(def) { out[i].fields = without_gone(def.fields, out[i].fields, known) }
+    }
+    fresh_ids(mut out)
+    out
+}
+
+/// Gives a copied list of components new IDs, and keeps each inside the one it was in.
+pub fn fresh_ids(mut components: Vec<Component>) needs { std.sys.Random } {
+    let ids = Map.new<str, str>()
+    for c in components { ids.insert(c.id.clone(), random_hex(6)) }
+    for i in 0..components.len() {
+        components[i].id = ids.get_cloned(components[i].id) ?? ""
+        if components[i].parent is .Some(p) { components[i].parent = ids.get_cloned(p) }
+    }
+}
+
+/// Why a new page on `template` could not hold what the template starts it with, or `.None`.
+/// What names something that is not here is no reason: the new page leaves it out.
+pub fn starting_problem(template: Template, known: Known) -> Option<str> {
+    let page = Page { id: "", title: "New", slug: "/", template_id: template.id.clone(), components: template.starting_components.clone(), fields: empty_fields(), revision: 1 }
+    for p in check_page(page, known) { if !p.missing && !p.gone { return .Some(p.message.clone()) } }
+    .None
+}
+
+/// `fields` as sites get them. Help texts, limits and starting values are for editors, and a
+/// change to them must not count as a change to a page that waits for review.
+pub fn site_fields(fields: Vec<Field>) -> Vec<Field> {
+    [Field { help: "", max_length: .None, starting_value: .None, fields: site_fields(f.fields), ..f.clone() } for f in fields]
 }
 
 priv fn is_field_name(name: str) -> bool {

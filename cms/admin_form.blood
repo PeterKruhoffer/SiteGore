@@ -93,36 +93,45 @@ fn input(def: Field, values: std.json.Value, name: str, ch: Choices) -> kit.html
     let raw = text_of(values, def.name)
     let mark = if def.required { kit.html"<span class=\"req\" title=\"Required to publish\">Required</span>" } else { kit.html.none() }
     let label = kit.html"${def.label}$mark"
+    let help = help_of(def)
+    let counted = match def.max_length { .Some(max) => kit.html" data-limit=\"$max\"", .None => kit.html.none() }
+    let limit = match def.max_length { .Some(max) => kit.html" maxlength=\"$max\"$counted", .None => kit.html.none() }
     match def.kind {
-        .Text => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input name=\"$name\" value=\"$raw\"></label>",
-        .Url => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input name=\"$name\" value=\"$raw\" list=\"site-paths\" placeholder=\"/about or https://…\" autocomplete=\"off\"></label>",
-        .Textarea => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><textarea name=\"$name\" rows=\"3\">$raw</textarea></label>",
-        .Date => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input type=\"date\" name=\"$name\" value=\"$raw\"></label>",
+        .Text => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input name=\"$name\" value=\"$raw\"$limit>$help</label>",
+        .Url => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input name=\"$name\" value=\"$raw\" list=\"site-paths\" placeholder=\"/about or https://…\" autocomplete=\"off\">$help</label>",
+        .Textarea => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><textarea name=\"$name\" rows=\"3\"$limit>$raw</textarea>$help</label>",
+        .Date => kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><input type=\"date\" name=\"$name\" value=\"$raw\">$help</label>",
         .Number => {
             let n = match values.get_view(def.name) { .Some(v) => if v.is_number() { v.encode() } else { "" }, .None => "" }
-            kit.html"<label class=\"field short\" data-field=\"$name\"><span>$label</span><input type=\"number\" step=\"any\" name=\"$name\" value=\"$n\"></label>"
+            kit.html"<label class=\"field short\" data-field=\"$name\"><span>$label</span><input type=\"number\" step=\"any\" name=\"$name\" value=\"$n\">$help</label>"
         },
         .Boolean => {
             let on = match values.get_view(def.name) { .Some(v) => v.as_bool() ?? false, .None => false }
-            kit.html"<label class=\"check\" data-field=\"$name\"><input type=\"checkbox\" name=\"$name\" value=\"true\"${flag("checked", on)}><span>${def.label}</span></label>"
+            kit.html"<label class=\"check\" data-field=\"$name\"><input type=\"checkbox\" name=\"$name\" value=\"true\"${flag("checked", on)}><span>${def.label}</span>$help</label>"
         },
         .Select => {
             let options = [option(o.value, o.label, o.value == raw) for o in def.options]
-            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Not set</option>$options</select></label>"
+            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Not set</option>$options</select>$help</label>"
         },
         .Page => {
             let options = [option(p.id, "${p.title} (${p.slug})", p.id == raw) for p in ch.pages]
-            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">No page</option>$options</select></label>"
+            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">No page</option>$options</select>$help</label>"
         },
         .Item => {
             let options = [option(i.id, i.name, i.id == raw) for i in ch.items if def.item_types.contains(i.type_id)]
-            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Nothing chosen</option>$options</select></label>"
+            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Nothing chosen</option>$options</select>$help</label>"
         },
         .Items => items_input(def, values, name, label, ch),
-        .Richtext => rich_input(name, raw, label, def, ch.site),
-        .Media | .File => media_input(def.kind, name, raw, label, ch),
+        .Richtext => rich_input(name, raw, label, def, ch.site, counted, help),
+        .Media | .File => media_input(def.kind, name, raw, label, ch, help),
         .Group => group_input(def, values, name, label, ch),
     }
+}
+
+/// The field's help text and, for one with a limit, how much of it is used, which the script keeps.
+priv fn help_of(def: Field) -> kit.html.Html {
+    let help = kit.html.when(def.help.len() > 0, kit.html"<small>${def.help}</small>")
+    match def.max_length { .Some(max) => kit.html"$help<small data-count>At most $max characters</small>", .None => help }
 }
 
 pub fn option(value: str, label: str, chosen: bool) -> kit.html.Html { kit.html"<option value=\"$value\"${flag("selected", chosen)}>$label</option>" }
@@ -144,12 +153,12 @@ fn items_input(def: Field, values: std.json.Value, name: str, label: kit.html.Ht
     kit.html"""
         <div class="field" data-field="$name" data-items="$name"><span>$label</span>
         <ol class="picked">$chosen</ol>
-        <select aria-label="Add to ${def.label}" data-add-item><option value="">Add…</option>$options</select></div>
+        <select aria-label="Add to ${def.label}" data-add-item><option value="">Add…</option>$options</select>${help_of(def)}</div>
         """
 }
 
 /// A rich-text editor whose toolbar offers only the formats and icons `def` allows.
-fn rich_input(name: str, raw: str, label: kit.html.Html, def: Field, site: str) -> kit.html.Html {
+fn rich_input(name: str, raw: str, label: kit.html.Html, def: Field, site: str, limit: kit.html.Html, help: kit.html.Html) -> kit.html.Html {
     let features = rich_features(def)
     let icons = [kit.RichIcon { src: icon_src(i.src, site), ..i.clone() } for i in rich_icons(def)]
     let shown = kit.html.Html.trusted(kit.rich_text_html(raw, "", icons).into_str())
@@ -170,14 +179,14 @@ fn rich_input(name: str, raw: str, label: kit.html.Html, def: Field, site: str) 
     kit.html"""
         <div class="field" data-field="$name"><span>$label</span><div class="rich" data-rich data-features="${std.text.join(features, " ")}" data-icons="${std.json.encode<Vec<kit.RichIcon>>(icons)}">
         <div class="rich-tools" role="toolbar">$styles$buttons</div>
-        <div class="rich-body" contenteditable="true" role="textbox" aria-multiline="true">$shown</div>
-        <textarea name="$name" hidden>$raw</textarea></div></div>
+        <div class="rich-body" contenteditable="true" role="textbox" aria-multiline="true"$limit>$shown</div>
+        <textarea name="$name" hidden>$raw</textarea></div>$help</div>
         """
 }
 
 priv fn rich_tool(features: Vec<str>, feature: str, move button: kit.html.Html) -> kit.html.Html { kit.html.when(features.contains(feature), button) }
 
-fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choices) -> kit.html.Html {
+fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choices, help: kit.html.Html) -> kit.html.Html {
     let what = if kind == .File { "file" } else { "image" }
     let shown = match ch.media.find({ m => m.id == raw }) {
         .Some(m) => media_thumb(m),
@@ -186,7 +195,7 @@ fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choice
     kit.html"""
         <div class="field" data-field="$name"><span>$label</span><div class="media-field" data-media="$what">
         <input type="hidden" name="$name" value="$raw"><div class="media-now">$shown</div>
-        <div class="row"><button type="button" class="quiet" data-choose-media>Choose $what</button><button type="button" class="quiet" data-clear-media${flag("hidden", raw.len() == 0)}>Remove</button></div></div></div>
+        <div class="row"><button type="button" class="quiet" data-choose-media>Choose $what</button><button type="button" class="quiet" data-clear-media${flag("hidden", raw.len() == 0)}>Remove</button></div></div>$help</div>
         """
 }
 
@@ -213,7 +222,7 @@ fn group_input(def: Field, values: std.json.Value, name: str, label: kit.html.Ht
         }
     }
     kit.html"""
-        <div class="field group" data-field="$name"><span>$label</span>$entries
+        <div class="field group" data-field="$name"><span>$label</span>${help_of(def)}$entries
         <button name="do" value="entry-add:$name" class="add">${icon("plus")}Add to ${def.label}</button></div>
         """
 }
@@ -229,14 +238,17 @@ priv fn entry_title(defs: Vec<Field>, entry: std.json.Value, i: u64) -> str {
     "Entry ${i + 1}"
 }
 
-/// Applies an `entry-…` button to the group at `path` inside `values`: `cards` or `cards.2`.
-pub fn change_entries(values: std.json.Value, action: str, group: str, at: Option<u64>) -> std.json.Value {
+/// Applies an `entry-…` button to the group called `group` among `defs`. A new entry has the
+/// starting values of the group's fields.
+pub fn change_entries(defs: Vec<Field>, values: std.json.Value, action: str, group: str, at: Option<u64>, k: Known) -> std.json.Value {
     let entries: Vec<str> = []
     if values.get_view(group) is .Some(list) {
         for i in 0..list.len() { if list.at_view(i) is .Some(v) { entries.push(v.encode()) } }
     }
     let i = at ?? 0
-    if action == "entry-add" { entries.push("{}") }
+    if action == "entry-add" {
+        entries.push(match defs.find({ d => d.name == group }) { .Some(def) => starting_fields(def.fields, k).encode(), .None => "{}" })
+    }
     if action == "entry-remove" && i < entries.len() { let _ = try entries.remove(i) }
     if action == "entry-up" && i > 0 && i < entries.len() { entries.swap(i, i - 1) }
     if action == "entry-down" && i < entries.len() && i + 1 < entries.len() { entries.swap(i, i + 1) }

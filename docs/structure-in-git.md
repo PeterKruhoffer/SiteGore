@@ -58,6 +58,8 @@ A GitHub Actions job that pushes the repository's structure, with the key as a s
 
 The folder holds `templates/<id>.json`, `component-types/<id>.json`, `item-types/<id>.json` and `sitegore-structure.json`, which marks it as an export. An unchanged definition always gives the same file, and a formatting-only edit counts as no change.
 
+Help texts, limits and starting values are part of a field, as `help`, `max_length` and `starting_value`. What a template starts new pages with is in its file as `starting_components`. Those components can name pictures, pages and shared content, which stay out of Git: where one is missing, new pages leave that value out.
+
 The installation remembers what it and the files last agreed on. A first pull into a new folder writes everything. After that, each command can tell which side changed a definition:
 
 - `pull` copies only what changed in the CMS, deletions included, and lists changes in the files that are not pushed yet without touching them.

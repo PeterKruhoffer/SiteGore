@@ -36,7 +36,9 @@ fn snapshot_unchecked(move page: Page, k: Known) -> Snapshot needs { sql.Db } fa
     page.components = visible_components(page.components)
     let .Some(template) = k.template(page.template_id) else { fail .Bad { message: "The page's template no longer exists" } }
     let refs = page_refs(page, template, k.component_types)
-    let used: Vec<ComponentType> = [t.clone() for t in k.component_types if page.components.any({ c => c.type_id == t.id })]
+    let used: Vec<ComponentType> = [ComponentType { fields: site_fields(t.fields), ..t.clone() } for t in k.component_types if page.components.any({ c => c.type_id == t.id })]
+    template.fields = site_fields(template.fields)
+    template.starting_components = []
     Snapshot { page, template, component_types: used, media: media_by_ids(refs.media)? }
 }
 
