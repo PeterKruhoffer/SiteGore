@@ -23,6 +23,14 @@ services:
       SITEGORE_OIDC_CLIENT_ID: ${SITEGORE_OIDC_CLIENT_ID:-}
       SITEGORE_OIDC_CLIENT_SECRET: ${SITEGORE_OIDC_CLIENT_SECRET:-}
       SITEGORE_OIDC_LABEL: ${SITEGORE_OIDC_LABEL:-}
+      # Optional: email about reviews, sent through your mail server; see docs/deployment.md.
+      SITEGORE_PUBLIC_URL: ${SITEGORE_CMS_URL:-http://localhost:3000}
+      SITEGORE_MAIL_FROM: ${SITEGORE_MAIL_FROM:-}
+      SITEGORE_SMTP_HOST: ${SITEGORE_SMTP_HOST:-}
+      SITEGORE_SMTP_PORT: ${SITEGORE_SMTP_PORT:-}
+      SITEGORE_SMTP_USER: ${SITEGORE_SMTP_USER:-}
+      SITEGORE_SMTP_PASSWORD: ${SITEGORE_SMTP_PASSWORD:-}
+      SITEGORE_SMTP_TLS: ${SITEGORE_SMTP_TLS:-}
       # Optional: keep uploaded files outside PostgreSQL, in an S3-compatible bucket, in Azure, or
       # with file:///app/media in the media_data volume below; see docs/deployment.md.
       SITEGORE_MEDIA_STORE: ${SITEGORE_MEDIA_STORE:-}

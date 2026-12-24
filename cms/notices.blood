@@ -1,0 +1,241 @@
+/// Tells people about reviews: reviewers by email that something waits for them, and editors in the
+/// admin and by email what was decided. A notice is written in the transaction that makes the
+/// change, so it exists exactly when its change does. Email is sent later by a task of its own, so a
+/// slow or broken mail server holds nothing up. Without a mail server the notices still show.
+namespace sitegore
+
+/// How long email that cannot be sent is tried again.
+const MAIL_SECONDS: i64 = 24 * 60 * 60
+const NOTICE_SECONDS: i64 = 90 * 24 * 60 * 60
+
+const NOTICES: str = """
+    CREATE TABLE notices(
+        id BIGSERIAL PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, event TEXT NOT NULL,
+        page_id TEXT REFERENCES pages(id) ON DELETE CASCADE, item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
+        title TEXT NOT NULL, slug TEXT NOT NULL, by_name TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '', publish_at BIGINT,
+        at BIGINT NOT NULL, seen BOOLEAN NOT NULL DEFAULT false,
+        mail_at BIGINT, mail_tries BIGINT NOT NULL DEFAULT 0, mailed_at BIGINT, mail_error TEXT NOT NULL DEFAULT '',
+        batch BIGINT NOT NULL DEFAULT txid_current());
+    CREATE INDEX notices_member ON notices(member_id, id DESC);
+    CREATE INDEX notices_mail ON notices(mail_at) WHERE mail_at IS NOT NULL;
+    ALTER TABLE members ADD COLUMN review_mail BOOLEAN NOT NULL DEFAULT true;
+    """
+
+/// What a review is about. Shared content has no path.
+pub struct Reviewed { page_id: Option<str> = .None, item_id: Option<str> = .None, title: str, slug: str = "" }
+
+/// What the CMS remembers about sending email. The password stays in the process that sends.
+@derive(std.Json)
+pub struct MailSetup { host: str, from: str, url: str }
+
+/// Remembers that email is on, or turns it off and forgets what waited. Returns why the settings
+/// cannot be used, or "".
+pub fn configure_mail(server: Option<MailServer>, url: str) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(s) = server else {
+        let _ = sql"DELETE FROM settings WHERE key = 'mail'".exec()?
+        let _ = sql"UPDATE notices SET mail_at = NULL WHERE mail_at IS NOT NULL".exec()?
+        return ""
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) || !sitegore.kit.is_safe_url(url) {
+        return "Set SITEGORE_PUBLIC_URL to the address people open the CMS at, such as https://cms.example.com, for the links in email"
+    }
+    let base = if url.ends_with("/") { "${url[0..url.len() - 1]}" } else { url.clone() }
+    set_setting("mail", std.json.encode<MailSetup>(MailSetup { host: s.host.clone(), from: s.from.clone(), url: base }))?
+    ""
+}
+
+pub fn mail_setup() -> Option<MailSetup> needs { sql.Db } fails { sql.Error } {
+    let raw = setting("mail")?
+    if raw.len() == 0 { return .None }
+    (try std.json.decode<MailSetup>(raw)).ok()
+}
+
+// ---- Writing notices ----
+
+/// Emails everyone who can decide on `what`, except the member who submitted it.
+fn tell_reviewers(actor: Actor, what: Reviewed, publish_at: Option<i64>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    forget_requests(what)?
+    if mail_setup()? is .None { return }
+    let t = now()
+    let _ = sql"""
+        INSERT INTO notices(member_id, event, page_id, item_id, title, slug, by_name, publish_at, at, mail_at)
+        SELECT id, 'submitted', ${what.page_id}, ${what.item_id}, ${what.title}, ${what.slug}, ${actor.name}, $publish_at, $t, $t
+        FROM members WHERE role IN ('admin', 'reviewer') AND id <> ${actor.id} AND email <> '' AND review_mail ORDER BY id
+        """.exec()?
+}
+
+/// Tells whoever submitted `what` that it was approved or that changes are asked for. Nobody hears
+/// about their own decision.
+fn tell_submitter(submitter: str, actor_id: str, event: str, what: Reviewed, comment: str, publish_at: Option<i64>) -> ()
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    forget_requests(what)?
+    let t = now()
+    let _ = sql"DELETE FROM notices WHERE at < ${t - NOTICE_SECONDS}".exec()?
+    let mail_at: Option<i64> = if mail_setup()? is .Some(_) { .Some(t) } else { .None }
+    let _ = sql"""
+        INSERT INTO notices(member_id, event, page_id, item_id, title, slug, by_name, comment, publish_at, at, mail_at)
+        SELECT id, $event, ${what.page_id}, ${what.item_id}, ${what.title}, ${what.slug},
+            coalesce((SELECT name FROM members WHERE id = $actor_id), $actor_id), ${comment.trim()}, $publish_at, $t,
+            CASE WHEN email <> '' AND review_mail THEN $mail_at::bigint END
+        FROM members WHERE id = $submitter AND id <> $actor_id
+        """.exec()?
+}
+
+/// Stops email that asks for a review nobody needs to do any more.
+priv fn forget_requests(what: Reviewed) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        UPDATE notices SET mail_at = NULL WHERE mail_at IS NOT NULL AND event = 'submitted'
+            AND (page_id = ${what.page_id} OR item_id = ${what.item_id})
+        """.exec()?
+}
+
+/// Sends the administrator an email, to check the settings.
+fn send_test_mail(actor: Actor) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if mail_setup()? is .None { fail .Bad { message: "Email is not set up" } }
+    let t = now()
+    let queued = sql"""
+        INSERT INTO notices(member_id, event, title, slug, by_name, at, mail_at)
+        SELECT id, 'test', 'Test email', '', name, $t, $t FROM members WHERE id = ${actor.id} AND email <> ''
+        """.exec()?
+    if queued == 0 { fail .Bad { message: "Give yourself an email address first, under Members" } }
+}
+
+// ---- Reading them ----
+
+/// A decision about something the member submitted.
+@derive(sql.Row)
+pub struct Decision {
+    id: i64, event: str, page_id: Option<str>, item_id: Option<str>, title: str, slug: str, by_name: str, comment: str, publish_at: Option<i64>, at: i64, seen: bool,
+}
+
+pub fn unseen_decisions(member_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM notices WHERE member_id = $member_id AND event IN ('approved', 'changes_requested') AND NOT seen".scalar<i64>()?
+}
+
+/// The member's latest decisions, newest first, which count as seen from now on.
+pub fn read_decisions(member_id: str) -> Vec<Decision> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, event, page_id, item_id, title, slug, by_name, comment, publish_at, at, seen FROM notices
+        WHERE member_id = $member_id AND event IN ('approved', 'changes_requested') ORDER BY id DESC LIMIT 20
+        """.query_as<Decision>()?
+    if rows.any({ r => !r.seen }) {
+        let _ = sql"UPDATE notices SET seen = true WHERE member_id = $member_id AND NOT seen AND id <= ${rows[0].id}".exec()?
+    }
+    rows
+}
+
+/// Whether the member wants email about reviews, and the address it goes to.
+@derive(sql.Row)
+pub struct MailChoice { email: str, review_mail: bool }
+
+pub fn mail_choice(member_id: str) -> MailChoice needs { sql.Db } fails { sql.Error } {
+    sql"SELECT email, review_mail FROM members WHERE id = $member_id".query_one<MailChoice>()?
+}
+
+pub fn set_mail_choice(actor: Actor, wanted: bool) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE members SET review_mail = $wanted WHERE id = ${actor.id}".exec()?
+}
+
+/// One email for the administrator's list: where it goes and what became of it.
+@derive(sql.Row)
+pub struct MailRow { email: str, event: str, title: str, at: i64, mail_at: Option<i64>, mail_tries: i64, mailed_at: Option<i64>, mail_error: str }
+
+pub fn list_mail(actor: Actor) -> Vec<MailRow> needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    sql"""
+        SELECT m.email, n.event, n.title, n.at, n.mail_at, n.mail_tries, n.mailed_at, n.mail_error FROM notices n JOIN members m ON m.id = n.member_id
+        WHERE n.mail_at IS NOT NULL OR n.mailed_at IS NOT NULL OR n.mail_error <> '' ORDER BY n.id DESC LIMIT 20
+        """.query_as<MailRow>()?
+}
+
+// ---- Sending email ----
+
+@derive(sql.Row)
+struct DueMail {
+    id: i64, event: str, page_id: Option<str>, item_id: Option<str>, title: str, slug: str, by_name: str, comment: str, publish_at: Option<i64>, at: i64,
+    email: str, wanted: bool,
+}
+
+/// Sends the email that is due, and returns how many messages went out. What one transaction told a
+/// member, such as a group sent for review, is one message. Taking notices moves their next try ahead first, by a minute and then twice as long each time up to an hour, so a crash or a
+/// second server cannot send it over and over. Trouble with the server ends the round.
+pub fn send_due_mail() -> u64 needs { sql.Db, Mail, std.sys.Clock } fails { sql.Error } {
+    let sent: u64 = 0
+    let .Some(setup) = mail_setup()? else { return 0 }
+    while true {
+        let t = now()
+        let _ = sql"UPDATE notices SET mail_at = NULL WHERE mail_at <= $t AND at < ${t - MAIL_SECONDS}".exec()?
+        // Rows a review is changing right now are skipped, so that this never waits for one or blocks it.
+        let due = sql"""
+            WITH due AS (
+                UPDATE notices n SET mail_tries = n.mail_tries + 1, mail_at = $t + least(3600, 60 * (1 << least(n.mail_tries, 6)::int)) FROM members m
+                WHERE m.id = n.member_id AND n.id IN (
+                    SELECT id FROM notices WHERE mail_at <= $t AND (member_id, event, batch) =
+                        (SELECT member_id, event, batch FROM notices WHERE mail_at <= $t ORDER BY id LIMIT 1) FOR UPDATE SKIP LOCKED)
+                RETURNING n.id, n.event, n.page_id, n.item_id, n.title, n.slug, n.by_name, n.comment, n.publish_at, n.at, m.email,
+                    (m.review_mail OR n.event = 'test') AND m.email <> '' AS wanted)
+            SELECT * FROM due ORDER BY id
+            """.query_as<DueMail>()?
+        if due.len() == 0 { break }
+        if !due[0].wanted {
+            for n in due { let _ = sql"UPDATE notices SET mail_at = NULL WHERE id = ${n.id}".exec()? }
+            continue
+        }
+        try {
+            Mail.send(notice_message(due, setup))?
+            for n in due { let _ = sql"UPDATE notices SET mailed_at = ${now()}, mail_at = NULL, mail_error = '' WHERE id = ${n.id}".exec()? }
+            sent += 1
+        } catch {
+            MailError.Refused { why } => {
+                for n in due { let _ = sql"UPDATE notices SET mail_at = NULL, mail_error = $why WHERE id = ${n.id}".exec()? }
+            }
+            MailError.Unavailable { why } => {
+                for n in due { let _ = sql"UPDATE notices SET mail_error = $why WHERE id = ${n.id}".exec()? }
+                break
+            }
+            _ => ?,
+        }
+    }
+    sent
+}
+
+/// A time for email, where no script can show it in the reader's own zone.
+priv fn utc_text(at: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at * 1_000_000_000 }), "%e %B %Y at %H:%M UTC").trim()
+}
+
+/// The message about `due`, which one person did to things of one member at once.
+fn notice_message(due: Vec<DueMail>, setup: MailSetup) -> Message {
+    let n = due[0]
+    let id = "sitegore-${n.id}-${n.at}"
+    if n.event == "test" {
+        return Message { to: n.email.clone(), subject: "Email from SiteGore works", body: "This is the test email you asked for at ${setup.url}/admin/connect.\n", id, at: n.at }
+    }
+    let one = due.len() == 1
+    let what = if one { notice_name(n) } else { "these ${due.len()} together" }
+    let links = if one { notice_link(n, setup) } else { std.text.join(["${notice_name(d)}\n${notice_link(d, setup)}" for d in due], "\n") }
+    let title = if one { n.title.clone() } else { "${n.title} and ${due.len() - 1} more" }
+    let comment = if n.comment.len() > 0 { "${n.by_name} wrote:\n\n${n.comment}\n\n" } else { "" }
+    // A group shares the page's time. Shared content in it has none of its own.
+    let it = if one { "It" } else if due.any({ d => d.item_id is .Some(_) }) { "The pages" } else { "They" }
+    let (subject, body, why) = if n.event == "submitted" {
+        let time = if n.publish_at is .Some(at) { "$it should go live on ${utc_text(at)}.\n\n" } else { "" }
+        ("Review needed: $title", "${n.by_name} sent $what for review.\n\n${time}Approve or ask for changes:\n$links", "you review content")
+    } else if n.event == "approved" {
+        let time = if n.publish_at is .Some(at) { "$it ${if one { "is" } else { "are" }} scheduled for ${utc_text(at)}." }
+            else if one { "It is live now." } else { "They are live now." }
+        ("Approved: $title", "${n.by_name} approved $what. $time\n\n$comment$links", "you sent this for review")
+    } else {
+        ("Changes requested: $title", "${n.by_name} asked for changes to $what.\n\n${comment}Make the changes and send it for review again:\n$links", "you sent this for review")
+    }
+    let foot = "\n-- \nYou get this email because $why in SiteGore. Turn it off under your account:\n${setup.url}/admin/account\n"
+    Message { to: n.email.clone(), subject, body: "$body$foot", id, at: n.at }
+}
+
+priv fn notice_name(n: DueMail) -> str { if n.slug.len() > 0 { "“${n.title}” (${n.slug})" } else { "“${n.title}”" } }
+
+priv fn notice_link(n: DueMail, setup: MailSetup) -> str {
+    if n.page_id is .Some(page) { "${setup.url}/admin/pages/$page\n" } else { "${setup.url}/admin/items/${n.item_id ?? ""}\n" }
+}

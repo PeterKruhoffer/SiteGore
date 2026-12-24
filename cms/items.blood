@@ -91,7 +91,8 @@ priv fn item_live(by: str, move snap: ItemSnapshot, via: str) -> () needs { sql.
     let draft = load_item(id)?
     draft.published_revision = .Some(revision)
     let _ = sql"UPDATE items SET doc = ${std.json.encode<Item>(draft)}, published_revision = $revision WHERE id = $id".exec()?
-    let _ = sql"UPDATE item_reviews SET status = 'approved', reviewed_by = $by WHERE item_id = $id AND status = 'submitted' AND revision <= $revision".exec()?
+    let answered = sql"UPDATE item_reviews SET status = 'approved', reviewed_by = $by WHERE item_id = $id AND status = 'submitted' AND revision <= $revision RETURNING submitted_by".returning_opt<SubmitterRow>()?
+    if answered is .Some(r) { tell_submitter(r.submitted_by, by, "approved", reviewed_item(snap.item), "", .None)? }
     item_history(snap.item, "published", by, .Some(doc), via)?
     announce(Event { event: "item.published", item_id: .Some(id.clone()), revision: .Some(revision), paths: paths_showing(id)? })?
 }
@@ -106,6 +107,9 @@ fn schedule_item(page_id: str, id: str) -> () needs { sql.Db } fails { sql.Error
 fn item_due(by: str, move snap: ItemSnapshot) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if (load_item(snap.item.id)?.published_revision ?? 0) < snap.item.revision { item_live(by, move snap, "schedule")? }
 }
+
+/// An item as notices about its review name it.
+priv fn reviewed_item(item: Item) -> Reviewed { Reviewed { item_id: .Some(item.id.clone()), title: item.name.clone() } }
 
 /// The item's type, once nothing required is missing.
 priv fn ready_type(item: Item) -> ItemType needs { sql.Db } fails { sql.Error, Fault } {
@@ -137,6 +141,7 @@ pub fn submit_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, s
             submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, feedback = '', reviewed_by = NULL
         """.exec()?
     item_history(item, "submitted", actor.id, .None)?
+    tell_reviewers(actor, reviewed_item(item), .None)?
 }
 
 /// Publishes exactly the submission the reviewer looked at, or sends it back.
@@ -152,6 +157,7 @@ pub fn decide_item_review(actor: Actor, id: str, submission: str, approve: bool,
     let status = if approve { "approved" } else { "changes_requested" }
     let _ = sql"UPDATE item_reviews SET status = $status, feedback = $feedback, reviewed_by = ${actor.id} WHERE item_id = $id".exec()?
     item_history(item, status, actor.id, .None, feedback)?
+    tell_submitter(review.submitted_by, actor.id, status, reviewed_item(item), feedback, .None)?
     if approve { publish_item(actor, id, item.revision)? }
 }
 

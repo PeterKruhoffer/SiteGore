@@ -1,0 +1,302 @@
+/// Who hears about reviews, in the admin and by email, against PostgreSQL and a pretend mail server.
+namespace sitegore
+
+/// Keeps the last message to each address in the settings, or fails the way `trouble` says.
+layer PretendMail(trouble: str): Mail needs { sql.Db } {
+    fn send(m: Message) fails { MailError } {
+        if trouble == "refused" { fail .Refused { why: "550 no such user" } }
+        if trouble == "down" { fail .Unavailable { why: "nothing answers" } }
+        set_setting("sent to ${m.to}", "${m.subject}\n${m.body}") catch { _ => fail .Unavailable { why: "the test database failed" } }
+    }
+}
+
+fn mail_server_for_tests() -> Option<MailServer> fails { Fault } {
+    MailServer.from_settings("mail.test", "587", "", "", "", "SiteGore <cms@example.com>")?
+}
+
+/// Rita reviews, Eddie edits /news, and the administrator is Admin. All have an address.
+fn seed_newsroom() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    seed_members()?
+    create_member(boss(), "rita", "Rita", "reviewer", [], "another-password")?
+    set_member_email(boss(), "admin", "admin@example.com")?
+    set_member_email(boss(), "rita", "rita@example.com")?
+    set_member_email(boss(), "eddie", "eddie@example.com")?
+}
+
+/// Sends what is due and returns the last message to `name`, once: "" when there was none.
+fn mail_for(name: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    provide { PretendMail("") } { let _ = send_due_mail()? }
+    let key = "sent to $name@example.com"
+    let text = setting(key)?
+    set_setting(key, "")?
+    text
+}
+
+test "reviewers get email about a submission, and the editor hears the answer with its comment" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed_newsroom()?
+                assert configure_mail(mail_server_for_tests()?, "https://cms.example.com/")? == ""
+                let ed = editor(["/news"])
+                let p = create_page(ed, "Launch", "/news/launch", "standard")?
+                submit_page(ed, p.id, 1, .None, .None)?
+                let asked = mail_for("rita")?
+                assert asked.starts_with("Review needed: Launch\nEddie sent “Launch” (/news/launch) for review.")
+                assert asked.contains("https://cms.example.com/admin/pages/${p.id}\n")
+                assert mail_for("admin")? == asked.replace("rita@", "admin@")
+                assert mail_for("eddie")? == ""
+                assert unseen_decisions("eddie")? == 0
+
+                let .Some(r) = review_of(p.id)? else { assert false; return }
+                decide_review(reviewer(), p.id, r.submission_id, false, "Shorter title, please")?
+                let back = mail_for("eddie")?
+                assert back.starts_with("Changes requested: Launch\nRita asked for changes to “Launch” (/news/launch).\n\nRita wrote:\n\nShorter title, please\n")
+                assert mail_for("rita")? == ""
+                assert unseen_decisions("eddie")? == 1
+                let read = read_decisions("eddie")?
+                assert read[0].comment == "Shorter title, please" && !read[0].seen
+                assert unseen_decisions("eddie")? == 0
+
+                // Approved for later: it says when.
+                submit_page(ed, p.id, 1, .Some(T0 + 14 * 3600), .None)?
+                assert mail_for("rita")?.contains("It should go live on 24 December 2026 at 14:00 UTC.")
+                let .Some(r2) = review_of(p.id)? else { assert false; return }
+                decide_review(reviewer(), p.id, r2.submission_id, true, "")?
+                let approved = mail_for("eddie")?
+                assert approved.contains("Rita approved “Launch” (/news/launch). It is scheduled for 24 December 2026 at 14:00 UTC.")
+                assert !approved.contains("wrote:")
+                assert read_decisions("eddie")?.len() == 2
+            }
+        }
+    }
+}
+
+test "publishing past the queue answers the submission, and nobody hears about their own decision" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed_newsroom()?
+                assert configure_mail(mail_server_for_tests()?, "https://cms.example.com")? == ""
+                let ed = editor(["/news"])
+                let p = create_page(ed, "Launch", "/news/launch", "standard")?
+                submit_page(ed, p.id, 1, .None, .None)?
+                publish_page(reviewer(), p.id, 1, .None, .None)?
+                // Answered before the email went out, so nobody is asked for a review any more.
+                assert mail_for("admin")? == ""
+                assert mail_for("eddie")?.contains("Rita approved “Launch” (/news/launch). It is live now.")
+
+                // What an administrator's agent submits, the administrator may decide on.
+                let q = page_at("Mine", "/mine")?
+                submit_page(boss(), q.id, 1, .None, .None)?
+                assert mail_for("rita")?.starts_with("Review needed: Mine")
+                assert mail_for("admin")? == ""
+                let .Some(r) = review_of(q.id)? else { assert false; return }
+                decide_review(boss(), q.id, r.submission_id, true, "")?
+                assert unseen_decisions("admin")? == 0
+
+                put_definition<ItemType>(ITEM_TYPE, "author", ItemType { id: "author", name: "Author", fields: [text_field("role", "Role", .Text)] })?
+                let item = create_item(ed, "author", "Ottilie")?
+                submit_item(ed, item.id, 1)?
+                assert mail_for("rita")?.contains("Eddie sent “Ottilie” for review.\n\nApprove or ask for changes:\nhttps://cms.example.com/admin/items/${item.id}\n")
+                let .Some(ir) = item_review_of(item.id)? else { assert false; return }
+                decide_item_review(reviewer(), item.id, ir.submission_id, true, "Lovely")?
+                assert mail_for("eddie")?.contains("Rita wrote:\n\nLovely\n")
+                assert unseen_decisions("eddie")? == 2
+            }
+        }
+    }
+}
+
+test "a group sent for review is one email to each reviewer, and so is its approval" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed_newsroom()?
+                person_types()?
+                assert configure_mail(mail_server_for_tests()?, "https://cms.example.com")? == ""
+                let ed = editor(["/news"])
+                let a = person("Ann", "")?
+                let p = profile("/news/ann", a.id)?
+                let q = profile("/news/ann/more", a.id)?
+                let tx1 = sql.Db.begin(.Immediate)?
+                provide { sql.InTx(tx1) } { submit_together(ed, p.id, p.revision, [pick(q)], [pick_item(a)], .None, .None)? }
+                sql.Db.commit(tx1)?
+                // Down first: the group stays together when it is tried again.
+                provide { PretendMail("down") } { assert send_due_mail()? == 0 }
+                assert list_mail(boss())?.all({ r => r.mail_tries <= 1 })
+                advance(60)
+                provide { PretendMail("") } { assert send_due_mail()? == 2 }
+                let asked = setting("sent to rita@example.com")?
+                assert asked.contains("and 2 more\nEddie sent these 3 together for review.")
+                for link in ["pages/${p.id}", "pages/${q.id}", "items/${a.id}"] { assert asked.contains("https://cms.example.com/admin/$link\n") }
+
+                let .Some(r) = review_of(p.id)? else { assert false; return }
+                let tx2 = sql.Db.begin(.Immediate)?
+                provide { sql.InTx(tx2) } { approve_together(reviewer(), p.id, r.submission_id, "Good", [pick_item(a)])? }
+                sql.Db.commit(tx2)?
+                provide { PretendMail("") } { assert send_due_mail()? == 1 }
+                let answer = setting("sent to eddie@example.com")?
+                assert answer.contains("Rita approved these 2 together. They are live now.\n\nRita wrote:\n\nGood\n")
+                assert !answer.contains(q.id)
+
+                // For later: shared content is answered when it goes live with the page.
+                let edited = load_item(a.id)?
+                edited.name = "Ann B"
+                let b = save_item(ed, move edited)?
+                let tx3 = sql.Db.begin(.Immediate)?
+                provide { sql.InTx(tx3) } { submit_together(ed, p.id, p.revision, [], [pick_item(b)], .Some(T0 + 7200), .None)? }
+                sql.Db.commit(tx3)?
+                let .Some(r2) = review_of(p.id)? else { assert false; return }
+                let tx4 = sql.Db.begin(.Immediate)?
+                provide { sql.InTx(tx4) } { approve_together(reviewer(), p.id, r2.submission_id, "", [pick_item(b)])? }
+                sql.Db.commit(tx4)?
+                let later = mail_for("eddie")?
+                assert later.contains("It is scheduled for 24 December 2026 at 02:00 UTC.") && !later.contains("Ann B")
+                advance(7200)
+                let _ = run_due()?
+                assert mail_for("eddie")?.contains("Rita approved “Ann B”. It is live now.")
+            }
+        }
+    }
+}
+
+test "without a mail server notices still show, and turning email on later sends nothing old" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed_newsroom()?
+                assert configure_mail(.None, "")? == ""
+                let ed = editor(["/news"])
+                let p = create_page(ed, "Launch", "/news/launch", "standard")?
+                submit_page(ed, p.id, 1, .None, .None)?
+                let .Some(r) = review_of(p.id)? else { assert false; return }
+                decide_review(reviewer(), p.id, r.submission_id, false, "No")?
+                assert unseen_decisions("eddie")? == 1
+                assert configure_mail(mail_server_for_tests()?, "https://cms.example.com")? == ""
+                assert mail_for("eddie")? == "" && mail_for("rita")? == ""
+                // Whoever turned email off gets none, and still sees the answer in the admin.
+                set_mail_choice(ed, false)?
+                submit_page(ed, p.id, 1, .None, .None)?
+                let .Some(r2) = review_of(p.id)? else { assert false; return }
+                decide_review(reviewer(), p.id, r2.submission_id, false, "Still no")?
+                assert mail_for("eddie")? == ""
+                assert unseen_decisions("eddie")? == 2
+            }
+        }
+    }
+}
+
+test "a mail server that is down is tried again for a day, and a refused address is not" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed_newsroom()?
+                assert configure_mail(mail_server_for_tests()?, "https://cms.example.com")? == ""
+                send_test_mail(boss())?
+                provide { PretendMail("down") } {
+                    // Tries wait 1 minute, then 2, then 4.
+                    for step in [0i64, 59, 1, 119, 1, 239, 1] {
+                        advance(step)
+                        let _ = send_due_mail()?
+                    }
+                    let row = list_mail(boss())?[0]
+                    assert row.mail_tries == 4
+                    assert row.mail_error == "nothing answers" && row.mail_at is .Some(_)
+                    advance(24 * 3600)
+                    let _ = send_due_mail()?
+                    let row = list_mail(boss())?[0]
+                    assert row.mail_tries == 4 && row.mail_at is .None && row.mailed_at is .None
+                }
+                send_test_mail(boss())?
+                provide { PretendMail("refused") } { let _ = send_due_mail()? }
+                advance(7200)
+                assert mail_for("admin")? == ""
+                let row = list_mail(boss())?[0]
+                assert row.mail_tries == 1 && row.mail_error == "550 no such user"
+            }
+        }
+    }
+}
+
+test "the menu counts an editor's unread answers, which the Reviews screen shows as text" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_newsroom()?
+            let ed = editor(["/news"])
+            let p = create_page(ed, "Launch", "/news/launch", "standard")?
+            submit_page(ed, p.id, 1, .None, .None)?
+            let rita = visit("rita")?
+            let eddie = visit("eddie")?
+            let badge = "<b class=\"count\">1</b>"
+            assert get(rita, "/admin").body_text()?.contains(badge)
+            assert !get(eddie, "/admin").body_text()?.contains(badge)
+            let .Some(r) = review_of(p.id)? else { assert false; return }
+            assert post(rita, "/admin/pages/${p.id}", [("do", "reject:${r.submission_id}"), ("revision", "1"), ("feedback", "Fix <b>this</b>")]).status == 303
+            assert !get(rita, "/admin").body_text()?.contains(badge)
+            assert get(eddie, "/admin").body_text()?.contains(badge)
+            let shown = get(eddie, "/admin/reviews").body_text()?
+            assert shown.contains("Fix &lt;b&gt;this&lt;/b&gt;") && !shown.contains("Fix <b>")
+            assert !get(eddie, "/admin").body_text()?.contains(badge)
+            assert !get(rita, "/admin/reviews").body_text()?.contains("Your submissions")
+        }
+    }
+}
+
+test "what people write cannot add headers or commands to an email" {
+    let .Some(server) = mail_server_for_tests()? else { assert false; return }
+    let text = message_text(server, Message { to: "rita@example.com", subject: "Rødvin\r\nBcc: all@example.com", body: ".\nQUIT\n", id: "sitegore-1-2", at: T0 })
+    let head = std.text.split(text, "\r\n\r\n")[0]
+    assert !head.contains("Bcc")
+    assert head.contains("\r\nDate: Thu, 24 Dec 2026 00:00:00 +0000\r\n")
+    assert head.contains("\r\nMessage-ID: <sitegore-1-2@example.com>\r\n")
+    // "Rødvin  Bcc: all@example.com" in base64, from another tool.
+    assert head.contains("\r\nSubject: =?UTF-8?B?UsO4ZHZpbiAgQmNjOiBhbGxAZXhhbXBsZS5jb20=?=\r\n")
+    // ".\r\nQUIT\r\n"
+    assert text.ends_with("\r\n\r\nLg0KUVVJVA0K\r\n")
+    for address in ["a@b.com>\r\nDATA", "a b@c.com", "a@b@c.com", "@b.com", "a@", "<a@b.com>", "é@b.com", ""] { assert !is_mailbox(address) }
+    assert is_mailbox("first.last+cms@mail.example.com")
+}
+
+fn mail_refused(host: str, port: str, user: str, password: str, mode: str, from: str) -> bool {
+    try { let _ = MailServer.from_settings(host, port, user, password, mode, from)?; false } catch { _ => true }
+}
+
+test "mail settings that would leak the password or cannot work are refused" {
+    assert MailServer.from_settings("", "587", "", "", "", "")? is .None
+    assert mail_refused("mail.test", "587", "me", "secret", "off", "cms@example.com")
+    assert mail_refused("mail.test", "587", "me", "", "", "cms@example.com")
+    assert mail_refused("mail.test", "70000", "", "", "", "cms@example.com")
+    assert mail_refused("mail.test", "587", "", "", "", "SiteGore")
+    assert mail_refused("mail.test", "587", "", "", "no", "cms@example.com")
+    assert mail_refused("", "587", "me", "secret", "", "")
+}

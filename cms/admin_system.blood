@@ -11,8 +11,21 @@ fn account_screen(ctx: Ctx, origin: str, fresh: Option<Secret>) -> http.Response
         <label class="field"><span>Current password</span><input type="password" name="current" autocomplete="current-password" required></label>
         <label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. You are signed out everywhere else.</small></label>
         <button class="primary">Change password</button></form>
-        ${agents_box(ctx, origin, fresh)?}
+        ${mail_box(ctx)?}${agents_box(ctx, origin, fresh)?}
         """)
+}
+
+/// Whether the member gets email about reviews, when the CMS sends any.
+priv fn mail_box(ctx: Ctx) -> kit.html.Html needs { sql.Db } fails { sql.Error } {
+    if mail_setup()? is .None { return kit.html.none() }
+    let c = mail_choice(ctx.actor.id)?
+    if c.email.len() == 0 { return kit.html"<section class=\"box\"><h2>Email</h2><p class=\"hint\">You get no email about reviews, because you have no email address here. An administrator can add it under Members.</p></section>" }
+    let what = if ctx.actor.can_publish() { "when something waits for your review, and when something you submitted is approved or sent back" } else { "when something you submitted is approved or sent back" }
+    kit.html"""
+        <form class="narrow box" method="post" action="/admin/account">${token(ctx)}<h2>Email</h2>
+        <label class="check"><input type="checkbox" name="review_mail" value="true"${flag("checked", c.review_mail)}><span>Email ${c.email} $what</span></label>
+        <button name="do" value="mail">Save</button></form>
+        """
 }
 
 /// Personal tokens for AI agents and scripts, and the agents that are connected.
@@ -47,6 +60,10 @@ fn account_action(ctx: Ctx, req: http.Request, f: Form) -> http.Response needs {
         revoke_agent(ctx.actor, f.get("id"))?
         return redirect("/admin/account?done=deleted")
     }
+    if f.get("do") == "mail" {
+        set_mail_choice(ctx.actor, f.has("review_mail"))?
+        return redirect("/admin/account?done=saved")
+    }
     let session = change_password(ctx.actor, f.get("current"), f.get("password"))?
     // The new password forgets every browser but this one.
     redirect("/admin/account?done=password").with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
@@ -69,6 +86,7 @@ priv fn paths_input(paths: Vec<str>) -> kit.html.Html {
 
 fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let rows: Vec<kit.html.Html> = []
+    let mail = mail_setup()? is .Some(_)
     for m in list_members(ctx.actor)? {
         let paths = std.json.decode<Vec<str>>(m.paths) ?? []
         let in_groups = std.json.decode<Vec<str>>(m.groups) ?? []
@@ -77,9 +95,10 @@ fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
             for g in in_groups { parts.push("group $g") }
             std.text.join(parts, ", ")
         }
-        rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a><span class=\"chip\">${m.role}</span><span class=\"meta\">$reach</span></li>")
+        let silent = kit.html.when(mail && m.email.len() == 0, kit.html"<span class=\"chip edited\">No email address</span>")
+        rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a>$silent<span class=\"chip\">${m.role}</span><span class=\"meta\">$reach</span></li>")
     }
-    let email_field = member_email_input(oidc_label()?, "", false)
+    let email_field = member_email_input(oidc_label()?, mail, "", false)
     let groups = list_groups(ctx.actor)?
     let group_forms = [kit.html"""
         <form class="narrow group" method="post" action="/admin/members">${token(ctx)}<input type="hidden" name="group" value="${g.id}">
@@ -122,7 +141,7 @@ fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sq
     let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
     screen(ctx, m.name, "/admin/members", false, kit.html"""
         <header class="head"><a class="back" href="/admin/members" aria-label="All members">${icon("back")}</a><h1>${m.name}</h1><span class="meta">${m.id}</span></header>
-        <form class="narrow" method="post">${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, m.email, m.linked)}${role_inputs(m.role)}${paths_input(paths)}$group_boxes
+        <form class="narrow" method="post">${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, mail_setup()? is .Some(_), m.email, m.linked)}${role_inputs(m.role)}${paths_input(paths)}$group_boxes
         <div class="row"><button name="do" value="save" class="primary">Save</button>$remove</div></form>
         <form class="narrow box" method="post">${token(ctx)}<h2>Set a new password</h2><label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>This signs them out everywhere.</small></label>
         <button name="do" value="password">Set password</button></form>
@@ -145,10 +164,15 @@ fn member_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db, st
     redirect("/admin/members?done=saved")
 }
 
-/// The address a member signs in with through the provider; nothing without one.
-priv fn member_email_input(provider: Option<str>, email: str, linked: bool) -> kit.html.Html {
-    let .Some(label) = provider else { return kit.html"" }
-    let note = if linked { "Linked to their account at $label. A new address unlinks it." } else { "They can sign in with $label once it has verified this address." }
+/// The address a member signs in with through the provider and gets email at; nothing when the CMS
+/// does neither.
+priv fn member_email_input(provider: Option<str>, mail: bool, email: str, linked: bool) -> kit.html.Html {
+    if provider is .None && !mail { return kit.html"" }
+    let note = if mail { "SiteGore emails them about reviews here." } else { "" }
+    if provider is .Some(label) {
+        if note.len() > 0 { note.push(" ") }
+        note.push(if linked { "Linked to their account at $label. A new address unlinks it." } else { "They can sign in with $label once it has verified this address." })
+    }
     kit.html"<label class=\"field\"><span>Email</span><input type=\"email\" name=\"email\" value=\"$email\" autocomplete=\"off\"><small>$note</small></label>"
 }
 
@@ -189,7 +213,31 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
         <p class="hint">A structure key lets <code>sitegore status</code>, <code>pull</code> and <code>push</code> keep templates, component types and kinds of shared content in Git, from any computer that reaches this address. It reaches nothing else.</p></section>
         <section class="box"><h2>Webhooks</h2><p class="hint">SiteGore calls these addresses when something goes live or offline, so your site can refresh its cache. Every call is signed.</p><ul class="lines">$hooks</ul>
         <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Address</span><input name="url" type="url" required placeholder="https://www.example.com/hooks/sitegore"></label><button name="do" value="create-webhook">Add webhook</button></form>$log</section>
+        ${mail_log(ctx)?}
         """)
+}
+
+/// How email is set up and what became of the latest messages.
+priv fn mail_log(ctx: Ctx) -> kit.html.Html needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(setup) = mail_setup()? else {
+        return kit.html"<section class=\"box\"><h2>Email</h2><p class=\"hint\">Not set up. With a mail server, SiteGore emails reviewers when something waits for them, and editors when their work is approved or sent back. Set <code>SITEGORE_SMTP_HOST</code>, <code>SITEGORE_MAIL_FROM</code> and <code>SITEGORE_PUBLIC_URL</code> where the CMS runs.</p></section>"
+    }
+    let rows: Vec<kit.html.Html> = []
+    for r in list_mail(ctx.actor)? {
+        let state = match r.mailed_at {
+            .Some(at) => kit.html"<span class=\"chip live\">Sent</span><span class=\"meta\">${when_html(at)}</span>",
+            .None => if r.mail_at is .Some(next) {
+                if r.mail_error.len() == 0 { kit.html"<span class=\"chip timed\">Waiting</span>" }
+                    else { kit.html"<span class=\"chip timed\">Trying again</span><span class=\"meta\">Attempt ${r.mail_tries}: ${r.mail_error}. Next ${when_html(next)}</span>" }
+            } else { kit.html"<span class=\"chip back\">Not sent</span><span class=\"meta\">${r.mail_error}</span>" },
+        }
+        let what = if r.event == "submitted" { "Review needed" } else if r.event == "approved" { "Approved" } else if r.event == "test" { "Test" } else { "Changes requested" }
+        rows.push(kit.html"<li class=\"line\"><div><b>$what${kit.html.when(r.event != "test", kit.html": ${r.title}")}</b><span class=\"path\">${r.email}</span></div>$state</li>")
+    }
+    kit.html"""
+        <section class="box"><h2>Email</h2><p class="hint">SiteGore sends email about reviews from ${setup.from} through ${setup.host}. When the server does not answer, a message is tried again for a day.</p><ul class="lines">$rows</ul>
+        <form method="post" action="/admin/connect">${token(ctx)}<button name="do" value="test-mail">Send me a test email</button></form></section>
+        """
 }
 
 fn connect_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -209,6 +257,10 @@ fn connect_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Cl
         if url.len() > 0 && (!(url.starts_with("https://") || url.starts_with("http://")) || !kit.is_safe_url(url)) { fail .Bad { message: "Enter a full http:// or https:// address" } }
         set_setting("preview_url", url)?
         return redirect("/admin/connect?done=saved")
+    }
+    if act == "test-mail" {
+        send_test_mail(ctx.actor)?
+        return redirect("/admin/connect?done=test-mail")
     }
     if act == "delete-key" { delete_key(ctx.actor, id)? }
     if act == "delete-webhook" { delete_webhook(ctx.actor, id)? }

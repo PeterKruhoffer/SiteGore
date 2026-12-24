@@ -18,6 +18,12 @@ pub struct HistoryRow {
     id: i64, event: str, revision: i64, title: str, slug: str, by_member: str, at: i64, note: str, has_doc: bool,
 }
 
+@derive(sql.Row)
+struct SubmitterRow { submitted_by: str }
+
+/// A page as notices about its review name it.
+priv fn reviewed_page(page: Page) -> Reviewed { Reviewed { page_id: .Some(page.id.clone()), title: page.title.clone(), slug: page.slug.clone() } }
+
 pub fn live_page(id: str) -> Option<LiveRow> needs { sql.Db } fails { sql.Error } {
     sql"SELECT slug, title, revision, published_at, published_by, unpublish_at FROM snapshots WHERE page_id = $id".query_opt<LiveRow>()?
 }
@@ -97,7 +103,8 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
     let _ = sql"DELETE FROM schedules WHERE page_id = $id".exec()?
     set_published(id, .Some(revision))?
     // Publishing without the queue answers a submission of what is now live.
-    let _ = sql"UPDATE reviews SET status = 'approved', reviewed_by = $actor_id WHERE page_id = $id AND status = 'submitted' AND revision <= $revision".exec()?
+    let answered = sql"UPDATE reviews SET status = 'approved', reviewed_by = $actor_id WHERE page_id = $id AND status = 'submitted' AND revision <= $revision RETURNING submitted_by".returning_opt<SubmitterRow>()?
+    if answered is .Some(r) { tell_submitter(r.submitted_by, actor_id, "approved", reviewed_page(snap.page), "", .None)? }
     add_history(snap.page, "published", actor_id, via, .Some(doc))?
     for path in before { if !paths.contains(path) { paths.push(path.clone()) } }
     paths.sort()
@@ -287,6 +294,7 @@ pub fn submit_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64>
             reviewed_by = NULL, publish_at = excluded.publish_at, unpublish_at = excluded.unpublish_at
         """.exec()?
     add_history(page, "submitted", actor.id, "", .None)?
+    tell_reviewers(actor, reviewed_page(page), publish_at)?
 }
 
 pub fn review_of(id: str) -> Option<Review> needs { sql.Db } fails { sql.Error } {
@@ -305,6 +313,7 @@ pub fn decide_review(actor: Actor, id: str, submission: str, approve: bool, feed
         if feedback.trim().len() == 0 { fail .Bad { message: "Say what needs to change" } }
         let _ = sql"UPDATE reviews SET status = 'changes_requested', feedback = $feedback, reviewed_by = ${actor.id} WHERE page_id = $id".exec()?
         add_history(page, "changes_requested", actor.id, feedback, .None)?
+        tell_submitter(review.submitted_by, actor.id, "changes_requested", reviewed_page(page), feedback, .None)?
         return
     }
     let snap = snapshot_page(page, known()?)?
@@ -314,6 +323,7 @@ pub fn decide_review(actor: Actor, id: str, submission: str, approve: bool, feed
     let _ = sql"UPDATE reviews SET status = 'approved', feedback = $feedback, reviewed_by = ${actor.id} WHERE page_id = $id".exec()?
     add_history(page, "approved", actor.id, feedback, .None)?
     let later = match review.publish_at { .Some(t) => t > now(), .None => false }
+    tell_submitter(review.submitted_by, actor.id, "approved", reviewed_page(page), feedback, if later { review.publish_at } else { .None })?
     if later { schedule_snapshot(actor, snap, review.publish_at ?? 0, review.unpublish_at)? } else {
         check_times(.None, review.unpublish_at)?
         go_live(actor.id, move snap, review.unpublish_at, "review")?

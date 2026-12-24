@@ -27,6 +27,15 @@ struct Config {
     azure_endpoint: str,
     azure_account: str,
     azure_key: str,
+    /// Where people open the CMS, for the links in email.
+    public_url: str,
+    /// The mail server and sender; see [[MailServer.from_settings]].
+    smtp_host: str,
+    smtp_port: str,
+    smtp_user: str,
+    smtp_password: str,
+    smtp_tls: str,
+    mail_from: str,
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -58,6 +67,13 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         azure_endpoint: env("AZURE_STORAGE_ENDPOINT", ""),
         azure_account: env("AZURE_STORAGE_ACCOUNT_NAME", ""),
         azure_key: env("AZURE_STORAGE_ACCOUNT_KEY", ""),
+        public_url: env("SITEGORE_PUBLIC_URL", ""),
+        smtp_host: env("SITEGORE_SMTP_HOST", ""),
+        smtp_port: env("SITEGORE_SMTP_PORT", "587"),
+        smtp_user: env("SITEGORE_SMTP_USER", ""),
+        smtp_password: env("SITEGORE_SMTP_PASSWORD", ""),
+        smtp_tls: env("SITEGORE_SMTP_TLS", ""),
+        mail_from: env("SITEGORE_MAIL_FROM", ""),
     }
 }
 
@@ -73,6 +89,11 @@ priv fn media_store(config: Config) -> Option<Store> fails { Fault } {
         return .Some(.S3 { bucket: Bucket.from_settings(store, config.aws_endpoint, config.aws_region, config.aws_key_id, config.aws_secret, config.aws_virtual_hosted)? })
     }
     fail .Bad { message: "SITEGORE_MEDIA_STORE must look like file:///absolute/folder, s3://bucket or az://container" }
+}
+
+/// The server that sends email, or `None` to send none.
+priv fn mail_server(config: Config) -> Option<MailServer> fails { Fault } {
+    MailServer.from_settings(config.smtp_host, config.smtp_port, config.smtp_user, config.smtp_password, config.smtp_tls, config.mail_from)?
 }
 
 priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
@@ -100,6 +121,8 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
     if config.structure_key.len() > 0 && config.structure_key == config.api_key { return "SITEGORE_STRUCTURE_KEY must not be the same key as SITEGORE_API_KEY" }
     environment_key("environment-structure", "SITEGORE_STRUCTURE_KEY", config.structure_key, "structure")?
     if config.preview_url.len() > 0 { set_setting("preview_url", config.preview_url)? }
+    let mail_problem = configure_mail(mail_server(config)?, config.public_url)?
+    if mail_problem.len() > 0 { return mail_problem }
     configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
 }
 
@@ -131,6 +154,29 @@ priv fn background(database_url: str, store: Option<Store>) needs {
     }
 }
 
+/// Sends email about reviews, every few seconds, apart from [[background]] and on connections of its
+/// own, so that a slow mail server holds up neither scheduled publishing nor webhooks.
+priv fn send_mail(database_url: str, server: MailServer) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks
+} {
+    while true {
+        try {
+            let pool = open_pool(database_url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), Smtp(server.clone()) } {
+                while true {
+                    let _ = send_due_mail()?
+                    std.tasks.sleep(std.time.seconds(5))?
+                }
+            }
+        } catch {
+            std.tasks.Cancelled => return,
+            _ => std.sys.Stdio.eprintln("error: the database did not answer while sending email; trying again in 5 seconds"),
+        }
+        std.tasks.sleep(std.time.seconds(5)) catch { std.tasks.Cancelled => return }
+    }
+}
+
 /// Moves files uploaded before the store was set into it, a few at a time, and says so.
 priv fn move_files(s: Store) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Fault } {
     let moved = move_to_store(s, 20)?
@@ -155,7 +201,7 @@ priv fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random } fai
 /// hands each new connection to one of them. Worker 0 also does the background work, so that it
 /// runs once however many workers there are. Files are read on threads of their own, so that one
 /// download does not hold up the requests this worker answers meanwhile; see [[FileRequests]].
-priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>) -> () needs {
+priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, mail: Option<MailServer>) -> () needs {
     http.App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
     http.Client, std.tasks.Tasks, std.sys.Fs
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
@@ -181,6 +227,8 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>) -
                     scope {
                         let work = fork { background(url, store.clone()) }
                         defer std.tasks.Task.cancel(move work)
+                        let post = fork { if mail is .Some(m) { send_mail(url, m) } }
+                        defer std.tasks.Task.cancel(move post)
                         server.run_on_signals(signals)?
                     }
                 }
@@ -202,7 +250,7 @@ priv fn run(config: Config, worker: Option<u64>, pool: sql.pg.Pool, store: Optio
     std.sys.Stdio, http.Client, std.tasks.Tasks, std.sys.Fs
 } fails { sql.Error, Fault, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     if worker is .Some(n) {
-        serve(config, n, pool, store)?
+        serve(config, n, pool, store, mail_server(config)?)?
         return ""
     }
     if store is .Some(s) {

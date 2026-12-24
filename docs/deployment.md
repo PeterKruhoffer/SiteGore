@@ -23,6 +23,7 @@ The defaults in `compose.yaml` suit a machine of your own. Before anyone else ca
 | `SITEGORE_DEMO` | `true` (the default here) for demo content. |
 | `SITEGORE_WORKERS` | How many CMS worker processes answer requests. 4 by default. See [Workers](#workers). |
 | `SITEGORE_MEDIA_STORE`, `AWS_*` and `AZURE_*` | Where uploaded files go. Unset keeps them in PostgreSQL. See [Media storage](#media-storage). |
+| `SITEGORE_SMTP_*` and `SITEGORE_MAIL_FROM` | The mail server for email about reviews. Unset sends none. See [Email about reviews](#email-about-reviews). |
 
 Content, including uploaded media, lives in the `postgres_data` volume. With `SITEGORE_MEDIA_STORE=file:///app/media`, uploaded media lives in the `media_data` volume instead. `docker compose down -v` deletes both. Back it up with `docker compose exec postgres pg_dump -U sitegore sitegore`.
 
@@ -120,6 +121,27 @@ Register `https://<your CMS>/admin/sign-in/oidc/callback` as the app's redirect 
 Only members can sign in this way. An administrator gives a member an email address on their page under Members. The first time someone signs in, the provider's account is linked to the member with that address, but only when the provider says it has verified the address (`email_verified`, or `xms_edov` from Entra, which you add as an optional claim). After that the account signs in as that member whatever its address becomes, and no other account can link to the member. Giving the member a new address unlinks the account.
 
 The sign-in uses the authorization code flow with PKCE, `state` and `nonce`. The state is also kept in a cookie, so a sign-in started in one browser cannot be finished in another, and each one can be finished once, within ten minutes. The ID token comes straight from the provider over TLS, and the CMS still checks its RS256 or ES256 signature against the provider's published keys, its issuer, audience, expiry and nonce. The CMS reads the provider's settings and keys at each sign-in, so a provider that changes its keys needs no restart. A sign-in waits for the provider on the threads that store files, not on the thread that answers other requests.
+
+## Email about reviews
+
+With a mail server, SiteGore emails administrators and reviewers when something is sent for review, and emails the editor when it is approved or sent back. Without these settings no email is sent, and editors still see the answers under Reviews.
+
+| Variable | What it is |
+| --- | --- |
+| `SITEGORE_SMTP_HOST` | The mail server, such as `smtp.example.com`. |
+| `SITEGORE_MAIL_FROM` | The sender, such as `SiteGore <cms@example.com>`. Your mail provider must allow it. |
+| `SITEGORE_PUBLIC_URL` | The address people open the CMS at, for the links. Compose fills it in from `SITEGORE_CMS_URL`. |
+| `SITEGORE_SMTP_USER`, `SITEGORE_SMTP_PASSWORD` | The sign-in, when the server wants one. The password is not stored in the database. |
+| `SITEGORE_SMTP_PORT` | 587 when unset. 465 uses TLS from the first byte; every other port uses STARTTLS. |
+| `SITEGORE_SMTP_TLS` | `off` sends without encryption, only for a server on the same machine or private network. It cannot be combined with a password. |
+
+Then give members an email address on their page under Members, and press **Send me a test email** under **Connected site**, which also lists what became of the latest messages. Each member can turn the email off under their account.
+
+Email goes out within a few seconds, from a task of its own, so a slow or broken mail server does not hold up saving, reviewing, publishing or schedules. When the server cannot be reached or asks to wait, a message is tried again for a day, after 1 minute at first and at most an hour apart. When the server refuses the address or the message for good, it is not. If the CMS stops in the moment between sending a message and noting it, that message is sent twice.
+
+**The mail server needs TLS 1.3**, a certificate from a public authority, and an IPv4 address. Blood's TLS speaks no older version, and has not had an independent security audit. In December 2026, Gmail, Office 365, SendGrid, Mailgun, Amazon SES, Resend, Brevo and Fastmail accepted the connection on port 587. Postmark did not, because it offered no TLS 1.3.
+
+**Railway allows SMTP only on the Pro plan and above.** On other plans every message waits and then gives up; everything else works. Set the variables on the `sitegore` service, and deploy again after changing the plan.
 
 ## Recover administrator access
 

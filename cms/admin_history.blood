@@ -164,6 +164,7 @@ fn reviews_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
         FROM item_reviews r JOIN items i ON i.id = r.item_id WHERE r.status <> 'approved' ORDER BY submitted_at
         """.query_as<ReviewRow>()?
     rows.retain({ r => r.slug.len() == 0 || ctx.actor.can_edit(r.slug) })
+    let mine = read_decisions(ctx.actor.id)?
     let waiting: Vec<kit.html.Html> = []
     let back: Vec<kit.html.Html> = []
     for r in rows {
@@ -172,11 +173,29 @@ fn reviews_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
         if r.status == "submitted" {
             let changed = kit.html.when(r.stale, kit.html"<span class=\"chip edited\">Changed since</span>")
             waiting.push(kit.html"<li class=\"line\">$line$changed</li>")
-        } else { back.push(kit.html"<li class=\"line\">$line<p>${r.feedback}</p></li>") }
+        } else if !mine.any({ d => d.event == r.status && ((d.page_id ?? "") == r.id || (d.item_id ?? "") == r.id) }) {
+            // The member's own are among their submissions already.
+            back.push(kit.html"<li class=\"line\">$line<p class=\"said\">${r.feedback}</p></li>")
+        }
     }
     let none = kit.html.when(waiting.len() == 0, kit.html"<p class=\"empty\">Nothing is waiting for a review.</p>")
     let returned = kit.html.when(back.len() > 0, kit.html"<h2>Changes requested</h2><ul class=\"lines\">$back</ul>")
-    screen(ctx, "Reviews", "/admin/reviews", false, kit.html"<header class=\"head\"><h1>Reviews</h1></header>$none<ul class=\"lines\">$waiting</ul>$returned${coming_up(ctx)?}")
+    screen(ctx, "Reviews", "/admin/reviews", false, kit.html"<header class=\"head\"><h1>Reviews</h1></header>${decisions(mine)}$none<ul class=\"lines\">$waiting</ul>$returned${coming_up(ctx)?}")
+}
+
+/// What was decided about the member's own submissions, with the reviewer's words.
+priv fn decisions(rows: Vec<Decision>) -> kit.html.Html {
+    if rows.len() == 0 { return kit.html.none() }
+    let lines: Vec<kit.html.Html> = []
+    for d in rows {
+        let to = if d.page_id is .Some(id) { "/admin/pages/$id" } else { "/admin/items/${d.item_id ?? ""}" }
+        let chip = if d.event == "approved" { kit.html"<span class=\"chip live\">Approved</span>" } else { kit.html"<span class=\"chip back\">Changes requested</span>" }
+        let new = kit.html.when(!d.seen, kit.html"<span class=\"chip review\">New</span>")
+        let later = match d.publish_at { .Some(at) => kit.html", scheduled for ${when_html(at)}", .None => kit.html.none() }
+        let comment = kit.html.when(d.comment.len() > 0, kit.html"<p class=\"said\">${d.comment}</p>")
+        lines.push(kit.html"<li class=\"line\"><a href=\"$to\"><b>${d.title}</b><span class=\"path\">${if d.slug.len() == 0 { "Shared content" } else { d.slug }}</span></a><span class=\"chips\">$new$chip</span><span class=\"meta\">By ${d.by_name}, ${when_html(d.at)}$later</span>$comment</li>")
+    }
+    kit.html"<h2>Your submissions</h2><ul class=\"lines\">$lines</ul><h2>Waiting for a review</h2>"
 }
 
 @derive(sql.Row)
