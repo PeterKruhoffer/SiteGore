@@ -84,7 +84,7 @@
       added.focus({ preventScroll: true });
       return added.scrollIntoView({ block: "center" });
     }
-    const card = beside && document.getElementById(beside);
+    const card = beside ? document.getElementById(beside) : null;
     (nextStop(button) ?? (card && $("summary", card)) ?? $(".region .add-menu > summary, .bar .primary, .head .primary"))?.focus({ preventScroll: true });
   };
 
@@ -181,8 +181,11 @@
     // The answer replaces the form, so nothing can be typed that it would throw away.
     form.inert = form.matches("[data-autosave]");
     try {
-      const res = await send(form, button?.name, button?.value, "text/html");
-      const doc = parse(await res.text());
+      let res, doc;
+      try {
+        res = await send(form, button?.name, button?.value, "text/html");
+        doc = parse(await res.text());
+      } catch { return toast("No connection to the CMS. Nothing was changed.", true); }
       if (!res.ok || !$("#main", doc) || !$('meta[name="csrf"]', doc)) {
         // Opening the dialog again reads what has changed since.
         button?.closest("dialog")?.close();
@@ -195,8 +198,6 @@
       else if (form.matches("[data-keep]")) edited = true;
       form.inert = false;
       swap(doc, res.url, button);
-    } catch {
-      toast("No connection to the CMS. Nothing was changed.", true);
     } finally {
       form.inert = false;
       if (button) button.disabled = false;
