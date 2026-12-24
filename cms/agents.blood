@@ -19,7 +19,7 @@ pub struct Agent {
 }
 
 @derive(sql.Row)
-priv struct AgentMember { id: str, name: str, role: str, paths: str, can_write: bool, kind: str, token_id: str, last_used_at: Option<i64> }
+priv struct AgentMember { id: str, name: str, role: str, paths: str, sites: Option<str>, can_write: bool, kind: str, token_id: str, last_used_at: Option<i64> }
 
 /// Makes a personal token for the actor and returns it. It is never shown again.
 pub fn create_agent_token(actor: Actor, name: str, write: bool, days: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -60,12 +60,11 @@ pub fn agent_of(req: http.Request) -> Option<Agent> needs { sql.Db, std.sys.Cloc
     if !token.starts_with("sga_") { return .None }
     let t = now()
     let .Some(row) = sql"""
-        SELECT m.id, m.name, m.role, member_paths(m.id) AS paths, a.can_write, a.kind, a.id AS token_id, a.last_used_at FROM agent_tokens a JOIN members m ON m.id = a.member_id
+        SELECT m.id, m.name, m.role, member_paths(m.id) AS paths, member_sites(m.id) AS sites, a.can_write, a.kind, a.id AS token_id, a.last_used_at FROM agent_tokens a JOIN members m ON m.id = a.member_id
         WHERE a.hash = ${sha256_hex(token)} AND a.expires_at > $t
         """.query_opt<AgentMember>()? else { return .None }
     if (row.last_used_at ?? 0) < t - 60 {
         let _ = sql"UPDATE agent_tokens SET last_used_at = $t WHERE id = ${row.token_id}".exec()?
     }
-    let paths = std.json.decode<Vec<str>>(row.paths) ?? []
-    .Some(Agent { actor: Actor { id: row.id.clone(), name: row.name.clone(), role: Role.parse(row.role), paths }, write: row.can_write, oauth: row.kind == "oauth" })
+    .Some(Agent { actor: member_actor(row.id, row.name, row.role, row.paths, row.sites), write: row.can_write, oauth: row.kind == "oauth" })
 }

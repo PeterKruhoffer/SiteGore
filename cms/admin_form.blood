@@ -67,12 +67,13 @@ pub struct Choices {
     site: str = "",
 }
 
-pub fn choices() -> Choices needs { sql.Db } fails { sql.Error } {
-    Choices { pages: all_pages()?, items: list_items()?, media: list_media()?, site: site_origin()? }
+/// What content on `site` can refer to.
+pub fn choices(site: str) -> Choices needs { sql.Db } fails { sql.Error } {
+    Choices { pages: all_pages(site)?, items: list_items(site)?, media: list_media(site)?, site: site_origin(site)? }
 }
 
-/// The scheme and host of the connected site, or "" when none is.
-fn site_origin() -> str needs { sql.Db } fails { sql.Error } { kit.origin(setting("preview_url")?) }
+/// The scheme and host of the website that `site` is connected to, or "" when none is.
+fn site_origin(site: str) -> str needs { sql.Db } fails { sql.Error } { kit.origin(preview_url(site)?) }
 
 /// Where the admin loads an icon's picture from: a path on the site needs the site's address.
 fn icon_src(src: str, site: str) -> str {

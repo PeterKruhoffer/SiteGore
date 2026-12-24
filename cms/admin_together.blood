@@ -16,7 +16,7 @@ fn ticked(f: Form, name: str) -> Vec<Chosen> fails { Fault } {
 /// The part of the publish dialog that the script loads each time it opens, so it is never stale.
 fn together_choices(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let plan = publish_plan(ctx.actor, load_page(ctx.actor, id)?, true)?
-    kit.html"<div data-page-id=\"$id\">${page_choices(plan, ctx.actor.can_publish())}${item_choices(plan.items, "item", ctx.actor.can_publish())}</div>".page(200)
+    kit.html"<div data-page-id=\"$id\">${page_choices(plan, ctx.actor.can_publish(ctx.site))}${item_choices(plan.items, "item", ctx.actor.can_publish(ctx.site))}</div>".page(200)
 }
 
 /// Shared content that visitors would miss or see an earlier version of, to tick.

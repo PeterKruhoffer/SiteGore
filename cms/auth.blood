@@ -20,12 +20,15 @@ pub struct MemberRow {
     email: str = "", linked: bool = false,
     /// The names of their groups, as a JSON list.
     groups: str = "[]",
+    /// The sites a reviewer works on, as a JSON list; `.None` for every site.
+    sites: Option<str> = .None,
 }
 
 @derive(sql.Row)
-struct SessionRow { id: str, name: str, role: str, paths: str, csrf: str }
+struct SessionRow { id: str, name: str, role: str, paths: str, sites: Option<str>, csrf: str, site: str }
 
-pub struct Session { actor: Actor, csrf: str }
+/// `site` is the site they worked on last.
+pub struct Session { actor: Actor, csrf: str, site: str }
 
 /// Argon2id with OWASP's parameters: 19 MiB, two passes, one lane. "" when `salt` is not usable,
 /// which matches no stored password. Failing softly matters: a trap here would stop the server.
@@ -116,11 +119,21 @@ pub fn session_of(req: http.Request) -> Option<Session> needs { sql.Db, std.sys.
     let .Some(token) = session_token(req) else { return .None }
     let t = now()
     let .Some(row) = sql"""
-        SELECT m.id, m.name, m.role, member_paths(m.id) AS paths, s.csrf FROM sessions s JOIN members m ON m.id = s.member_id
+        SELECT m.id, m.name, m.role, member_paths(m.id) AS paths, member_sites(m.id) AS sites, s.csrf, s.site FROM sessions s JOIN members m ON m.id = s.member_id
         WHERE s.token = ${sha256_hex(token)} AND s.expires_at > $t
         """.query_opt<SessionRow>()? else { return .None }
-    let paths = std.json.decode<Vec<str>>(row.paths) ?? []
-    .Some(Session { actor: Actor { id: row.id.clone(), name: row.name.clone(), role: Role.parse(row.role), paths }, csrf: row.csrf.clone() })
+    .Some(Session { actor: member_actor(row.id, row.name, row.role, row.paths, row.sites), csrf: row.csrf.clone(), site: row.site.clone() })
+}
+
+/// A member as the database describes them: `paths` and `sites` are JSON lists.
+fn member_actor(id: str, name: str, role: str, paths: str, sites: Option<str>) -> Actor {
+    let some: Option<Vec<str>> = match sites { .Some(s) => .Some(std.json.decode<Vec<str>>(s) ?? []), .None => .None }
+    Actor { id: id.clone(), name: name.clone(), role: Role.parse(role), paths: std.json.decode<Vec<str>>(paths) ?? [], sites: some }
+}
+
+/// Remembers which site the browser works on.
+fn note_site(token: str, site: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sessions SET site = $site WHERE token = ${sha256_hex(token)}".exec()?
 }
 
 pub fn session_token(req: http.Request) -> Option<str> {
@@ -146,7 +159,7 @@ pub fn list_members(actor: Actor) -> Vec<MemberRow> needs { sql.Db } fails { sql
     need_admin(actor)?
     sql"""
         SELECT id, name, role, paths, created_at, email, oidc_subject IS NOT NULL AS linked,
-            (SELECT coalesce(json_agg(g.name ORDER BY lower(g.name)), '[]')::text FROM member_groups mg JOIN groups g ON g.id = mg.group_id WHERE mg.member_id = members.id) AS groups
+            (SELECT coalesce(json_agg(g.name ORDER BY lower(g.name)), '[]')::text FROM member_groups mg JOIN groups g ON g.id = mg.group_id WHERE mg.member_id = members.id) AS groups, sites
         FROM members ORDER BY lower(name)
         """.query_as<MemberRow>()?
 }
@@ -155,26 +168,33 @@ priv fn need_admin(actor: Actor) -> () fails { Fault } {
     if !actor.is_admin() { fail .Forbidden { message: "Only administrators can do this" } }
 }
 
-pub fn create_member(actor: Actor, id: str, name: str, role: str, paths: Vec<str>, password: str) -> ()
+/// The sites a reviewer is limited to, as `members` stores them.
+priv fn sites_json(sites: Option<Vec<str>>) -> Option<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(some) = sites else { return .None }
+    for id in some { let _ = site_of(id)? }
+    .Some(std.json.encode<Vec<str>>(some))
+}
+
+pub fn create_member(actor: Actor, id: str, name: str, role: str, paths: Vec<str>, password: str, sites: Option<Vec<str>> = .None) -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
     need_admin(actor)?
     let ok = id.len() > 0 && id.len() <= 100
     for i in 0..id.len() { if id.byte(i) <= 32 { ok = false } }
     if !ok { fail .Bad { message: "A username has no spaces and up to 100 characters" } }
-    for p in paths { check_path(p)? }
+    check_grants(paths)?
     if sql"SELECT id FROM members WHERE id = $id".scalar_opt<str>()? is .Some(_) { fail .Conflict { message: "Somebody already has the username $id" } }
     let hashed = new_password(password)?
     let shown = if name.trim().len() == 0 { id.clone() } else { name.trim() }
     let t = now()
-    let _ = sql"INSERT INTO members(id, name, role, paths, password, created_at) VALUES($id, $shown, ${Role.parse(role).id()}, ${std.json.encode<Vec<str>>(paths)}, $hashed, $t)".exec()?
+    let _ = sql"INSERT INTO members(id, name, role, paths, password, created_at, sites) VALUES($id, $shown, ${Role.parse(role).id()}, ${std.json.encode<Vec<str>>(paths)}, $hashed, $t, ${sites_json(sites)?})".exec()?
 }
 
-pub fn update_member(actor: Actor, id: str, name: str, role: str, paths: Vec<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn update_member(actor: Actor, id: str, name: str, role: str, paths: Vec<str>, sites: Option<Vec<str>> = .None) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
-    for p in paths { check_path(p)? }
+    check_grants(paths)?
     let shown = if name.trim().len() == 0 { id.clone() } else { name.trim() }
-    if sql"UPDATE members SET name = $shown, role = ${Role.parse(role).id()}, paths = ${std.json.encode<Vec<str>>(paths)} WHERE id = $id".exec()? == 0 { fail .Missing }
+    if sql"UPDATE members SET name = $shown, role = ${Role.parse(role).id()}, paths = ${std.json.encode<Vec<str>>(paths)}, sites = ${sites_json(sites)?} WHERE id = $id".exec()? == 0 { fail .Missing }
     keep_an_admin()?
 }
 

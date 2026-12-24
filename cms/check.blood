@@ -21,8 +21,13 @@ pub struct Refs {
     paths: Vec<str> = [],
 }
 
-/// What exists now, for checking references.
+/// What exists now, for checking references: everything, or what content on `site` may use.
 pub struct Known {
+    site: str = "",
+    /// Whether there are other sites, where what this one lacks may be.
+    several: bool = false,
+    /// Shared content of the site that the other sites cannot show.
+    private: Set<str> = Set.new<str>(),
     component_types: Vec<ComponentType> = [],
     templates: Vec<Template> = [],
     item_types: Vec<ItemType> = [],
@@ -33,6 +38,7 @@ pub struct Known {
     media: Map<str, str> = Map.new<str, str>(),
 }
 
+priv fn Known.missing(k: Known) -> str { if k.several { "is not on this site" } else { "no longer exists" } }
 pub fn Known.template(k: Known, id: str) -> Option<Template> { k.templates.find({ t => t.id == id }) }
 pub fn Known.component_type(k: Known, id: str) -> Option<ComponentType> { k.component_types.find({ t => t.id == id }) }
 pub fn Known.item_type(k: Known, id: str) -> Option<ItemType> { k.item_types.find({ t => t.id == id }) }
@@ -267,6 +273,9 @@ pub fn check_item(item: Item, def: ItemType, known: Known) -> Vec<Problem> {
     let out: Vec<Problem> = []
     if item.name.trim().len() == 0 { out.push(Problem { at: "", field: "name", message: "The item needs a name", missing: true }) }
     check_values(def.fields, item.fields, known, "", "", mut out)
+    if item.all_sites is .Some(_) && item_refs(item, def).items.any({ id => known.private.contains(id) }) {
+        out.push(Problem { at: "", field: "all_sites", message: "Every site can show ${item.name}, so the shared content in it must be available on every site too" })
+    }
     for t in item.translations ?? [] {
         let found: Vec<Problem> = []
         check_values(translatable(def.fields), t.fields, known, "", "t.${t.language}.f.", mut found)
@@ -341,15 +350,16 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
             .Select => if !def.options.any({ o => o.value == raw }) { wrong(mut out, at, path, "${def.label} must be one of its options") },
             .Media => if !known.is_image(raw) { gone(mut out, at, path, "${def.label} names an image that is no longer in the library") },
             .File => if (known.media.get_cloned(raw) ?? "") != "application/pdf" { gone(mut out, at, path, "${def.label} names a PDF that is no longer in the library") },
-            .Page => if !known.pages.contains(raw) { gone(mut out, at, path, "${def.label} links to a page that no longer exists") },
+            .Page => if !known.pages.contains(raw) { gone(mut out, at, path, "${def.label} links to a page that ${known.missing()}") },
             .Item => check_item_ref(def, raw, known, at, path, mut out),
             .Items => for i in 0..value.len() {
                 if value.at_view(i) is .Some(v) { check_item_ref(def, v.as_str() ?? "", known, at, path, mut out) }
             },
             .Richtext => {
                 if rich_problem(raw, rich_features(def), rich_icon_ids(def)) is .Some(why) { wrong(mut out, at, path, "${def.label} $why") }
+                // Icons belong to the definition, which every site shares and which keeps their pictures.
                 let refs = Refs {}
-                collect_refs([def.clone()], values, mut refs)
+                collect_refs([Field { richtext: .None, ..def.clone() }], values, mut refs)
                 for id in refs.media {
                     if !known.media.contains(id) { gone(mut out, at, path, "${def.label} links to a file that is no longer in the library") }
                 }
@@ -367,7 +377,7 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
 
 priv fn check_item_ref(def: Field, id: str, known: Known, at: str, path: str, mut out: Vec<Problem>) {
     match known.items.get_cloned(id) {
-        .None => gone(mut out, at, path, "${def.label} names shared content that no longer exists"),
+        .None => gone(mut out, at, path, "${def.label} names shared content that ${known.missing()}"),
         .Some(type_id) => if !def.item_types.contains(type_id) { wrong(mut out, at, path, "${def.label} does not accept that kind of shared content") },
     }
 }

@@ -5,7 +5,7 @@ fn transfer_page(ctx: Ctx, query: str) -> http.Response needs { Files, sql.Db } 
     if (std.url.query_param(query, "export") ?? "") == "1" {
         let parts: Vec<str> = [p.clone() for p in TRANSFER_PARTS if (std.url.query_param(query, p) ?? "") == "on"]
         if parts.len() == 0 { fail .Bad { message: "Choose what to export" } }
-        return bundle_response(export_bundle(ctx.actor, parts, (std.url.query_param(query, "under") ?? "").trim())?)
+        return bundle_response(export_bundle(ctx.actor, ctx.site, parts, (std.url.query_param(query, "under") ?? "").trim())?)
     }
     transfer_screen(ctx, .None)
 }
@@ -20,10 +20,11 @@ priv fn transfer_screen(ctx: Ctx, plan: Option<Plan>) -> http.Response {
         },
         .None => kit.html.none(),
     }
+    let scope = kit.html.when(ctx.several, kit.html"<p class=\"lead\">Content and files are those of ${ctx.site_name()}. Every site shares the structure.</p>")
     screen(ctx, "Export and import", "/admin/connect", false, kit.html"""
-        <header class="head"><a class="back" href="/admin/connect" aria-label="Connected site">${icon("back")}</a><h1>Export and import</h1></header>$result
+        <header class="head"><a class="back" href="/admin/connect" aria-label="Connected site">${icon("back")}</a><h1>Export and import</h1></header>$result$scope
         <section class="box"><h2>Export</h2><p class="hint">One JSON file. Structure is component types, templates and shared content types, to keep in Git. Content is page drafts and shared items. Files are the images and PDFs they use, with their bytes, up to 20 MB of them. To back up a whole site, back up its database.</p>
-        <form method="get" action="/admin/transfer"><input type="hidden" name="export" value="1">
+        <form method="get" action="/admin/transfer"><input type="hidden" name="export" value="1">${site_field(ctx)}
         <label class="pick"><input type="checkbox" name="structure" checked><b>Structure</b></label><label class="pick"><input type="checkbox" name="content" checked><b>Content</b></label><label class="pick"><input type="checkbox" name="media"><b>Files</b></label>
         <label class="field"><span>Only pages at and below</span><input name="under" placeholder="/news"><small>Leave empty for the whole site.</small></label><button class="primary">Download</button></form></section>
         <section class="box"><h2>Import</h2><p class="hint">Pages, items and definitions merge by ID, and nothing is published or deleted. The whole file goes in, or none of it.</p>
@@ -41,7 +42,7 @@ fn transfer_action(ctx: Ctx, f: Form) -> http.Response needs { Files, sql.Db, st
     // Files the browser sent just before, which the import now finds already here.
     let sent = f.all("sent")
     let ahead = [Change { kind: "media", id: m.id.clone(), name: m.filename.clone(), change: "add" } for m in b.media if sent.contains(m.id)]
-    let plan = run_import(ctx.actor, move b, f.get("do") == "apply", f.get("prune") == "on")?
+    let plan = run_import(ctx.actor, ctx.site, move b, f.get("do") == "apply", f.get("prune") == "on")?
     if plan.applied && ahead.len() > 0 {
         plan.unchanged = plan.unchanged - std.num.min(ahead.len(), plan.unchanged)
         for c in plan.changes { ahead.push(c.clone()) }
@@ -85,7 +86,7 @@ priv const IMPORT_SCRIPT: str = """
     if (!file || form.dataset.ready) return;
     event.preventDefault();
     var action = event.submitter ? event.submitter.value : "check";
-    var csrf = form.querySelector("input[name=csrf]").value;
+    var csrf = form.querySelector("input[name=csrf]").value, site = form.querySelector("input[name=site]");
     var buttons = form.querySelectorAll("button");
     buttons.forEach(function (b) { b.disabled = true; });
     function fail(message) { status.textContent = message; buttons.forEach(function (b) { b.disabled = false; }); }
@@ -100,6 +101,8 @@ priv const IMPORT_SCRIPT: str = """
         var raw = atob(m.data), bytes = new Uint8Array(raw.length);
         for (var k = 0; k < raw.length; k++) bytes[k] = raw.charCodeAt(k);
         var query = new URLSearchParams({ filename: m.filename, alt: m.alt || "", folder: m.folder || "" });
+        if (site) query.set("site", site.value);
+        if (m.all_sites) query.set("all_sites", "true");
         return fetch("/api/import/media/" + encodeURIComponent(m.id) + "?" + query, { method: "POST", headers: { "x-csrf": csrf }, body: bytes, credentials: "same-origin" })
           .then(function (res) { if (res.status === 201) sent.push(m.id); return res.ok ? next() : res.json().then(function (e) { throw new Error(m.filename + ": " + e.error); }); });
       }

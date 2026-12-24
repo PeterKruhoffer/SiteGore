@@ -1,0 +1,136 @@
+/// Which site a screen is about, moving between sites, and managing them. While there is one site,
+/// none of it shows but the button that adds another.
+namespace sitegore
+
+/// The name of the site the screen is about, or "" while there is only one.
+fn Ctx.site_name(ctx: Ctx) -> str { if ctx.several { ctx.name_of(ctx.site) } else { "" } }
+
+/// The name of a site the member works on.
+priv fn Ctx.name_of(ctx: Ctx, site: str) -> str { match ctx.sites.find({ s => s.id == site }) { .Some(s) => s.name, .None => "another site" } }
+
+/// ` on Blog` after a path or a kind, or nothing while there is only one site.
+fn Ctx.on_site(ctx: Ctx, site: str) -> kit.html.Html { kit.html.when(ctx.several, kit.html" on ${ctx.name_of(site)}") }
+
+/// The hidden field that keeps a form on the site it was opened on, whatever another tab does.
+fn site_field(ctx: Ctx) -> kit.html.Html { kit.html.when(ctx.several, kit.html"<input type=\"hidden\" name=\"site\" value=\"${site_code(ctx.site)}\">") }
+
+/// The site that a request is about: that of the page or item it names, else the one it asks for,
+/// else the one its member worked on last.
+fn site_for(actor: Actor, open: Vec<Site>, pattern: str, id: str, asked: str, last: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    let its: Option<str> = if pattern == "/admin/pages/new" { .None }
+        else if pattern.starts_with("/admin/pages/") { sql"SELECT site FROM pages WHERE id = $id".scalar_opt<str>()? }
+        else if pattern.starts_with("/admin/items/") { sql"SELECT site FROM items WHERE id = $id".scalar_opt<str>()? } else { .None }
+    let named: Option<str> = if its is .Some(s) { .Some(s) } else if asked.len() > 0 { .Some(site_id(asked)) } else { .None }
+    if named is .Some(site) {
+        need_site(actor, site)?
+        return site
+    }
+    if open.any({ s => s.id == last }) { last.clone() } else { open[0].id.clone() }
+}
+
+priv fn initial(name: str) -> str {
+    for c in name.chars() { return std.text.from_scalar(c).upper() }
+    ""
+}
+
+/// The site's name at the top of the menu, and a list of the others behind it. Choosing one opens
+/// the same part of the admin there.
+fn site_switcher(ctx: Ctx, section: str) -> kit.html.Html {
+    if !ctx.several { return kit.html.none() }
+    let name = ctx.site_name()
+    let label = kit.html"<b class=\"site-mark\" aria-hidden=\"true\">${initial(name)}</b><span>$name</span>"
+    if ctx.sites.len() < 2 { return kit.html"<p class=\"site-now\" title=\"$name\">$label</p>" }
+    let kept: [str; 5] = ["/admin", "/admin/items", "/admin/media", "/admin/reviews", "/admin/connect"]
+    let to = if one_of(kept, section) { section.clone() } else { "/admin" }
+    let rows = [kit.html"<li><a href=\"$to?site=${site_code(s.id)}\"${kit.html.when(s.id == ctx.site, kit.html" aria-current=\"true\"")}><b class=\"site-mark\" aria-hidden=\"true\">${initial(s.name)}</b><span>${s.name}</span></a></li>" for s in ctx.sites]
+    let manage = kit.html.when(ctx.actor.is_admin(), kit.html"<a class=\"manage\" href=\"/admin/sites\"><span>Manage sites</span></a>")
+    kit.html"<details class=\"site-switch\"><summary class=\"site-now\" title=\"$name\" aria-label=\"Site: $name. Change site\">$label${icon("down")}</summary><div><ul>$rows</ul>$manage</div></details>"
+}
+
+fn sites_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let rows: Vec<kit.html.Html> = []
+    for s in ctx.sites {
+        let pages = sql"SELECT count(*) FROM pages WHERE site = ${s.id}".scalar<i64>()?
+        let remove = if s.id.len() == 0 { kit.html"<span class=\"meta\">The first site. It cannot be deleted.</span>" }
+            else { kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Delete ${s.name} with its API keys, webhooks and everything in its trash?\">${icon("trash")}Delete</button>" }
+        let origin = kit.origin(s.preview_url)
+        rows.push(kit.html"""
+            <li class="line"><form class="inline-form" method="post" action="/admin/sites">${token(ctx)}<input type="hidden" name="id" value="${site_code(s.id)}"><label class="field"><span>Name</span><input name="name" value="${s.name}" required maxlength="100"></label><button name="do" value="rename">Save name</button>$remove</form>
+            <p class="meta">${if pages == 1 { "1 page" } else { "$pages pages" }}, ${if origin.len() > 0 { origin } else { "no website connected" }}. <a href="/admin?site=${site_code(s.id)}">Open its pages</a> or <a href="/admin/connect?site=${site_code(s.id)}">its connection</a></p></li>
+            """)
+    }
+    // A new site most likely starts with a page like the first site's.
+    let usual = sql"SELECT template_id FROM pages WHERE site = '' AND slug = '/'".scalar_opt<str>()? ?? ""
+    let templates = [option(t.id, t.name, t.id == usual) for t in known()?.templates if t.sites.len() == 0]
+    screen(ctx, "Sites", "/admin/sites", false, kit.html"""
+        <header class="head"><h1>Sites</h1></header><p class="lead">Each site has its own pages, addresses, languages, API keys and webhooks. Component types, templates and kinds of shared content are the same for all of them. Shared content and files belong to one site until you let every site use them.</p>
+        <ul class="lines">$rows</ul>
+        <form class="narrow box" method="post" action="/admin/sites">${token(ctx)}<h2>Add a site</h2><label class="field"><span>Name</span><input name="name" required maxlength="100"></label>
+        <label class="field"><span>Template of its start page</span><select name="template_id">$templates</select></label>
+        <p class="hint">It starts with an empty start page as a draft. Then give its website an API key under Connected site.</p><button name="do" value="create" class="primary">Add site</button></form>
+        """)
+}
+
+fn sites_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let act = f.get("do")
+    let id = site_id(f.get("id"))
+    if act == "create" {
+        let made = create_site(ctx.actor, f.get("name"), f.get("template_id"))?
+        return redirect("/admin?site=${made.id}&done=created")
+    }
+    if act == "delete" {
+        delete_site(ctx.actor, id)?
+        return redirect("/admin/sites?done=deleted")
+    }
+    rename_site(ctx.actor, id, f.get("name"))?
+    redirect("/admin/sites?done=saved")
+}
+
+// ---- Who works where ----
+
+/// `grants` in words, such as `/news` or `/news on Blog`.
+fn grants_text(all: Vec<Site>, grants: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in all { for path in paths_on(grants.clone(), s.id) { out.push(if all.len() > 1 { "$path on ${s.name}" } else { path.clone() }) } }
+    std.text.join(out, ", ")
+}
+
+fn site_boxes(ctx: Ctx, chosen: Vec<str>) -> kit.html.Html {
+    kit.html"${[kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"sites\" value=\"${site_code(s.id)}\"${flag("checked", chosen.contains(s.id))}><span>${s.name}</span></label>" for s in ctx.sites]}"
+}
+
+/// Where a reviewer works. `sites` is what `members` holds: a JSON list, or nothing for every site.
+fn reviewer_sites(ctx: Ctx, sites: Option<str>) -> kit.html.Html {
+    if !ctx.several && sites is .None { return kit.html.none() }
+    let some: Vec<str> = match sites { .Some(s) => std.json.decode<Vec<str>>(s) ?? [], .None => [] }
+    kit.html"""
+        <fieldset class="checks"><legend>Sites a reviewer works on</legend><input type="hidden" name="sites-shown" value="1">
+        <label class="check"><input type="checkbox" name="every-site" value="1"${flag("checked", sites is .None)}><span>Every site, also new ones</span></label>${site_boxes(ctx, some)}</fieldset>
+        <small class="meta">The sites count when “Every site” is not ticked.</small>
+        """
+}
+
+fn sites_from(f: Form) -> Option<Vec<str>> {
+    if !f.has("sites-shown") || f.has("every-site") { .None } else { .Some([site_id(s) for s in f.all("sites")]) }
+}
+
+/// The paths an editor may edit, in a box per site.
+fn paths_input(ctx: Ctx, grants: Vec<str>) -> kit.html.Html {
+    let out: Vec<kit.html.Html> = []
+    for s in ctx.sites {
+        let label = if ctx.several { "Paths an editor may edit on ${s.name}" } else { "Paths an editor may edit" }
+        out.push(kit.html"<label class=\"field\"><span>$label</span><textarea name=\"paths${kit.html.when(s.id.len() > 0, kit.html".${s.id}")}\" rows=\"3\" placeholder=\"/news\">${std.text.join(paths_on(grants, s.id), "\n")}</textarea><small>One per line. Each includes the pages below it, and / means the whole site.</small></label>")
+    }
+    kit.html"$out"
+}
+
+fn grants_from(ctx: Ctx, f: Form) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in ctx.sites { for path in f.lines(if s.id.len() == 0 { "paths" } else { "paths.${s.id}" }) { out.push(grant(s.id, path)) } }
+    out
+}
+
+/// The box that lets every site use a piece of shared content or a file.
+fn all_sites_box(ctx: Ctx, on: bool) -> kit.html.Html {
+    kit.html.when(ctx.several, kit.html"<input type=\"hidden\" name=\"all-sites-shown\" value=\"1\"><label class=\"check\"><input type=\"checkbox\" name=\"all_sites\" value=\"true\"${flag("checked", on)}><span>Every site may use it</span></label>")
+}

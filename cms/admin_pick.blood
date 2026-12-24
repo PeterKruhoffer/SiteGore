@@ -32,7 +32,7 @@ fn items_to_pick(items: Vec<ItemRow>, types: Vec<str>) -> Vec<PickRow> {
 /// Each comes with the template pages there use, since a new page most likely resembles the one beside
 /// it that was edited last, or else the one above it.
 fn places_to_pick(ctx: Ctx) -> Vec<PickRow> needs { sql.Db } fails { sql.Error } {
-    let pages = list_pages(ctx.actor)?
+    let pages = list_pages(ctx.actor, ctx.site)?
     let usual = Map.new<str, PageRow>()
     for p in pages {
         if p.slug == "/" { continue }
@@ -45,7 +45,7 @@ fn places_to_pick(ctx: Ctx) -> Vec<PickRow> needs { sql.Db } fails { sql.Error }
         let template = match usual.get_view(p.slug) { .Some(beside) => beside.template_id.clone(), .None => p.template_id.clone() }
         out.push(PickRow { value: p.slug.clone(), title: p.title.clone(), path: p.slug.clone(), template })
     }
-    for path in ctx.actor.paths {
+    for path in paths_on(ctx.actor.paths, ctx.site) {
         if !pages.any({ p => p.slug == path }) { out.push(PickRow { value: path.clone(), title: path.clone(), path: "", template: "" }) }
     }
     out
@@ -53,16 +53,16 @@ fn places_to_pick(ctx: Ctx) -> Vec<PickRow> needs { sql.Db } fails { sql.Error }
 
 /// Pages that are in one language only, which another page can be linked to as its translation.
 fn pages_alone(ctx: Ctx) -> Vec<PickRow> needs { sql.Db } fails { sql.Error } {
-    let rows = page_rows()?
+    let rows = page_rows(ctx.site)?
     let versions = Map.new<str, u64>()
     for r in rows { versions.insert(r.translation_group.clone(), (versions.get_cloned(r.translation_group) ?? 0) + 1) }
     [PickRow { value: r.id.clone(), title: r.title.clone(), path: r.slug.clone(), template: "" } for r in rows
-        if ctx.actor.can_edit(r.slug) && versions.get_cloned(r.translation_group) == .Some(1)]
+        if ctx.actor.can_edit(r.site, r.slug) && versions.get_cloned(r.translation_group) == .Some(1)]
 }
 
-/// Every page as the fields that link to pages offer it, in path order.
-fn all_pages() -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
-    let pages = sql"SELECT id, slug, title FROM pages".query_as<PageLink>()?
+/// Every page of `site` as the fields that link to pages offer it, in path order.
+fn all_pages(site: str) -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
+    let pages = sql"SELECT id, slug, title FROM pages WHERE site = $site".query_as<PageLink>()?
     pages.sort_by { a, b => path_order(a.slug, b.slug) }
     pages
 }
@@ -74,12 +74,12 @@ fn pick_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { s
     let types = std.url.query_param(query, "types") ?? ""
     let template = std.url.query_param(query, "template") ?? ""
     let l = list_query(query)
-    if kind == "path" { return paths_list([p.clone() for p in all_pages()? if l.finds("${p.title} ${p.slug}")]).page(200) }
-    let rows = if kind == "page" { pages_to_pick(all_pages()?) }
-        else if kind == "built" { pages_built_with(template)? }
+    if kind == "path" { return paths_list([p.clone() for p in all_pages(ctx.site)? if l.finds("${p.title} ${p.slug}")]).page(200) }
+    let rows = if kind == "page" { pages_to_pick(all_pages(ctx.site)?) }
+        else if kind == "built" { pages_built_with(ctx.site, template)? }
         else if kind == "place" { places_to_pick(ctx)? }
         else if kind == "alone" { pages_alone(ctx)? }
-        else if kind == "item" { items_to_pick(list_items()?, std.text.split(types, ",")) }
+        else if kind == "item" { items_to_pick(list_items(ctx.site)?, std.text.split(types, ",")) }
         else { fail .Missing }
     let found = [r.clone() for r in rows if l.finds(r.text())]
     let total = found.len()

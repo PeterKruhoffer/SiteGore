@@ -1,35 +1,37 @@
-/// Groups of members: a name and paths. An editor may edit their own paths and those of every group
-/// they are in. Sessions and agents read the combined set on every request, through the database's
+/// Groups of members: a name, paths and sites. An editor may edit their own paths and those of every
+/// group they are in, and a reviewer limited to some sites also works on their groups' sites. Sessions and agents read the combined set on every request, through the database's
 /// `member_paths`, so a change to a group counts from the next request.
 namespace sitegore
 
 @derive(sql.Row)
-pub struct GroupRow { id: str, name: str, paths: str, members: i64 }
+pub struct GroupRow { id: str, name: str, paths: str, sites: str, members: i64 }
 
 pub fn list_groups(actor: Actor) -> Vec<GroupRow> needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     sql"""
-        SELECT g.id, g.name, g.paths, (SELECT count(*) FROM member_groups mg WHERE mg.group_id = g.id) AS members
+        SELECT g.id, g.name, g.paths, g.sites, (SELECT count(*) FROM member_groups mg WHERE mg.group_id = g.id) AS members
         FROM groups g ORDER BY lower(g.name)
         """.query_as<GroupRow>()?
 }
 
-/// Creates a group when `id` is "", or renames it and replaces its paths. Returns its ID.
-pub fn save_group(actor: Actor, id: str, name: str, paths: Vec<str>) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+/// Creates a group when `id` is "", or renames it and replaces its paths and sites. Returns its ID.
+pub fn save_group(actor: Actor, id: str, name: str, paths: Vec<str>, sites: Vec<str> = []) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
     need_admin(actor)?
     let shown = name.trim()
     if shown.len() == 0 || shown.len() > 100 { fail .Bad { message: "A group needs a name of up to 100 characters" } }
-    for p in paths { check_path(p)? }
+    check_grants(paths)?
+    for site in sites { let _ = site_of(site)? }
     if sql"SELECT id FROM groups WHERE lower(name) = ${shown.lower()} AND id <> $id".scalar_opt<str>()? is .Some(_) {
         fail .Conflict { message: "There is already a group called $shown" }
     }
     let encoded = std.json.encode<Vec<str>>(paths)
+    let on = std.json.encode<Vec<str>>(sites)
     if id.len() == 0 {
         let made = random_hex(8)
-        let _ = sql"INSERT INTO groups(id, name, paths) VALUES($made, $shown, $encoded)".exec()?
+        let _ = sql"INSERT INTO groups(id, name, paths, sites) VALUES($made, $shown, $encoded, $on)".exec()?
         return made
     }
-    if sql"UPDATE groups SET name = $shown, paths = $encoded WHERE id = $id".exec()? == 0 { fail .Missing }
+    if sql"UPDATE groups SET name = $shown, paths = $encoded, sites = $on WHERE id = $id".exec()? == 0 { fail .Missing }
     id.clone()
 }
 

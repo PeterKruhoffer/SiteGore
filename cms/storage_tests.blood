@@ -42,12 +42,12 @@ test "a bucket that refuses is an error, never the file, and a missing file is n
                 let denied = "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match</Message></Error>"
                 provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(.S3 { bucket: b.clone() }) } {
                     http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/media/" }, 403, denied)
-                    let why = try { let _ = add_media(boss(), "a.png", b"\x89PNG\r\n\x1a\nA")?; "" } catch { Fault.Unavailable { message } => message, _ => ? }
+                    let why = try { let _ = add_media(boss(), "", "a.png", b"\x89PNG\r\n\x1a\nA")?; "" } catch { Fault.Unavailable { message } => message, _ => ? }
                     assert why.contains("403") && why.contains("does not match")
                 }
                 let m = provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(.S3 { bucket: b.clone() }) } {
                     http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/media/" }, 200, "")
-                    let m = add_media(boss(), "b.png", b"\x89PNG\r\n\x1a\nB")?
+                    let m = add_media(boss(), "", "b.png", b"\x89PNG\r\n\x1a\nB")?
                     let sent = http.ClientStubCtrl.requests()
                     assert sent.len() == 1 && sent[0].url == "https://files.example/media/${m.id}"
                     assert (sent[0].headers.get("Authorization") ?? "").starts_with("AWS4-HMAC-SHA256 Credential=key/")
@@ -130,11 +130,11 @@ test "a folder takes files over from PostgreSQL, keeps new ones and loses delete
             provide { std.sys.Clock.Test } {
                 start_clock()
                 seed()?
-                let old = provide { FilesInDb } { add_media(boss(), "old.png", b"\x89PNG\r\n\x1a\nold")? }
+                let old = provide { FilesInDb } { add_media(boss(), "", "old.png", b"\x89PNG\r\n\x1a\nold")? }
                 assert check_store(store) == ""
                 assert std.sys.Fs.list(folder)?.len() == 0
                 provide { FilesInStore(store.clone()) } {
-                    let new = add_media(boss(), "new.png", b"\x89PNG\r\n\x1a\nnew")?
+                    let new = add_media(boss(), "", "new.png", b"\x89PNG\r\n\x1a\nnew")?
                     assert std.sys.Fs.read("$folder/${new.id}")? == b"\x89PNG\r\n\x1a\nnew".to_vec()
                     assert load_file(old.id)? == .Some(b"\x89PNG\r\n\x1a\nold".to_vec())
                     assert move_to_store(store, 20)? == 1

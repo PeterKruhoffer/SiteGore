@@ -36,21 +36,21 @@ struct ReviewStand { page_id: str, status: str }
 
 /// Why a review keeps a draft out of a group: a reviewer's request nobody has answered with an
 /// edit, or, for an editor, a submission that still waits. `status` is about the current revision.
-priv fn held_by_review(actor: Actor, status: str) -> str {
+priv fn held_by_review(actor: Actor, site: str, status: str) -> str {
     if status == "changes_requested" { return "A reviewer asked for changes, and it has not been edited since" }
-    if status == "submitted" && !actor.can_publish() { return "It is already waiting for a review" }
+    if status == "submitted" && !actor.can_publish(site) { return "It is already waiting for a review" }
     ""
 }
 
 /// Everything `page` can be published with. Without `with_below`, only its shared content. `k` is as
 /// for [[save_page]].
 pub fn publish_plan(actor: Actor, page: Page, with_below: bool, k: Option<Known> = .None) -> Together needs { sql.Db } fails { sql.Error, Fault } {
-    let k = match k { .Some(before) => before, .None => known()? }
+    let k = match k { .Some(before) => before, .None => known_on(page.site)? }
     let plan = Together { below: [], current: 0, items: [] }
     let ready: Vec<Page> = [page.clone()]
     if with_below {
         let rows: Vec<PageRow> = []
-        for r in list_pages(actor)? {
+        for r in list_pages(actor, page.site)? {
             if r.id == page.id || !is_within(r.slug, page.slug) { continue }
             if r.published_revision == .Some(r.revision) { plan.current += 1 } else { rows.push(r.clone()) }
         }
@@ -71,7 +71,7 @@ pub fn publish_plan(actor: Actor, page: Page, with_below: bool, k: Option<Known>
                 let problems = check_page(draft, k)
                 let why = if timed.contains(row.id) { "It has its own time to go live, which stays as it is" }
                     else if problems.len() > 0 { std.text.join([p.message.clone() for p in problems], ". ") }
-                    else { held_by_review(actor, stands.get_cloned(row.id) ?? "") }
+                    else { held_by_review(actor, page.site, stands.get_cloned(row.id) ?? "") }
                 if why.len() == 0 { ready.push(draft) }
                 plan.below.push(BelowPage { row: row.clone(), why })
             }
@@ -116,7 +116,8 @@ priv fn related_items(actor: Actor, pages: Vec<Page>, k: Known) -> Vec<RelatedIt
                 .Some(d) => std.text.join([p.message.clone() for p in check_item(node.item, d, k)], ". "),
                 .None => "Its content type no longer exists",
             }
-            if why.len() == 0 { why = held_by_review(actor, node.decided) }
+            if why.len() == 0 && !actor.can_open(node.item.site) { why = "It belongs to ${site_of(node.item.site)?.name}, where you do not work" }
+            if why.len() == 0 { why = held_by_review(actor, node.item.site, node.decided) }
             out.push(RelatedItem {
                 id: id.clone(), name: node.item.name.clone(), kind: match def { .Some(d) => d.name.clone(), .None => "" },
                 revision: node.item.revision, live: node.live, review: node.review.clone(), why, waits_until: node.waits_until,
@@ -205,9 +206,10 @@ priv fn release_items(actor: Actor, plan: Together, items: Vec<Chosen>, pages: V
 pub fn publish_together(actor: Actor, id: str, revision: i64, below: Vec<Chosen>, items: Vec<Chosen>, publish_at: Option<i64>, unpublish_at: Option<i64>) -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
-    need_publisher(actor)?
-    let k = known()?
-    let plan = publish_plan(actor, load_page(actor, id)?, below.len() > 0, .Some(k.clone()))?
+    let page = load_page(actor, id)?
+    need_publisher(actor, page.site)?
+    let k = known_on(page.site)?
+    let plan = publish_plan(actor, page, below.len() > 0, .Some(k.clone()))?
     let pages = check_pages(plan, id, revision, below)?
     let ids = [p.id.clone() for p in pages]
     check_items(plan, items, ids)?
@@ -230,8 +232,9 @@ pub fn submit_together(actor: Actor, id: str, revision: i64, below: Vec<Chosen>,
 pub fn approve_together(actor: Actor, id: str, submission: str, feedback: str, items: Vec<Chosen>) -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
-    need_publisher(actor)?
-    let plan = publish_plan(actor, load_page(actor, id)?, false)?
+    let page = load_page(actor, id)?
+    need_publisher(actor, page.site)?
+    let plan = publish_plan(actor, page, false)?
     check_items(plan, items, [id.clone()])?
     decide_review(actor, id, submission, true, feedback)?
     release_items(actor, plan, items, [id.clone()], schedule_of(id)? is .Some(_))?

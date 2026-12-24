@@ -239,7 +239,7 @@ priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known, see
     let extra = kit.html"""
         $renderer<h2>Regions inside it</h2><p class="hint">Give it a region to let it hold other components, such as the panels of an accordion or the columns of a row. Most components have none. Components nest at most $MAX_NESTING levels deep.</p>${region_rows(def.regions, k)}
         """
-    definition_screen(ctx, "component", id, seen, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, site_origin()?, false))
+    definition_screen(ctx, "component", id, seen, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, site_origin(ctx.site)?, false))
 }
 
 fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -270,7 +270,7 @@ fn item_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails {
 }
 
 priv fn show_item_type(ctx: Ctx, id: str, def: ItemType, k: Known, seen: str) -> http.Response needs { sql.Db } fails { sql.Error } {
-    definition_screen(ctx, "item", id, seen, "New kind of shared content", def.name, def.description, kit.html.none(), field_rows(def.fields, "d", k, site_origin()?, false))
+    definition_screen(ctx, "item", id, seen, "New kind of shared content", def.name, def.description, kit.html.none(), field_rows(def.fields, "d", k, site_origin(ctx.site)?, false))
 }
 
 fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -328,17 +328,17 @@ priv fn change_regions(mut regions: Vec<Region>, act: str) {
     }
 }
 
-/// The pages on a template, whose components new ones can start with a copy of.
-fn pages_built_with(template: str) -> Vec<PickRow> needs { sql.Db } fails { sql.Error } {
-    let pages = sql"SELECT id, slug, title FROM pages WHERE template_id = $template".query_as<PageLink>()?
+/// The pages of `site` on a template, whose components new ones can start with a copy of.
+fn pages_built_with(site: str, template: str) -> Vec<PickRow> needs { sql.Db } fails { sql.Error } {
+    let pages = sql"SELECT id, slug, title FROM pages WHERE template_id = $template AND site = $site".query_as<PageLink>()?
     pages.sort_by { a, b => path_order(a.slug, b.slug) }
     pages_to_pick(pages)
 }
 
 /// Chooses what new pages start with: the components of a page on this template, which is where
 /// they are written and seen. `chosen` is the choice the form holds.
-priv fn starting_input(def: Template, k: Known, chosen: str) -> kit.html.Html needs { sql.Db } fails { sql.Error } {
-    let pages = pages_built_with(def.id)?
+priv fn starting_input(site: str, def: Template, k: Known, chosen: str) -> kit.html.Html needs { sql.Db } fails { sql.Error } {
+    let pages = pages_built_with(site, def.id)?
     let hint = "Build a page with this template and choose it here. New pages get a copy of its components, and later edits to that page do not follow."
     let kept = match k.template(def.id) { .Some(old) => starting_names(old.starting_components, k), .None => "" }
     if pages.len() == 0 && kept.len() == 0 { return kit.html"<h2>New pages start with</h2><p class=\"hint\">Only the starting values of their fields. $hint</p>" }
@@ -346,9 +346,14 @@ priv fn starting_input(def: Template, k: Known, chosen: str) -> kit.html.Html ne
     kit.html"<h2>New pages start with</h2>${select_or_find("start", kit.html"A copy of", pages, chosen, "No components", "kind=built&template=${def.id}", kit.html"<small>$hint</small>")}"
 }
 
+/// Which sites' editors can choose the template for a new page.
+priv fn template_sites(ctx: Ctx, def: Template) -> kit.html.Html {
+    kit.html.when(ctx.several, kit.html"<fieldset class=\"checks\"><legend>Only for new pages on</legend><input type=\"hidden\" name=\"sites-shown\" value=\"1\">${site_boxes(ctx, [site_id(s) for s in def.sites])}</fieldset><p class=\"hint\">Tick none to let every site use it.</p>")
+}
+
 priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known, seen: str, start: str) -> http.Response needs { sql.Db } fails { sql.Error } {
-    let extra = kit.html"${starting_input(def, k, start)?}<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p>${region_rows(def.regions, k)}"
-    definition_screen(ctx, "template", id, seen, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, site_origin()?, false))
+    let extra = kit.html"${starting_input(ctx.site, def, k, start)?}<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p>${region_rows(def.regions, k)}${template_sites(ctx, def)}"
+    definition_screen(ctx, "template", id, seen, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, site_origin(ctx.site)?, false))
 }
 
 fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -359,6 +364,8 @@ fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db }
     }
     let k = known()?
     let def = Template { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), regions: read_regions(f), fields: read_fields(f, "d")? }
+    def.sites = if f.has("sites-shown") { f.all("sites") } else if k.template(id) is .Some(old) { old.sites.clone() } else { [] }
+    if def.sites.len() == ctx.sites.len() { def.sites = [] }
     // "keep", "" for nothing, or the page whose components new pages start with.
     let start = f.get("start")
     if start == "keep" { if k.template(id) is .Some(old) { def.starting_components = old.starting_components.clone() } }

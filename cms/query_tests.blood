@@ -10,11 +10,11 @@ fn page_with(title: str, slug: str, fields: str) -> Page needs { sql.Db, std.sys
 }
 
 fn slugs(q: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
-    [p.slug.clone() for p in query_pages(Query.parse(q, true)?, live_summaries()?)?.pages]
+    [p.slug.clone() for p in query_pages("", Query.parse(q, true)?, live_summaries("")?)?.pages]
 }
 
 fn refused(q: str) -> bool needs { sql.Db } fails { sql.Error, Fault } {
-    try { let _ = query_pages(Query.parse(q, true)?, live_summaries()?)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+    try { let _ = query_pages("", Query.parse(q, true)?, live_summaries("")?)?; false } catch { Fault.Bad { .. } => true, _ => ? }
 }
 
 test "listings filter, sort and page published pages only" {
@@ -50,11 +50,11 @@ test "listings filter, sort and page published pages only" {
                 assert slugs("parent=/news&field.nav_title=")? == ["/news/b", "/news/c"]
                 assert slugs("parent=/news&field.order.gt=0")? == ["/news/a", "/news/b"]
 
-                let page = query_pages(Query.parse("under=/news&sort=slug&limit=2&offset=1", true)?, live_summaries()?)?
+                let page = query_pages("", Query.parse("under=/news&sort=slug&limit=2&offset=1", true)?, live_summaries("")?)?
                 assert page.total == 4
                 assert [p.slug.clone() for p in page.pages] == ["/news/b", "/news/b/deep"]
                 assert page.pages[0].title == "Bravo"
-                let picked = query_pages(Query.parse("parent=/news&fields=nav_title&limit=1", true)?, live_summaries()?)?
+                let picked = query_pages("", Query.parse("parent=/news&fields=nav_title&limit=1", true)?, live_summaries("")?)?
                 assert picked.pages[0].fields.encode() == "{\"nav_title\":\"First\"}"
 
                 assert refused("limit=0")?

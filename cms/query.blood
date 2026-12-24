@@ -225,17 +225,17 @@ fn Query.pick(q: Query, fields: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
-/// Every live page without its components, for [[query_pages]].
-pub fn live_summaries() -> Vec<Snapshot> needs { sql.Db } fails { sql.Error, Fault } {
+/// Every live page of `site` without its components, for [[query_pages]].
+pub fn live_summaries(site: str) -> Vec<Snapshot> needs { sql.Db } fails { sql.Error, Fault } {
     let out: Vec<Snapshot> = []
-    for row in sql"SELECT summary AS doc FROM snapshots".query_as<DocRow>()? { out.push(from_doc<Snapshot>(row.doc)?) }
+    for row in sql"SELECT summary AS doc FROM snapshots WHERE site = $site".query_as<DocRow>()? { out.push(from_doc<Snapshot>(row.doc)?) }
     follow_live(mut out)?
     out
 }
 
-pub fn query_pages(q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
+pub fn query_pages(site: str, q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
     let entries: Vec<Entry> = []
-    let all = languages()?
+    let all = languages(site)?
     let wanted: Option<str> = match q.language { .Some(code) => .Some(stored_language(all, code)?), .None => .None }
     for i in 0..snaps.len() {
         let page = snaps[i].page
@@ -260,19 +260,22 @@ pub fn query_pages(q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } f
         pages.push(PageSummary { id: page.id, title: page.title, slug: page.slug, template_id: page.template_id, revision: page.revision, fields, language: language_code(all, page.language) })
     }
     media.sort_by { a, b => a.id.cmp(b.id) }
-    let items = resolve_items(refs.items, false, wanted ?? "")?
+    let v = audience(site, wanted ?? "")?
+    let items = resolve_items(refs.items, false, v)?
     for item in items { collect_refs(item.definitions, item.fields, mut refs) }
-    Listing { pages, total, offset: q.offset, limit: q.limit, media, links: live_links(refs.pages, wanted ?? "")?, items }
+    Listing { pages, total, offset: q.offset, limit: q.limit, media, links: live_links(refs.pages, v)?, items }
 }
 
-pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails { sql.Error, Fault } {
+/// The shared content of `site`, and what is for every site.
+pub fn query_items(site: str, q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails { sql.Error, Fault } {
     let all: Vec<PublishedItem> = []
-    let language: str = match q.language { .Some(code) => stored_language(languages()?, code)?, .None => "" }
+    let v = audience(site, match q.language { .Some(code) => stored_language(languages(site)?, code)?, .None => "" })?
     if drafts {
-        let ids = sql.column<str>(sql"SELECT id FROM items")?
-        if ids.len() > 0 { all = draft_items(ids, language)? }
+        let ids = sql.column<str>(sql"SELECT id FROM items WHERE site = $site OR all_sites")?
+        if ids.len() > 0 { all = draft_items(ids, v)? }
     } else {
-        for row in sql"SELECT doc FROM live_items".query_as<DocRow>()? { all.push(published_item(from_doc<ItemSnapshot>(row.doc)?, language)) }
+        let homes = sites()?
+        for row in sql"SELECT doc FROM live_items WHERE site = $site OR all_sites".query_as<DocRow>()? { all.push(published_item(from_doc<ItemSnapshot>(row.doc)?, homes, v)) }
     }
     if q.types.len() > 0 { all.retain({ i => q.types.contains(i.type_id) }) }
     let entries: Vec<Entry> = []
@@ -286,8 +289,8 @@ pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails
         collect_refs(item.definitions, item.fields, mut refs)
         items.push(item)
     }
-    follow_published(mut items, drafts)?
-    let related = resolve_items(refs.items, drafts, language)?
+    follow_published(mut items, site, drafts)?
+    let related = resolve_items(refs.items, drafts, v)?
     for item in related { collect_refs(item.definitions, item.fields, mut refs) }
-    ItemListing { items, total, offset: q.offset, limit: q.limit, related, links: live_links(refs.pages, language)? }
+    ItemListing { items, total, offset: q.offset, limit: q.limit, related, links: live_links(refs.pages, v)? }
 }

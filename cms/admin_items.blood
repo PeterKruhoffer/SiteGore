@@ -2,14 +2,21 @@
 namespace sitegore
 
 fn items_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known()?
+    let k = known_on(ctx.site)?
     let l = list_query(query)
     let kinds = Map.new<str, str>()
     for t in k.item_types { kinds.insert(t.id.clone(), t.name.clone()) }
-    let found = [i.clone() for i in list_items()? if l.finds("${i.name} ${kinds.get_view(i.type_id) ?? ""}")]
+    let found = [i.clone() for i in list_items(ctx.site)? if l.finds("${i.name} ${kinds.get_view(i.type_id) ?? ""}")]
     let total = found.len()
     let shown = l.cut(move found)
-    let rows = [kit.html"<li class=\"line\"><a href=\"/admin/items/${i.id}\"><b>${i.name}</b><span class=\"path\">${kinds.get_view(i.type_id) ?? "Missing type"}</span></a><span class=\"chips\">${live_chips(i.revision, i.published_revision)}</span><span class=\"meta\">${when_html(i.updated_at)}, ${who(ctx, i.updated_by)}</span></li>" for i in shown]
+    let rows: Vec<kit.html.Html> = []
+    for i in shown {
+        let from = kit.html.when(i.site != ctx.site, kit.html", from ${site_of(i.site)?.name}")
+        let label = kit.html"<b>${i.name}</b><span class=\"path\">${kinds.get_view(i.type_id) ?? "Missing type"}$from</span>"
+        let link = if ctx.actor.can_open(i.site) { kit.html"<a href=\"/admin/items/${i.id}\">$label</a>" } else { kit.html"<div class=\"line-text\">$label</div>" }
+        let every = kit.html.when(ctx.several && i.all_sites, kit.html"<span class=\"chip\">Every site</span>")
+        rows.push(kit.html"<li class=\"line\">$link$every<span class=\"chips\">${live_chips(i.revision, i.published_revision)}</span><span class=\"meta\">${when_html(i.updated_at)}, ${who(ctx, i.updated_by)}</span></li>")
+    }
     let types = [option(t.id, t.name, false) for t in k.item_types]
     let create = if k.item_types.len() == 0 {
         kit.html"<p class=\"empty\">There are no kinds of shared content yet, such as an author or a product. An administrator adds them under Structure.</p>"
@@ -31,7 +38,7 @@ fn live_chips(revision: i64, live: Option<i64>) -> kit.html.Html {
 }
 
 fn create_item_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    let item = create_item(ctx.actor, f.get("type_id"), f.get("name"))?
+    let item = create_item(ctx.actor, ctx.site, f.get("type_id"), f.get("name"))?
     redirect("/admin/items/${item.id}")
 }
 
@@ -39,27 +46,31 @@ fn create_item_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sy
 priv const SHOWN_ON: u64 = 20
 
 fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known()?
-    let item = followed_item(load_item(id)?, k.item_types)?
-    let ch = choices()?
+    let k = known_on(ctx.site)?
+    let item = followed_item(open_item(ctx.actor, id)?, k.item_types)?
+    let ch = choices(ctx.site)?
     let def = k.item_type(item.type_id) ?? ItemType { id: "", name: "Missing type" }
     let problems = [kit.html"<li>${p.message}</li>" for p in check_item(item, def, k)]
     let on = pages_showing(id)?
-    let shown = [kit.html"<li><a href=\"/admin/pages/${p.id}\">${p.title}</a> <span class=\"path\">${p.slug}</span></li>" for p in on.slice(0, std.num.min(on.len(), SHOWN_ON))]
+    let shown: Vec<kit.html.Html> = []
+    for p in on.slice(0, std.num.min(on.len(), SHOWN_ON)) {
+        let title = if ctx.actor.can_edit(p.site, p.slug) { kit.html"<a href=\"/admin/pages/${p.id}\">${p.title}</a>" } else { kit.html"${p.title}" }
+        shown.push(kit.html"<li>$title <span class=\"path\">${p.slug}${kit.html.when(ctx.several, kit.html" on ${site_of(p.site)?.name}")}</span></li>")
+    }
     // Arguments are worked out before the call, and a number below zero stops the process.
     let more = if on.len() > SHOWN_ON { kit.html"<p class=\"hint\">and ${on.len() - SHOWN_ON} more live pages.</p>" } else { kit.html.none() }
     let users = if on.len() == 0 { kit.html"<p class=\"hint\">No live page shows it.</p>" }
         else { kit.html"<ul>$shown</ul>$more" }
-    let publish = if ctx.actor.can_publish() { kit.html"<button name=\"do\" value=\"publish\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Publish</button>" }
+    let publish = if ctx.actor.can_publish(ctx.site) { kit.html"<button name=\"do\" value=\"publish\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Publish</button>" }
         else { kit.html"<button name=\"do\" value=\"submit\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Send for review</button>" }
     let review = item_review_of(id)?
-    let offline = kit.html.when(ctx.actor.can_publish() && item.published_revision is .Some(_), kit.html"<button name=\"do\" value=\"unpublish\" class=\"quiet danger\" data-confirm=\"Take ${item.name} offline? Pages that show it will leave it out.\">Take offline</button>")
+    let offline = kit.html.when(ctx.actor.can_publish(ctx.site) && item.published_revision is .Some(_), kit.html"<button name=\"do\" value=\"unpublish\" class=\"quiet danger\" data-confirm=\"Take ${item.name} offline? Pages that show it will leave it out.\">Take offline</button>")
     let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${item.name}? You can restore the draft for $TRASH_DAYS days, but not its history.\">${icon("trash")}Delete</button>")
     screen(ctx, item.name, "/admin/items", false, kit.html"""
         <form class="item-form" method="post" action="/admin/items/$id" data-autosave data-saved-by="${saved_by(ctx, "items", id)?}">${token(ctx)}<button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${item.revision}">
         <header class="head"><a class="back" href="/admin/items" aria-label="All shared content">${icon("back")}</a><h1 data-title>${item.name}</h1><span class="chips">${live_chips(item.revision, item.published_revision)}</span><span class="save-state" data-save-state>Saved</span>$publish</header>
         ${review_banner(ctx, review, item.revision)}${waits_with(id)?}<div class="split"><div class="sheet"><label class="field"><span>Name</span><input name="name" value="${item.name}" data-title-input></label>${inputs(def.fields, item.fields, "f.", ch)}${item_translations(ctx, item, def, ch)}</div>
-        <aside><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Before you can publish:</p><ul>$problems</ul></div><h2>Shown on</h2>$users<div class="row tools">$offline$remove</div></aside></div>
+        <aside><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Before you can publish:</p><ul>$problems</ul></div>${all_sites_box(ctx, item.all_sites is .Some(_))}<h2>Shown on</h2>$users<div class="row tools">$offline$remove</div></aside></div>
         ${paths_list(ch.pages)}</form><h2>History</h2>${history_list(ctx, list_item_history(id)?, "/admin/items/$id")}
         """)
 }
@@ -69,7 +80,7 @@ priv fn review_banner(ctx: Ctx, review: Option<ItemReview>, revision: i64) -> ki
     let .Some(r) = review else { return kit.html.none() }
     if r.status == "changes_requested" { return kit.html"<div class=\"banner warn\"><p><b>${who(ctx, r.reviewed_by ?? "")}</b> asked for changes: ${r.feedback}</p></div>" }
     if r.status != "submitted" { return kit.html.none() }
-    let decide = if !ctx.actor.can_publish() { kit.html.none() }
+    let decide = if !ctx.actor.can_publish(ctx.site) { kit.html.none() }
         else if r.revision != revision { kit.html"<p>It changed after that, so there is nothing to approve any more. Publish it as it is now, or ask for a new submission.</p>" }
         else {
             kit.html"""
@@ -87,8 +98,8 @@ fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
         delete_item(ctx.actor, id)?
         return redirect("/admin/items?done=deleted")
     }
-    let k = known()?
-    let item = followed_item(load_item(id)?, k.item_types)?
+    let k = known_on(ctx.site)?
+    let item = followed_item(open_item(ctx.actor, id)?, k.item_types)?
     let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
     if (std.num.parse_i64(f.get("revision")) ?? 0) != item.revision { fail .Conflict { message: "Someone else saved this after you opened it. Reload to see their version" } }
     let parts = std.text.split(act, ":")
@@ -96,6 +107,7 @@ fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     next.name = f.get("name").trim()
     if next.name.len() == 0 { fail .Bad { message: "Give it a name" } }
     next.fields = f.values(def.fields, "f.")?
+    if f.has("all-sites-shown") && f.has("all_sites") != (item.all_sites is .Some(_)) { next.all_sites = .Some(f.has("all_sites")) }
     if f.has("translation") { next.translations = translations_from_form(item, def, f, if parts[0] == "translated" && parts.len() > 1 { parts[1] } else { "" })? }
     if parts[0].starts_with("entry-") && parts.len() > 1 {
         let path = std.text.split(parts[1], ".")
@@ -145,7 +157,8 @@ priv fn media_found(all: Vec<Media>, l: ListQuery, kind: str, folder: str) -> Ve
 }
 
 fn media_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let all = list_media()?
+    let all = list_media(ctx.site)?
+    let shared = shared_media()?
     let folders: Vec<str> = []
     for m in all { if m.folder.len() > 0 && !folders.contains(m.folder) { folders.push(m.folder.clone()) } }
     folders.sort()
@@ -158,12 +171,16 @@ fn media_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { 
     let cards: Vec<kit.html.Html> = []
     for m in shown {
         let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${m.filename}?\">${icon("trash")}Delete</button>")
+        let home = shared.get_cloned(m.id) ?? ctx.site
+        let from = kit.html.when(home != ctx.site, kit.html", from ${site_of(home)?.name}")
+        let every = all_sites_box(ctx, shared.contains(m.id))
+        let save = kit.html.when(ctx.actor.can_open(home), kit.html"<button name=\"do\" value=\"save\">Save</button>$remove")
         cards.push(kit.html"""
             <li class="media-card"><a class="thumb" href="/media/${m.id}" target="_blank" rel="noopener" aria-label="Open ${m.filename}">${media_thumb(m)}</a>
-            <details><summary><b>${m.filename}</b><span class="meta">${size_text(m.size)}${kit.html.when(m.alt.len() == 0 && m.content_type != "application/pdf", kit.html", no description")}</span></summary>
+            <details><summary><b>${m.filename}</b><span class="meta">${size_text(m.size)}${kit.html.when(m.alt.len() == 0 && m.content_type != "application/pdf", kit.html", no description")}$from</span></summary>
             <form method="post" action="/admin/media/${m.id}">${token(ctx)}<label class="field"><span>Description for people who cannot see it</span><textarea name="alt" rows="2">${m.alt}</textarea></label>
-            <label class="field"><span>Folder</span><input name="folder" value="${m.folder}" list="folders"></label><p class="hint">Added by ${who(ctx, m.uploaded_by)} ${when_html(m.created_at)}</p>
-            <div class="row"><button name="do" value="save">Save</button>$remove</div></form></details></li>
+            <label class="field"><span>Folder</span><input name="folder" value="${m.folder}" list="folders"></label>$every<p class="hint">Added by ${who(ctx, m.uploaded_by)} ${when_html(m.created_at)}</p>
+            <div class="row">$save</div></form></details></li>
             """)
     }
     let names = [option(name, name, name == folder) for name in folders]
@@ -181,10 +198,10 @@ const ACCEPT: str = "image/png,image/jpeg,image/gif,image/webp,image/avif,applic
 
 /// The files a field can hold, as a fragment the script shows in a dialog: images, files (any),
 /// or `pdf` for a link in rich text.
-fn media_picker(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+fn media_picker(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let kind = std.url.query_param(query, "kind") ?? "image"
     let l = list_query(query)
-    let found = media_found(list_media()?, l, if kind == "file" { "" } else { kind }, "")
+    let found = media_found(list_media(ctx.site)?, l, if kind == "file" { "" } else { kind }, "")
     let total = found.len()
     let shown = l.cut(move found)
     let cards = [kit.html"<li class=\"media-card\"><button type=\"button\" data-pick=\"${m.id}\"><span class=\"thumb\">${media_thumb(m)}</span><b>${m.filename}</b></button></li>" for m in shown]
@@ -198,7 +215,7 @@ fn media_picker(query: str) -> http.Response needs { sql.Db } fails { sql.Error 
 /// Takes one file as the request's body, named in the query.
 fn upload_action(ctx: Ctx, req: http.Request) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let query = std.bytes.to_str(req.query()) ?? ""
-    let media = add_media(ctx.actor, std.url.query_param(query, "name") ?? "file", req.body_bytes())?
+    let media = add_media(ctx.actor, ctx.site, std.url.query_param(query, "name") ?? "file", req.body_bytes())?
     http.Response.json<Media>(200, media)
 }
 
@@ -207,6 +224,6 @@ fn media_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs 
         delete_media(ctx.actor, id)?
         return redirect("/admin/media?done=deleted")
     }
-    describe_media(ctx.actor, id, f.get("alt"), f.get("folder"))?
+    describe_media(ctx.actor, id, f.get("alt"), f.get("folder"), if f.has("all-sites-shown") { .Some(f.has("all_sites")) } else { .None })?
     redirect("/admin/media?done=saved")
 }

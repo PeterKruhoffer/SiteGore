@@ -46,7 +46,7 @@ fn editor(move paths: Vec<str>) -> Actor { Actor { id: "eddie", name: "Eddie", r
 
 /// A page on the starter template, saved and ready to publish.
 fn page_at(title: str, slug: str) -> Page needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    create_page(boss(), title, slug, "standard")?
+    create_page(boss(), "", title, slug, "standard")?
 }
 
 fn publish_now(p: Page) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -55,7 +55,7 @@ fn publish_now(p: Page) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { 
 }
 
 fn live_title(slug: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
-    match live_content(slug)? { .Some(c) => c.page.title.clone(), .None => "" }
+    match live_content("", slug)? { .Some(c) => c.page.title.clone(), .None => "" }
 }
 
 fn advance(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(seconds)) }

@@ -19,19 +19,19 @@ test "a scheduled page goes live at its time and offline at its expiry" {
             provide { std.sys.Clock.Test } {
                 start_clock()
                 seed()?
-                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let _ = create_webhook(boss(), "", "https://hooks.example/cms")?
                 let p = page_at("Sale", "/sale")?
                 publish_page(boss(), p.id, 1, .Some(T0 + 100), .Some(T0 + 200))?
                 advance(50)
                 let _ = run_due()?
-                assert live_content("/sale")? is .None
+                assert live_content("", "/sale")? is .None
                 advance(60)
                 let _ = run_due()?
                 assert live_title("/sale")? == "Sale"
                 assert schedule_of(p.id)? is .None
                 advance(100)
                 let _ = run_due()?
-                assert live_content("/sale")? is .None
+                assert live_content("", "/sale")? is .None
                 assert load_page(boss(), p.id)?.published_revision is .None
                 assert event_kinds()? == ["page.published", "page.unpublished"]
             }
@@ -53,12 +53,12 @@ test "a schedule whose whole time online passed while the server was down never 
                 publish_page(boss(), p.id, 1, .Some(T0 + 100), .Some(T0 + 200))?
                 advance(1000)
                 let _ = run_due()?
-                assert live_content("/sale")? is .None
+                assert live_content("", "/sale")? is .None
                 let .Some(s) = schedule_of(p.id)? else { assert false; return }
                 assert s.error.len() > 0
                 // Waiting for a person, it is not tried again.
                 let _ = run_due()?
-                assert live_content("/sale")? is .None
+                assert live_content("", "/sale")? is .None
             }
         }
     }
@@ -111,7 +111,7 @@ test "a revision scheduled inside the online period keeps the expiry" {
                 publish_page(boss(), p.id, saved.revision, .Some(T0 + 100), .None)?
                 advance(600)
                 let _ = run_due()?
-                assert live_content("/news")? is .None
+                assert live_content("", "/news")? is .None
             }
         }
     }
@@ -128,7 +128,7 @@ test "an approval publishes exactly what was submitted and refuses a page change
                 start_clock()
                 seed()?
                 let ed = editor(["/blog"])
-                let p = create_page(ed, "Post", "/blog/post", "standard")?
+                let p = create_page(ed, "", "Post", "/blog/post", "standard")?
                 let refused = try { publish_page(ed, p.id, 1, .None, .None)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert refused
                 submit_page(ed, p.id, 1, .None, .None)?
@@ -138,7 +138,7 @@ test "an approval publishes exactly what was submitted and refuses a page change
                 let _ = save_page(ed, move changed)?
                 let stale = try { decide_review(reviewer(), p.id, first.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert stale
-                assert live_content("/blog/post")? is .None
+                assert live_content("", "/blog/post")? is .None
                 submit_page(ed, p.id, 2, .None, .None)?
                 // The first submission was replaced.
                 let replaced = try { decide_review(reviewer(), p.id, first.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
@@ -164,7 +164,7 @@ test "an approved review with a passed time goes live at once" {
                 start_clock()
                 seed()?
                 let ed = editor(["/blog"])
-                let p = create_page(ed, "Post", "/blog/post", "standard")?
+                let p = create_page(ed, "", "Post", "/blog/post", "standard")?
                 submit_page(ed, p.id, 1, .Some(T0 + 100), .None)?
                 let .Some(r) = review_of(p.id)? else { assert false; return }
                 advance(200)
@@ -185,7 +185,7 @@ test "events name every path that changed, sorted" {
             provide { std.sys.Clock.Test } {
                 start_clock()
                 seed()?
-                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let _ = create_webhook(boss(), "", "https://hooks.example/cms")?
                 let p = page_at("Team", "/team")?
                 let draft = load_page(boss(), p.id)?
                 draft.aliases = ["/people"]
@@ -226,16 +226,16 @@ test "a new alt text does not block approval, a changed image does" {
                 start_clock()
                 seed()?
                 let ed = editor(["/blog"])
-                let one = add_media(ed, "one.png", b"\x89PNG\r\n\x1a\none")?
-                let two = add_media(ed, "two.png", b"\x89PNG\r\n\x1a\ntwo")?
-                let p = create_page(ed, "Post", "/blog/post", "standard")?
+                let one = add_media(ed, "", "one.png", b"\x89PNG\r\n\x1a\none")?
+                let two = add_media(ed, "", "two.png", b"\x89PNG\r\n\x1a\ntwo")?
+                let p = create_page(ed, "", "Post", "/blog/post", "standard")?
                 p.seo.image = .Some(one.id.clone())
                 let p = save_page(ed, move p)?
                 submit_page(ed, p.id, p.revision, .None, .None)?
                 describe_media(ed, one.id, "A new description", "Folder")?
                 let .Some(r) = review_of(p.id)? else { assert false; return }
                 decide_review(reviewer(), p.id, r.submission_id, true, "")?
-                let .Some(live) = live_content("/blog/post")? else { assert false; return }
+                let .Some(live) = live_content("", "/blog/post")? else { assert false; return }
                 // Approval publishes the current alt text, and folders stay out of content.
                 assert live.media[0].alt == "A new description"
                 assert !std.json.encode<Content>(live).contains("folder")
@@ -279,7 +279,7 @@ test "schedules refuse paths live elsewhere and times too far ahead, and unpubli
                 assert schedule_of(p.id)? is .None
                 advance(200)
                 let _ = run_due()?
-                assert live_content("/sale")? is .None
+                assert live_content("", "/sale")? is .None
                 // A page live at a path blocks another page's schedule for it.
                 publish_now(p)?
                 let other = page_at("Other", "/other")?
@@ -313,7 +313,7 @@ test "a schedule fails when another draft took its path after it was made" {
                 let _ = page_at("Newcomer", "/a")?
                 advance(200)
                 let _ = run_due()?
-                assert live_content("/a")? is .None
+                assert live_content("", "/a")? is .None
                 let .Some(s) = schedule_of(a.id)? else { assert false; return }
                 assert s.error.contains("Newcomer")
             }

@@ -3,15 +3,23 @@
 namespace sitegore
 
 @derive(sql.Row)
-pub struct ItemRow { id: str, type_id: str, name: str, revision: i64, published_revision: Option<i64>, updated_at: i64, updated_by: str }
+pub struct ItemRow { id: str, type_id: str, name: str, revision: i64, published_revision: Option<i64>, updated_at: i64, updated_by: str, site: str, all_sites: bool }
 
-pub fn list_items() -> Vec<ItemRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, type_id, name, revision, published_revision, updated_at, updated_by FROM items ORDER BY lower(name), id".query_as<ItemRow>()?
+/// The shared content of `site`, and what is for every site.
+pub fn list_items(site: str) -> Vec<ItemRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, type_id, name, revision, published_revision, updated_at, updated_by, site, all_sites FROM items WHERE site = $site OR all_sites ORDER BY lower(name), id".query_as<ItemRow>()?
 }
 
 pub fn load_item(id: str) -> Item needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM items WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
     from_doc<Item>(doc)?
+}
+
+/// The item, for a member who works on its site.
+pub fn open_item(actor: Actor, id: str) -> Item needs { sql.Db } fails { sql.Error, Fault } {
+    let item = load_item(id)?
+    need_site(actor, item.site)?
+    item
 }
 
 priv fn store_item(actor: Actor, item: Item) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
@@ -39,10 +47,11 @@ pub fn list_item_history(id: str) -> Vec<HistoryRow> needs { sql.Db } fails { sq
     sql"SELECT id, event, revision, title, slug, by_member, at, note, doc IS NOT NULL AS has_doc FROM history WHERE item_id = $id ORDER BY id DESC LIMIT 200".query_as<HistoryRow>()?
 }
 
-pub fn create_item(actor: Actor, type_id: str, name: str) -> Item needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    let item = Item { id: "${slug_or(name, "item")}-${random_hex(4)}", type_id: type_id.clone(), name: name.trim(), fields: empty_fields(), revision: 1 }
+pub fn create_item(actor: Actor, site: str, type_id: str, name: str) -> Item needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let item = Item { id: "${slug_or(name, "item")}-${random_hex(4)}", type_id: type_id.clone(), name: name.trim(), fields: empty_fields(), revision: 1, site: site.clone() }
+    need_site(actor, site)?
     if item.name.len() == 0 { fail .Bad { message: "Give it a name" } }
-    let k = known()?
+    let k = known_on(site)?
     let .Some(def) = k.item_type(type_id) else { fail .Bad { message: "Choose what kind of content it is" } }
     item.fields = starting_fields(def.fields, k)
     item.link_targets = find_targets(item_links(item, def), [], k)?
@@ -51,12 +60,22 @@ pub fn create_item(actor: Actor, type_id: str, name: str) -> Item needs { sql.Db
 }
 
 pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
-    let old = load_item(item.id)?
+    let old = open_item(actor, item.id)?
     if old.revision != item.revision { fail .Conflict { message: "Someone else saved this after you opened it. Reload to see their version" } }
-    let k = known()?
+    item.site = old.site.clone()
+    item.all_sites = match item.all_sites { .Some(all) => if all { .Some(true) } else { .None }, .None => old.all_sites }
+    if old.all_sites is .Some(_) && item.all_sites is .None {
+        let elsewhere = item_sites(item.id)?
+        elsewhere.retain({ s => s != item.site })
+        if elsewhere.len() > 0 { fail .Conflict { message: "It is still used on ${site_names(elsewhere)?}" } }
+        let quoted = "\"${item.id}\""
+        let inside = sql"SELECT name FROM items WHERE id <> ${item.id} AND all_sites AND strpos(doc, $quoted) > 0 LIMIT 1".scalar_opt<str>()?
+        if inside is .Some(name) { fail .Conflict { message: "$name, which every site may use, still shows it" } }
+    }
+    let k = known_on(item.site)?
     let .Some(def) = k.item_type(old.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
     item.fields = convert_markup(def.fields, item.fields)
-    item.translations = kept_translations(item, old, def, languages()?)?
+    item.translations = kept_translations(item, old, def, languages(item.site)?)?
     for p in check_item(item, def, k) { if !p.missing { fail .Bad { message: p.message.clone() } } }
     item.type_id = old.type_id.clone()
     item.revision = old.revision + 1
@@ -68,8 +87,8 @@ pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.
 }
 
 pub fn publish_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator publishes shared content" } }
-    let item = load_item(id)?
+    if actor.role == .Editor { fail .Forbidden { message: "A reviewer or administrator publishes shared content" } }
+    let item = open_item(actor, id)?
     if item.revision != revision { fail .Conflict { message: "It changed after you opened it. Reload to see the latest version" } }
     item_live(actor.id, snapshot_item(item)?, "")?
 }
@@ -87,6 +106,7 @@ priv fn item_live(by: str, move snap: ItemSnapshot, via: str) -> () needs { sql.
     let revision = snap.item.revision
     snap.item.published_revision = .Some(revision)
     let doc = std.json.encode<ItemSnapshot>(snap)
+    let places = places_showing(id)?
     let _ = sql"INSERT INTO live_items(item_id, type_id, doc) VALUES($id, ${snap.item.type_id}, $doc) ON CONFLICT (item_id) DO UPDATE SET doc = excluded.doc".exec()?
     // A scheduled version can be older than the draft, which stays as it is.
     let draft = load_item(id)?
@@ -95,7 +115,9 @@ priv fn item_live(by: str, move snap: ItemSnapshot, via: str) -> () needs { sql.
     let answered = sql"UPDATE item_reviews SET status = 'approved', reviewed_by = $by WHERE item_id = $id AND status = 'submitted' AND revision <= $revision RETURNING submitted_by".returning_opt<SubmitterRow>()?
     if answered is .Some(r) { tell_submitter(r.submitted_by, by, "approved", reviewed_item(snap.item), "", .None)? }
     item_history(snap.item, "published", by, .Some(doc), via)?
-    announce(Event { event: "item.published", item_id: .Some(id.clone()), revision: .Some(revision), paths: paths_showing(id)? })?
+    // A site that no longer gets it hears about that too.
+    for now_at in places_showing(id)? { if !places.any({ p => p.site == now_at.site }) { places.push(now_at.clone()) } }
+    for p in places { announce(p.site, Event { event: "item.published", item_id: .Some(id.clone()), revision: .Some(revision), paths: p.paths.clone() })? }
 }
 
 /// Keeps the item as it is now with a scheduled page, to go live when the page does.
@@ -110,11 +132,11 @@ fn item_due(by: str, move snap: ItemSnapshot) -> () needs { sql.Db, std.sys.Cloc
 }
 
 /// An item as notices about its review name it.
-priv fn reviewed_item(item: Item) -> Reviewed { Reviewed { item_id: .Some(item.id.clone()), title: item.name.clone() } }
+priv fn reviewed_item(item: Item) -> Reviewed { Reviewed { item_id: .Some(item.id.clone()), title: item.name.clone(), site: item.site.clone() } }
 
 /// The item's type, once nothing required is missing.
 priv fn ready_type(item: Item) -> ItemType needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known()?
+    let k = known_on(item.site)?
     let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
     let problems = check_item(item, def, k)
     if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
@@ -132,7 +154,7 @@ pub fn item_review_of(id: str) -> Option<ItemReview> needs { sql.Db } fails { sq
 
 /// Asks a reviewer to publish this revision.
 pub fn submit_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    let item = load_item(id)?
+    let item = open_item(actor, id)?
     if item.revision != revision { fail .Conflict { message: "It changed after you opened it. Reload to see the latest version" } }
     let _ = ready_type(item)?
     let _ = sql"""
@@ -149,8 +171,8 @@ pub fn submit_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, s
 pub fn decide_item_review(actor: Actor, id: str, submission: str, approve: bool, feedback: str) -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
-    if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator decides on submissions" } }
-    let item = load_item(id)?
+    if actor.role == .Editor { fail .Forbidden { message: "A reviewer or administrator decides on submissions" } }
+    let item = open_item(actor, id)?
     let .Some(review) = item_review_of(id)? else { fail .Missing }
     if review.submission_id != submission || review.status != "submitted" { fail .Conflict { message: "This submission was already decided or replaced" } }
     if approve && item.revision != review.revision { fail .Conflict { message: "It changed after it was submitted. Ask for a new submission" } }
@@ -163,9 +185,9 @@ pub fn decide_item_review(actor: Actor, id: str, submission: str, approve: bool,
 }
 
 pub fn unpublish_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator unpublishes shared content" } }
-    let item = load_item(id)?
-    let paths = paths_showing(id)?
+    if actor.role == .Editor { fail .Forbidden { message: "A reviewer or administrator unpublishes shared content" } }
+    let item = open_item(actor, id)?
+    let places = places_showing(id)?
     // By hand, it goes offline for good: a page on a schedule would bring it back.
     let _ = sql"DELETE FROM schedule_items WHERE item_id = $id".exec()?
     if sql"DELETE FROM live_items WHERE item_id = $id".exec()? == 0 { return }
@@ -173,11 +195,11 @@ pub fn unpublish_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock
     let doc = std.json.encode<Item>(item)
     let _ = sql"UPDATE items SET doc = $doc, published_revision = NULL WHERE id = $id".exec()?
     item_history(item, "unpublished", actor.id, .None)?
-    announce(Event { event: "item.unpublished", item_id: .Some(id.clone()), paths })?
+    for p in places { announce(p.site, Event { event: "item.unpublished", item_id: .Some(id.clone()), paths: p.paths.clone() })? }
 }
 
 pub fn restore_item(actor: Actor, id: str, entry: i64) -> Item needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
-    let item = load_item(id)?
+    let item = open_item(actor, id)?
     let .Some(doc) = sql"SELECT doc FROM history WHERE id = $entry AND item_id = $id".scalar_opt<str>()? else { fail .Missing }
     let ItemSnapshot { item: old, .. } = from_doc<ItemSnapshot>(doc)?
     item.name = old.name.clone()
@@ -194,12 +216,15 @@ pub fn delete_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, s
     let users = draft_users(k, { refs => refs.items.contains(id) })?
     if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
     // The live site may still show it where the draft no longer does.
-    let shown = [p.slug.clone() for p in pages_showing(id)?]
+    let shown = [path_name(p.site, p.slug)? for p in pages_showing(id)?]
     let quoted = "\"$id\""
-    for slug in sql.column<str>(sql"SELECT p.slug FROM schedules s JOIN pages p ON p.id = s.page_id WHERE strpos(s.doc, $quoted) > 0 ORDER BY 1")? { if !shown.contains(slug) { shown.push(slug.clone()) } }
+    for p in sql"SELECT p.id, p.slug, p.title, p.site FROM schedules s JOIN pages p ON p.id = s.page_id WHERE strpos(s.doc, $quoted) > 0 ORDER BY p.slug".query_as<ShownOn>()? {
+        let path = path_name(p.site, p.slug)?
+        if !shown.contains(path) { shown.push(path) }
+    }
     if shown.len() > 0 { fail .Conflict { message: "The live or scheduled version of ${std.text.join(shown, ", ")} still shows it. Publish the draft there first" } }
     unpublish_item(actor, id)?
-    put_in_trash(actor, "item", id, item.name, "", std.json.encode<Item>(item))?
+    put_in_trash(actor, item.site, "item", id, item.name, "", std.json.encode<Item>(item))?
     let _ = sql"DELETE FROM items WHERE id = $id".exec()?
     let _ = sql"DELETE FROM history WHERE item_id = $id".exec()?
 }
@@ -210,23 +235,24 @@ fn draft_users(k: Known, matches: Refs -> bool) -> Vec<str> needs { sql.Db } fai
     for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?
         let .Some(template) = k.template(page.template_id) else { continue }
-        if matches(page_refs(page, template, k.component_types)) { out.push(page.slug.clone()) }
+        if matches(page_refs(page, template, k.component_types)) { out.push(path_name(page.site, page.slug)?) }
     }
     for name in item_users(k, matches)? { out.push(name.clone()) }
     out
 }
 
 /// Live items as sites get them, starting from `ids` and following references between items.
-/// Each comes once, sorted by ID, in `language` as pages store it. With `drafts`, current drafts take the place of live versions.
-pub fn resolve_items(ids: Vec<str>, drafts: bool, language: str = "") -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
+/// Each comes once, sorted by ID, in the language of `v`, and only when it is of their site or for every site. With `drafts`, current drafts take the place of live versions.
+pub fn resolve_items(ids: Vec<str>, drafts: bool, v: Audience) -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
     let out: Vec<PublishedItem> = []
     let seen: Vec<str> = ids.clone()
     let next = ids.clone()
+    let homes: Vec<Site> = if ids.len() == 0 { [] } else { sites()? }
     while next.len() > 0 {
-        let found = if drafts { draft_items(next, language)? } else {
-            let rows = sql"SELECT doc FROM live_items WHERE item_id IN ${sql.list(next)}".query_as<DocRow>()?
+        let found = if drafts { draft_items(next, v)? } else {
+            let rows = sql"SELECT doc FROM live_items WHERE item_id IN ${sql.list(next)} AND (site = ${v.site} OR all_sites)".query_as<DocRow>()?
             let live: Vec<PublishedItem> = []
-            for row in rows { live.push(published_item(from_doc<ItemSnapshot>(row.doc)?, language)) }
+            for row in rows { live.push(published_item(from_doc<ItemSnapshot>(row.doc)?, homes, v)) }
             live
         }
         next = []
@@ -242,50 +268,73 @@ pub fn resolve_items(ids: Vec<str>, drafts: bool, language: str = "") -> Vec<Pub
             out.push(item)
         }
     }
-    follow_published(mut out, drafts)?
+    follow_published(mut out, v.site, drafts)?
     out.sort_by { a, b => a.id.cmp(b.id) }
     out
 }
 
-pub fn published_item(s: ItemSnapshot, language: str = "") -> PublishedItem {
-    let (name, fields) = item_in(s.item, s.item_type, language)
+pub fn published_item(s: ItemSnapshot, homes: Vec<Site>, v: Audience) -> PublishedItem {
+    let (name, fields) = item_in(s.item, s.item_type, language_from(homes, s.item.site, v))
     PublishedItem {
         id: s.item.id.clone(), type_id: s.item.type_id.clone(), name, fields,
         revision: s.item.revision, definitions: site_fields(s.item_type.fields), media: s.media.clone(),
-        link_targets: s.item.link_targets.clone(),
+        link_targets: s.item.link_targets.clone(), home: s.item.site.clone(),
     }
 }
 
-fn draft_items(ids: Vec<str>, language: str = "") -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
+fn draft_items(ids: Vec<str>, v: Audience) -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
+    let homes = sites()?
     let out: Vec<PublishedItem> = []
-    for row in sql"SELECT doc FROM items WHERE id IN ${sql.list(ids)}".query_as<DocRow>()? {
+    for row in sql"SELECT doc FROM items WHERE id IN ${sql.list(ids)} AND (site = ${v.site} OR all_sites)".query_as<DocRow>()? {
         let item = from_doc<Item>(row.doc)?
         let .Some(def) = k.item_type(item.type_id) else { continue }
         let refs = item_refs(item, def)
         let changed = item.published_revision != .Some(item.revision)
-        out.push(PublishedItem { unpublished: if changed { .Some(true) } else { .None }, ..published_item(ItemSnapshot { item, item_type: def, media: media_by_ids(refs.media)? }, language) })
+        out.push(PublishedItem { unpublished: if changed { .Some(true) } else { .None }, ..published_item(ItemSnapshot { item, item_type: def, media: media_by_ids(refs.media)? }, homes, v) })
     }
     out
 }
 
-/// The live paths and aliases of the pages that show the item, sorted.
-priv fn paths_showing(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
-    let out: Vec<str> = []
-    for page in pages_showing(id)? { for path in live_paths(page.id)? { out.push(path.clone()) } }
-    out.sort()
+/// A site that gets an item, and the live paths there that show it.
+priv struct SitePaths { site: str, paths: Vec<str> }
+
+/// The sites that get the live item: its own, or every site. Each comes with the live paths and
+/// aliases of its pages that show it, sorted.
+priv fn places_showing(id: str) -> Vec<SitePaths> needs { sql.Db } fails { sql.Error } {
+    let pages = pages_showing(id)?
+    let out: Vec<SitePaths> = []
+    for site in sql.column<str>(sql"SELECT s.id FROM sites s JOIN live_items l ON l.item_id = $id AND (l.all_sites OR l.site = s.id) ORDER BY s.id")? {
+        let paths: Vec<str> = []
+        for page in pages { if page.site == site { for path in live_paths(page.id)? { paths.push(path.clone()) } } }
+        paths.sort()
+        out.push(SitePaths { site: site.clone(), paths })
+    }
     out
 }
 
+/// The sites with a draft or live page, or shared content, that refers to the item.
+priv fn item_sites(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let quoted = "\"$id\""
+    sql.column<str>(sql"""
+        SELECT site FROM pages WHERE strpos(doc, $quoted) > 0 UNION SELECT site FROM snapshots WHERE strpos(doc, $quoted) > 0
+        UNION SELECT site FROM items WHERE id <> $id AND strpos(doc, $quoted) > 0 UNION SELECT site FROM live_items WHERE item_id <> $id AND strpos(doc, $quoted) > 0
+        """)?
+}
+
+/// A live page that shows an item.
+@derive(Eq, sql.Row)
+pub struct ShownOn { id: str, slug: str, title: str, site: str }
+
 /// The live pages that show the item, directly or through other live items. An ID ends in random
 /// characters, so finding it quoted in a stored document means a reference, and nothing needs decoding.
-pub fn pages_showing(id: str) -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<PageLink> = []
+pub fn pages_showing(id: str) -> Vec<ShownOn> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<ShownOn> = []
     let through: Vec<str> = [id.clone()]
     let at: u64 = 0
     while at < through.len() {
         let quoted = "\"${through[at]}\""
-        for p in sql"SELECT page_id AS id, slug, title FROM snapshots WHERE strpos(doc, $quoted) > 0".query_as<PageLink>()? {
+        for p in sql"SELECT page_id AS id, slug, title, site FROM snapshots WHERE strpos(doc, $quoted) > 0".query_as<ShownOn>()? {
             if !out.contains(p) { out.push(p.clone()) }
         }
         for other in sql.column<str>(sql"SELECT item_id FROM live_items WHERE strpos(doc, $quoted) > 0")? {

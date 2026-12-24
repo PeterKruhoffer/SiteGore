@@ -16,7 +16,7 @@ test "an export carries pages, items and files to another installation, all or n
                 start_clock()
                 seed()?
                 person_types()?
-                let pic = add_media(boss(), "ann.png", b"\x89PNG\r\n\x1a\nann's face")?
+                let pic = add_media(boss(), "", "ann.png", b"\x89PNG\r\n\x1a\nann's face")?
                 describe_media(boss(), pic.id, "Ann smiling", "People")?
                 let bea = person("Bea", "")?
                 let ann = person("Ann", bea.id)?
@@ -25,15 +25,15 @@ test "an export carries pages, items and files to another installation, all or n
                 let p = save_page(boss(), move p)?
                 publish_now(p)?
                 let _ = page_at("Elsewhere", "/elsewhere")?
-                let text = std.json.encode<Bundle>(export_bundle(boss(), parse_parts("")?, "/people")?)
-                assert try { let _ = export_bundle(editor(["/"]), parse_parts("")?, "")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                let text = std.json.encode<Bundle>(export_bundle(boss(), "", parse_parts("")?, "/people")?)
+                assert try { let _ = export_bundle(editor(["/"]), "", parse_parts("")?, "")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
 
                 let target = fresh_schema()?
                 defer drop_schema(target)
                 seed()?
                 let _ = ensure_admin("the admin's password")?
                 // Checking writes nothing.
-                let check = run_import(boss(), read_bundle(text)?, false, false)?
+                let check = run_import(boss(), "", read_bundle(text)?, false, false)?
                 assert !check.applied
                 assert changed(check).contains("add page /people/ann")
                 assert changed(check).contains("add item Bea")
@@ -43,19 +43,19 @@ test "an export carries pages, items and files to another installation, all or n
                 assert page_count()? == 1
                 assert known()?.template("profile") is .None
 
-                let done = run_import(boss(), read_bundle(text)?, true, false)?
+                let done = run_import(boss(), "", read_bundle(text)?, true, false)?
                 assert done.applied && done.changes.len() == check.changes.len()
                 let page = load_page(boss(), p.id)?
                 assert page.revision == 1 && page.published_revision is .None
                 assert page.seo.image == .Some(pic.id.clone())
-                assert live_content("/people/ann")? is .None
+                assert live_content("", "/people/ann")? is .None
                 assert load_item(ann.id)?.fields == ann.fields
                 let .Bytes(bytes) = serve_media(pic.id)?.body else { assert false; return }
                 assert bytes == b"\x89PNG\r\n\x1a\nann's face".to_vec()
-                assert list_media()?[0].alt == "Ann smiling"
+                assert list_media("")?[0].alt == "Ann smiling"
 
                 // The same file again changes nothing.
-                let again = run_import(boss(), read_bundle(text)?, true, false)?
+                let again = run_import(boss(), "", read_bundle(text)?, true, false)?
                 assert again.changes.len() == 0 && again.unchanged > 0
                 assert load_page(boss(), p.id)?.revision == 1
 
@@ -63,19 +63,19 @@ test "an export carries pages, items and files to another installation, all or n
                 let edited = read_bundle(text)?
                 edited.pages[0].title = "Ann, edited"
                 edited.items.push(Item { id: "ghost", type_id: "person", name: "Ghost", fields: refers_to("friend", "nobody"), revision: 0 })
-                let broken = try { let _ = run_import(boss(), move edited, true, false)?; false } catch { Fault.Bad { .. } | Fault.Conflict { .. } => true, _ => ? }
+                let broken = try { let _ = run_import(boss(), "", move edited, true, false)?; false } catch { Fault.Bad { .. } | Fault.Conflict { .. } => true, _ => ? }
                 assert broken
                 assert load_page(boss(), p.id)?.title == "Profile"
                 assert sql"SELECT count(*) FROM items WHERE id = 'ghost'".scalar<i64>()? == 0
                 let fixed = read_bundle(text)?
                 fixed.pages[0].title = "Ann, edited"
-                let _ = run_import(boss(), move fixed, true, false)?
+                let _ = run_import(boss(), "", move fixed, true, false)?
                 assert load_page(boss(), p.id)?.revision == 2
 
                 // A path another page holds here is refused.
                 let clash = read_bundle(text)?
                 clash.pages[0].id = "someone-else"
-                let refused = try { let _ = run_import(boss(), move clash, true, false)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                let refused = try { let _ = run_import(boss(), "", move clash, true, false)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert refused
             }
         }
@@ -95,9 +95,9 @@ test "structure goes through Git as a file: pages may swap paths, and pruning sp
                 save_template(boss(), Template { id: "article", name: "Article", regions: [Region { name: "main", allowed_component_types: ["text"] }] })?
                 let a = page_at("A", "/a")?
                 let b = page_at("B", "/b")?
-                let structure = std.json.encode<Bundle>(export_bundle(boss(), parse_parts("structure")?, "")?)
+                let structure = std.json.encode<Bundle>(export_bundle(boss(), "", parse_parts("structure")?, "")?)
                 assert !structure.contains("\"pages\"")
-                let content = export_bundle(boss(), parse_parts("content")?, "")?
+                let content = export_bundle(boss(), "", parse_parts("content")?, "")?
                 content.pages = [Page { slug: "/b", ..load_page(boss(), a.id)? }, Page { slug: "/a", ..load_page(boss(), b.id)? }]
 
                 let target = fresh_schema()?
@@ -107,18 +107,18 @@ test "structure goes through Git as a file: pages may swap paths, and pruning sp
                 let _ = page_at("A", "/a")?
                 save_component_type(boss(), ComponentType { id: "unused", name: "Unused", fields: [Field { name: "t", label: "T", kind: .Text }] })?
                 save_template(boss(), Template { id: "local", name: "Local" })?
-                let _ = create_page(boss(), "Local page", "/local", "local")?
+                let _ = create_page(boss(), "", "Local page", "/local", "local")?
                 // The local template is used, so a pruning import refuses as a whole.
-                let used = try { let _ = run_import(boss(), read_bundle(structure)?, true, true)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                let used = try { let _ = run_import(boss(), "", read_bundle(structure)?, true, true)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert used
                 assert known()?.template("article") is .None
                 assert known()?.component_type("unused") is .Some(_)
                 // Without pruning it adds and keeps; once nothing uses them, pruning deletes them.
-                let _ = run_import(boss(), read_bundle(structure)?, true, false)?
+                let _ = run_import(boss(), "", read_bundle(structure)?, true, false)?
                 assert known()?.template("article") is .Some(_) && known()?.template("local") is .Some(_)
                 let local = sql"SELECT id FROM pages WHERE slug = '/local'".scalar<str>()?
                 delete_page(boss(), local)?
-                let pruned = run_import(boss(), read_bundle(structure)?, true, true)?
+                let pruned = run_import(boss(), "", read_bundle(structure)?, true, true)?
                 assert changed(pruned) == ["delete template Local", "delete component_type Unused"]
                 assert known()?.template("local") is .None
 
@@ -127,7 +127,7 @@ test "structure goes through Git as a file: pages may swap paths, and pruning sp
                 let away = load_page(boss(), here)?
                 away.slug = "/old-a"
                 let _ = save_page(boss(), move away)?
-                let _ = run_import(boss(), move content, true, false)?
+                let _ = run_import(boss(), "", move content, true, false)?
                 assert load_page(boss(), a.id)?.slug == "/b"
                 assert load_page(boss(), b.id)?.slug == "/a"
             }
@@ -151,8 +151,8 @@ test "files travel one request each, then the export without their bytes, and no
                 start_clock()
                 seed()?
                 let _ = ensure_admin("the admin's password")?
-                let ann = add_media(boss(), "ann.png", b"\x89PNG\r\n\x1a\nann's face")?
-                let bea = add_media(boss(), "bea.png", b"\x89PNG\r\n\x1a\nbea's face")?
+                let ann = add_media(boss(), "", "ann.png", b"\x89PNG\r\n\x1a\nann's face")?
+                let bea = add_media(boss(), "", "bea.png", b"\x89PNG\r\n\x1a\nbea's face")?
                 let p = page_at("Ann", "/ann")?
                 p.seo.image = .Some(ann.id.clone())
                 let _ = save_page(boss(), move p)?

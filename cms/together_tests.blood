@@ -21,7 +21,7 @@ test "a moved section goes live with the pages below it, and one refused page st
                 let timed = page_at("Timed", "/section/timed")?
                 let _ = page_at("Beside", "/section-two")?
                 for p in [top.clone(), kid.clone(), deep.clone(), timed.clone()] { publish_now(p)? }
-                let gap = create_page(boss(), "Gap", "/section/gap", "strict")?
+                let gap = create_page(boss(), "", "Gap", "/section/gap", "strict")?
                 let moving = load_page(boss(), top.id)?
                 moving.slug = "/moved"
                 top = save_page(boss(), move moving)?
@@ -50,7 +50,7 @@ test "a moved section goes live with the pages below it, and one refused page st
                 let done = post(v, to, form)
                 assert done.status == 303 && (done.header("Location") ?? "").ends_with("?done=published-together")
                 assert live_title("/moved")? == "Section" && live_title("/moved/kid")? == "Kid" && live_title("/moved/kid/deep")? == "Deep"
-                assert live_content("/section/kid")? is .None
+                assert live_content("", "/section/kid")? is .None
                 // The page with a time of its own keeps it.
                 assert live_title("/section/timed")? == "Timed"
                 advance(501)
@@ -81,7 +81,7 @@ test "shared content that is not live is named, also inside other shared content
                 assert plan.items[1].via == "Ann"
                 assert plan.items[0].pages == [p.id.clone()] && plan.items[1].pages == [p.id.clone(), child.id.clone()]
                 publish_together(boss(), p.id, p.revision, [], [pick_item(a), pick_item(b)], .None, .None)?
-                let .Some(live) = live_content("/ann")? else { assert false; return }
+                let .Some(live) = live_content("", "/ann")? else { assert false; return }
                 assert live.items.len() == 2
                 assert publish_plan(boss(), p, true)?.items.len() == 0
                 // Live with later edits is another thing than not live.
@@ -115,7 +115,7 @@ test "shared content waits for the scheduled page, as it was, and stays behind w
                 let q = profile("/ann/more", a.id)?
                 let at: Option<i64> = .Some(T0 + 100)
                 publish_together(boss(), p.id, p.revision, [], [pick_item(a)], at, .None)?
-                assert resolve_items([a.id.clone()], false)?.len() == 0
+                assert resolve_items([a.id.clone()], false, audience("", "")?)?.len() == 0
                 cancel_schedule(boss(), p.id)?
                 advance(200)
                 let _ = run_due()?
@@ -128,8 +128,8 @@ test "shared content waits for the scheduled page, as it was, and stays behind w
                 let _ = save_item(boss(), move edited)?
                 advance(101)
                 let _ = run_due()?
-                assert live_content("/ann")? is .Some(_) && live_content("/ann/more")? is .Some(_)
-                assert resolve_items([a.id.clone()], false)?[0].name == "Ann"
+                assert live_content("", "/ann")? is .Some(_) && live_content("", "/ann/more")? is .Some(_)
+                assert resolve_items([a.id.clone()], false, audience("", "")?)?[0].name == "Ann"
                 let draft = load_item(a.id)?
                 assert draft.name == "Ann, edited since" && draft.published_revision == .Some(a.revision)
 
@@ -138,7 +138,7 @@ test "shared content waits for the scheduled page, as it was, and stays behind w
                 unpublish_item(boss(), a.id)?
                 advance(100)
                 let _ = run_due()?
-                assert resolve_items([a.id.clone()], false)?.len() == 0
+                assert resolve_items([a.id.clone()], false, audience("", "")?)?.len() == 0
             }
         }
     }
@@ -178,7 +178,7 @@ test "an editor sends a group for review, and an approval can take the shared co
                 assert load_item(a.id)?.published_revision is .None
                 advance(101)
                 let _ = run_due()?
-                let .Some(live) = live_content("/ann")? else { assert false; return }
+                let .Some(live) = live_content("", "/ann")? else { assert false; return }
                 assert live.items.len() == 1
             }
         }
