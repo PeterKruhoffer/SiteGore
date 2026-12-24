@@ -24,18 +24,23 @@ pub fn content_of(snap: Snapshot, drafts: bool) -> Content needs { sql.Db } fail
 
 pub fn live_content(slug: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM snapshots WHERE slug = $slug".scalar_opt<str>()? else { return .None }
-    .Some(content_of(from_doc<Snapshot>(doc)?, false)?)
+    let one: Vec<Snapshot> = [from_doc<Snapshot>(doc)?]
+    follow_live(mut one)?
+    .Some(content_of(one[0], false)?)
 }
 
-/// Where a live alias leads.
+/// The live page an alias or an earlier address leads to.
 pub fn alias_target(path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT s.slug FROM live_aliases a JOIN snapshots s ON s.page_id = a.page_id WHERE a.path = $path".scalar_opt<str>()?
+    sql"SELECT slug FROM snapshots WHERE page_id = live_page_at_path($path)".scalar_opt<str>()?
 }
 
 /// The saved draft of a page as it would look live, gaps included. With `drafts`, so are its items.
 pub fn draft_content(id: str, drafts: bool) -> Content needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
-    content_of(snapshot_unchecked(from_doc<Page>(doc)?, known()?)?, drafts)?
+    let k = known()?
+    let page = followed_page(from_doc<Page>(doc)?, k)?
+    page.link_targets = []
+    content_of(snapshot_unchecked(move page, k)?, drafts)?
 }
 
 /// A preview token names one page and expires. It reads nothing without an API key next to it.

@@ -105,7 +105,8 @@ pub fn search_live(raw: str) -> SearchAnswer needs { sql.Db } fails { sql.Error,
     let total = sql"""
         SELECT count(*) FROM snapshots WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template)
         """.scalar<i64>()?
-    let results: Vec<SearchResult> = []
+    let snaps: Vec<Snapshot> = []
+    let excerpts: Vec<str> = []
     for r in sql"""
         SELECT s.summary, ts_headline('simple', coalesce(s.search_text, ''), search_query($value), 'MaxFragments=1, MaxWords=30, MinWords=12, StartSel="", StopSel=""') AS excerpt
         FROM (SELECT page_id, summary, search_text, slug, ts_rank(words, search_query($value)) AS rank FROM snapshots
@@ -114,8 +115,14 @@ pub fn search_live(raw: str) -> SearchAnswer needs { sql.Db } fails { sql.Error,
         ORDER BY s.rank DESC, s.slug
         """.query_as<LiveFound>()?
     {
-        let page = from_doc<Snapshot>(r.summary)?.page
-        results.push(SearchResult { id: page.id.clone(), title: page.title.clone(), slug: page.slug.clone(), template_id: page.template_id.clone(), fields: page.fields.clone(), excerpt: r.excerpt.clone() })
+        snaps.push(from_doc<Snapshot>(r.summary)?)
+        excerpts.push(r.excerpt.clone())
+    }
+    follow_live(mut snaps)?
+    let results: Vec<SearchResult> = []
+    for i in 0..snaps.len() {
+        let page = snaps[i].page
+        results.push(SearchResult { id: page.id.clone(), title: page.title.clone(), slug: page.slug.clone(), template_id: page.template_id.clone(), fields: page.fields.clone(), excerpt: excerpts[i].clone() })
     }
     SearchAnswer { results, total, offset, limit }
 }

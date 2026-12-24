@@ -84,6 +84,7 @@ pub fn create_page(actor: Actor, title: str, slug: str, template_id: str) -> Pag
     let .Some(template) = k.template(template_id) else { fail .Bad { message: "Choose a template" } }
     page.fields = starting_fields(template.fields, k)
     page.components = starting_components(template, k)
+    page.link_targets = find_targets(page_links(page, k.templates, k.component_types), [], k)?
     claim_paths(actor, page, .None)?
     store_page(actor, page, k)?
     page
@@ -127,6 +128,7 @@ pub fn save_page(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.
     claim_paths(actor, page, .Some(old.clone()))?
     page.revision = old.revision + 1
     page.published_revision = old.published_revision
+    page.link_targets = find_targets(page_links(page, k.templates, k.component_types), old.link_targets, k)?
     store_page(actor, page, k)?
     page
 }
@@ -168,19 +170,15 @@ pub fn duplicate_page(actor: Actor, id: str) -> Page needs { sql.Db, std.sys.Clo
     page
 }
 
+/// Deletes a page that has no pages below it and that no draft names in a page field. Links written
+/// as addresses do not stop it; [[links_to]] finds them, so that the person deleting can be warned.
 pub fn delete_page(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if !actor.is_admin() { fail .Forbidden { message: "Only administrators can delete pages" } }
     let page = load_page(actor, id)?
-    let users: Vec<str> = []
-    let k = known()?
-    for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
-        let other = from_doc<Page>(row.doc)?
-        if other.id == id { continue }
-        if is_within(other.slug, page.slug) { fail .Conflict { message: "Move or delete the pages below ${page.slug} first" } }
-        let .Some(template) = k.template(other.template_id) else { continue }
-        if page_refs(other, template, k.component_types).pages.contains(id) { users.push(other.slug.clone()) }
+    if sql.column<str>(sql"SELECT slug FROM pages WHERE id <> $id")?.any({ s => is_within(s, page.slug) }) {
+        fail .Conflict { message: "Move or delete the pages below ${page.slug} first" }
     }
-    for name in item_users(k, { refs => refs.pages.contains(id) })? { users.push(name.clone()) }
+    let users: Vec<str> = [if u.slug.len() > 0 { u.slug.clone() } else { u.name.clone() } for u in links_to(page)? if u.by_field]
     if users.len() > 0 { fail .Conflict { message: "Still linked from ${std.text.join(users, ", ")}" } }
     if page.published_revision is .Some(_) { unpublish_page(actor, id, "")? }
     put_in_trash(actor, "page", id, page.title, page.slug, std.json.encode<Page>(page))?

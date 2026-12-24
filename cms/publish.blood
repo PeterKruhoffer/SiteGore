@@ -42,6 +42,13 @@ fn snapshot_unchecked(move page: Page, k: Known) -> Snapshot needs { sql.Db } fa
     Snapshot { page, template, component_types: used, media: media_by_ids(refs.media)? }
 }
 
+/// What listings read of a live page: everything but its components.
+fn summary_of(snap: Snapshot) -> str {
+    std.json.encode<Snapshot>(Snapshot {
+        page: Page { components: [], ..snap.page.clone() }, template: snap.template.clone(), media: snap.media.clone(),
+    })
+}
+
 priv fn add_history(page: Page, event: str, actor_id: str, note: str, doc: Option<str>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = now()
     let _ = sql"""
@@ -71,11 +78,10 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
         .Some(t) => Option.Some(t),
         .None => sql"SELECT unpublish_at FROM snapshots WHERE page_id = $id".scalar_opt<i64>()?,
     }
+    remember_address(id, slug)?
     snap.page.published_revision = .Some(revision)
     let doc = std.json.encode<Snapshot>(snap)
-    let summary = std.json.encode<Snapshot>(Snapshot {
-        page: Page { components: [], ..snap.page.clone() }, template: snap.template.clone(), media: snap.media.clone(),
-    })
+    let summary = summary_of(snap)
     let _ = sql"""
         INSERT INTO snapshots(page_id, slug, title, doc, summary, revision, published_at, published_by, unpublish_at, unpublish_by, search_text, template_id)
         VALUES($id, $slug, ${snap.page.title}, $doc, $summary, $revision, $at, $actor_id, $expiry, $actor_id, ${page_text(snap.page, snap.template, snap.component_types)}, ${snap.page.template_id})
@@ -106,9 +112,12 @@ priv fn refuse_taken(id: str, paths: Vec<str>) -> () needs { sql.Db } fails { sq
     }
 }
 
-/// Every path that answers with the page now: its live path and aliases.
-priv fn live_paths(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    sql.column<str>(sql"SELECT slug FROM snapshots WHERE page_id = $id UNION ALL SELECT path FROM live_aliases WHERE page_id = $id")?
+/// Every path that answers with the page now: its live path, aliases and earlier addresses.
+fn live_paths(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"""
+        SELECT slug FROM snapshots WHERE page_id = $id UNION SELECT path FROM live_aliases WHERE page_id = $id
+        UNION SELECT o.path FROM old_addresses o JOIN snapshots s ON s.page_id = o.page_id WHERE o.page_id = $id AND live_page_at_path(o.path) = $id
+        """)?
 }
 
 priv fn check_times(publish_at: Option<i64>, unpublish_at: Option<i64>) -> () needs { std.sys.Clock } fails { Fault } {
@@ -202,6 +211,7 @@ priv fn take_offline(actor_id: str, page: Page, via: str) -> () needs { sql.Db, 
     let paths = live_paths(page.id)?
     if paths.len() == 0 { return }
     paths.sort()
+    remember_address(page.id, "")?
     let _ = sql"DELETE FROM snapshots WHERE page_id = ${page.id}".exec()?
     set_published(page.id, .None)?
     add_history(page, "unpublished", actor_id, via, .None)?
@@ -241,9 +251,7 @@ pub fn unpublish_component(actor: Actor, id: str, revision: i64, component_id: s
         set_published(id, .Some(next.revision))?
     }
     let doc = std.json.encode<Snapshot>(snap)
-    let summary = std.json.encode<Snapshot>(Snapshot {
-        page: Page { components: [], ..snap.page.clone() }, template: snap.template.clone(), media: snap.media.clone(),
-    })
+    let summary = summary_of(snap)
     let _ = sql"""
         UPDATE snapshots SET doc = $doc, summary = $summary, revision = ${snap.page.revision},
             search_text = ${page_text(snap.page, snap.template, snap.component_types)} WHERE page_id = $id
@@ -312,10 +320,11 @@ pub fn decide_review(actor: Actor, id: str, submission: str, approve: bool, feed
     }
 }
 
-/// A snapshot as approval compares it: media by ID only, so a changed alt text does not count.
+/// A snapshot as approval compares it: media by ID only, so a changed alt text does not count, and
+/// without where links lead, which the CMS finds out.
 priv fn review_form(snap: Snapshot) -> str {
     let ids = std.text.join([m.id.clone() for m in snap.media], ",")
-    let bare = Snapshot { page: snap.page.clone(), template: snap.template.clone(), component_types: snap.component_types.clone() }
+    let bare = Snapshot { page: Page { link_targets: [], ..snap.page.clone() }, template: snap.template.clone(), component_types: snap.component_types.clone() }
     "${std.json.encode<Snapshot>(bare)} $ids"
 }
 
@@ -339,6 +348,7 @@ pub fn restore_page(actor: Actor, id: str, entry: i64) -> Page needs { sql.Db, s
     page.components = old.components.clone()
     page.seo = old.seo.clone()
     page.fields = old.fields.clone()
+    page.link_targets = old.link_targets.clone()
     save_page(actor, move page)?
 }
 

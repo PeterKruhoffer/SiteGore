@@ -87,6 +87,7 @@ priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
 fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     migrate()?
     index_missing()?
+    note_old_links()?
     seed()?
     if config.demo { install_demo()? }
     if !ensure_admin(config.admin_password)? { return "Set SITEGORE_ADMIN_PASSWORD to create the first administrator, called admin" }

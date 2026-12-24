@@ -125,6 +125,8 @@ pub struct Page {
     fields: std.json.Value,
     revision: i64,
     published_revision: Option<i64> = .None,
+    /// Which pages the addresses in links lead to. Only stored; see links.blood.
+    @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
 }
 
 @derive(Eq, std.Json)
@@ -135,6 +137,7 @@ pub struct Item {
     fields: std.json.Value,
     revision: i64,
     published_revision: Option<i64> = .None,
+    @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
 }
 
 @derive(Eq, std.Json, sql.Row)
@@ -183,6 +186,8 @@ pub struct PublishedItem {
     definitions: Vec<Field> = [],
     media: Vec<Media> = [],
     @std.Json(omit_empty: true) unpublished: Option<bool> = .None,
+    /// Empty by the time a site gets the item.
+    @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
 }
 
 /// What a site renders: a snapshot plus the links and items that are live right now.

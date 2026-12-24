@@ -102,8 +102,12 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
         page.published_revision = .None
         pages.push(page)
     }
+    // Links leave at their page's present address, which means the same page elsewhere.
+    follow_pages(mut pages, k.templates, k.component_types)?
+    for page in mut pages { page.link_targets = [] }
     let items: Vec<Item> = []
     for row in sql"SELECT doc FROM items ORDER BY id".query_as<DocRow>()? { items.push(from_doc<Item>(row.doc)?) }
+    follow_items(mut items, k.item_types)?
     if under.len() > 0 {
         // The items the pages reach, also through other items.
         let reached: Vec<Item> = []
@@ -135,6 +139,7 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
     for item in mut items {
         item.revision = 0
         item.published_revision = .None
+        item.link_targets = []
     }
     if parts.contains("content") {
         out.pages = pages
@@ -220,7 +225,7 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
         match found {
             .Some(old) => {
                 if old.type_id != item.type_id { fail .Conflict { message: "${item.name} is a ${old.type_id} here and a ${item.type_id} in the file" } }
-                if old.name == item.name && old.fields == item.fields {
+                if old.name == item.name && followed_item(old, k_in.item_types)?.fields == item.fields {
                     unchanged += 1
                     continue
                 }
@@ -242,7 +247,8 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
             .Some(o) => {
                 next.revision = o.revision
                 next.published_revision = o.published_revision
-                if std.json.encode<Page>(next) == std.json.encode<Page>(o) {
+                next.link_targets = []
+                if std.json.encode<Page>(next) == std.json.encode<Page>(Page { link_targets: [], ..followed_page(o, k_in)? }) {
                     unchanged += 1
                     befores.push(.Some(o))
                     continue
@@ -274,10 +280,12 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
         let stored = from_doc<Page>(sql"SELECT doc FROM pages WHERE id = ${page.id}".scalar<str>()?)?
         claim_paths(actor, stored, befores[i].clone())?
         for p in check_page(stored, k2) { if !p.missing { fail .Bad { message: "${page.slug}: ${p.message}" } } }
+        note_page_targets(page.id, k2)?
     }
     for item in b.items {
         let .Some(def) = k2.item_type(item.type_id) else { fail .Bad { message: "${item.name}: its content type ${item.type_id} is neither here nor in the file" } }
         for p in check_item(item, def, k2) { if !p.missing { fail .Bad { message: "${item.name}: ${p.message}" } } }
+        note_item_targets(item.id, k2)?
     }
 
     // A complete structure list makes the file the truth: what is not in it goes, unless used.

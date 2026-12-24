@@ -110,7 +110,7 @@ export interface SearchAnswer {
 /** Why the CMS gave no content. `status` is 0 when nothing answered. */
 export class CmsError extends Error {
   status: number;
-  /** For a 404 at an alias: the page's path. Answer 301 to it. */
+  /** For a 404 at an alias or an earlier address: the page's path. Answer 301 to it. */
   redirect: string | null;
 }
 type Params = Record<string, string | number> | URLSearchParams;

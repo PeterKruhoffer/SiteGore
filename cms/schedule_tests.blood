@@ -205,7 +205,7 @@ test "events name every path that changed, sorted" {
                 assert second.paths == ["/about-team", "/people", "/team"]
                 let third = std.json.decode<Event>(sent[2])?
                 assert third.event == "page.unpublished"
-                assert third.paths == ["/about-team"]
+                assert third.paths == ["/about-team", "/team"]
                 assert third.revision is .None
                 assert third.slug is .None
                 // Without a webhook nothing is recorded.

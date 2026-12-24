@@ -13,11 +13,12 @@ pub struct Problem {
     gone: bool = false,
 }
 
-/// The media, pages and items that field values name.
+/// The media, pages and items that field values name, and the page addresses that links name.
 pub struct Refs {
     media: Vec<str> = [],
     pages: Vec<str> = [],
     items: Vec<str> = [],
+    paths: Vec<str> = [],
 }
 
 /// What exists now, for checking references.
@@ -58,7 +59,7 @@ pub fn collect_refs(defs: Vec<Field>, values: std.json.Value, mut refs: Refs) {
             .Items => for i in 0..value.len() {
                 if value.at_view(i) is .Some(v) { push_ref(mut refs.items, v.as_str() ?? "") }
             },
-            .Url => if is_media_path(value.as_str() ?? "") is .Some(id) { push_ref(mut refs.media, id) },
+            .Url => push_link(mut refs, value.as_str() ?? ""),
             .Richtext => {
                 let raw = value.as_str() ?? ""
                 if raw.starts_with("{") { collect_rich(std.json.Value.parse(raw) ?? .Null, rich_icons(def), mut refs, 0) }
@@ -73,6 +74,10 @@ pub fn collect_refs(defs: Vec<Field>, values: std.json.Value, mut refs: Refs) {
 
 priv fn push_ref(mut into: Vec<str>, id: str) {
     if id.len() > 0 && !into.contains(id) { into.push(id.clone()) }
+}
+
+priv fn push_link(mut refs: Refs, url: str) {
+    if is_media_path(url) is .Some(id) { push_ref(mut refs.media, id) } else { push_ref(mut refs.paths, link_path(url)) }
 }
 
 /// The library pictures behind the icons that `fields` offer, whether or not any text uses them.
@@ -94,7 +99,7 @@ priv fn collect_rich(node: std.json.Value, icons: Vec<kit.RichIcon>, mut refs: R
     if node.get_view("marks") is .Some(marks) {
         for i in 0..marks.len() {
             if marks.at_view(i) is .Some(mark) {
-                if is_media_path(sitegore.kit.mark_href(mark)) is .Some(id) { push_ref(mut refs.media, id) }
+                push_link(mut refs, sitegore.kit.mark_href(mark))
             }
         }
     }
