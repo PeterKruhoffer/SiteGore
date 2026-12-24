@@ -221,6 +221,7 @@
     if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
     if (target.matches("[data-filter]")) filter(target);
     if (target.matches(".rich-body")) writeRich(target);
+    if (target.matches("[data-icon-src]")) showIcon(target);
     const card = target.closest("[data-component]");
     if (card && target.name === `c.${card.dataset.component}.title`) $(".excerpt", card).textContent = target.value;
     touched(target);
@@ -282,7 +283,7 @@
     if (type === "scrolled") previewY = event.data.y;
     if (type === "select") goTo(event.data.component, event.data.field, true, event.data.inPage);
     if (type === "edit") editFromPage(event.data);
-    if (type === "paste") tell(now, { type: "insert", html: cleanHtml(event.data.html, event.data.text, allowedIn($(".rich-body", fieldBox(event.data.component, event.data.field)))) });
+    if (type === "paste") tell(now, { type: "insert", html: cleanHtml(event.data.html, event.data.text, rulesOf($(".rich-body", fieldBox(event.data.component, event.data.field)))) });
     if (type === "act") actFromPage(event.data);
   });
 
@@ -301,6 +302,7 @@
   const pageModel = () => {
     const fields = {};
     const formats = {};
+    const icons = {};
     for (const box of $$("#editor [data-field]")) {
       const kind = $(".rich-body", box) ? "rich" : $(":scope > textarea", box) ? "textarea" : $(":scope > input:not([type]):not([list])", box) ? "text"
         : $('[data-media="image"]', box) ? "media" : "";
@@ -308,7 +310,10 @@
       const own = /^c\.([^.]+)\.(.+)$/.exec(box.dataset.field);
       const [id, path] = own ? [own[1], own[2]] : ["", box.dataset.field.replace(/^f\./, "")];
       fields[`${id} ${path.replaceAll(".", "/")}`] = kind;
-      if (kind === "rich") formats[`${id} ${path.replaceAll(".", "/")}`] = $("[data-rich]", box).dataset.features;
+      if (kind !== "rich") continue;
+      const rules = rulesOf($(".rich-body", box));
+      formats[`${id} ${path.replaceAll(".", "/")}`] = rules.formats.join(" ");
+      icons[`${id} ${path.replaceAll(".", "/")}`] = rules.icons.map((icon) => ({ label: icon.label, html: iconHtml(icon.id, rules) }));
     }
     const regions = {};
     for (const region of $$("#editor [data-region]")) regions[regionKey(region)] = [...$(":scope > [data-components]", region).children].map((node) => node.dataset.node);
@@ -323,7 +328,7 @@
         goes: $$("#editor [data-region]").filter((region) => fits(node, region)).map(regionKey),
       };
     }
-    return { fields, parts, regions, formats };
+    return { fields, parts, regions, formats, icons };
   };
 
   /** HTML from the page or the clipboard as the form's rich text keeps it, with library links made relative. */
@@ -336,9 +341,9 @@
     }
     return blocksOf(doc.body, false);
   };
-  const cleanHtml = (html, text, allowed) => {
+  const cleanHtml = (html, text, rules) => {
     if (!html) return el("div", { textContent: text ?? "" }).innerHTML.replace(/\n/g, "<br>");
-    const box = el("div", {}, ...allowOnly(cleanBlocks(html, true), allowed).map(nodeOf));
+    const box = el("div", {}, ...drawn(allowOnly(cleanBlocks(html, true), rules), rules));
     return box.children.length === 1 && box.firstChild.tagName === "P" ? box.firstChild.innerHTML : box.innerHTML;
   };
 
@@ -347,7 +352,8 @@
     if (!box) return;
     const body = $(".rich-body", box);
     const control = body ?? $(":scope > input, :scope > textarea", box);
-    if (body) body.replaceChildren(...cleanBlocks(value).map(nodeOf));
+    const rules = rulesOf(body);
+    if (body) body.replaceChildren(...drawn(allowOnly(cleanBlocks(value), rules), rules));
     else control.value = value;
     fromPage = true;
     control.dispatchEvent(new Event("input", { bubbles: true }));
@@ -436,6 +442,8 @@
     }
     if (node.nodeType !== 1) return [];
     if (node.tagName === "BR") return [{ type: "hardBreak" }];
+    // The only picture rich text holds is an icon the field offers; allowOnly drops the others.
+    if (node.tagName === "IMG") return node.dataset.siteIcon ? [{ type: "icon", ...(marks.length && { marks }), attrs: { id: node.dataset.siteIcon } }] : [];
     let next = marks;
     const mark = MARKS[node.tagName];
     if (mark && !marks.some((m) => m.type === mark)) next = [...marks, { type: mark }];
@@ -496,7 +504,7 @@
       const heading = /^H([1-6])$/.exec(node.tagName);
       // Lists and paragraphs can land inside a heading while editing; they stay what they are.
       if (heading && !flat && ![...node.children].some(isBlock)) {
-        const content = inlineOf(node, []).filter((n) => n.type === "text");
+        const content = inlineOf(node, []).filter((n) => n.type !== "hardBreak");
         if (content.length) out.push({ type: "heading", attrs: { level: Number(heading[1]) > 2 ? 3 : 2 }, content });
       } else if (node.tagName === "UL" || node.tagName === "OL") {
         const items = [...node.children].map((li) => ({ type: "listItem", content: blocksOf(li, true) })).filter((li) => li.content.length);
@@ -511,33 +519,55 @@
   };
 
   const TAGS = { paragraph: "p", bulletList: "ul", orderedList: "ol", listItem: "li", blockquote: "blockquote", hardBreak: "br", bold: "strong", italic: "em", underline: "u", strike: "s" };
-  const nodeOf = (json) => {
-    if (json.type === "text") {
+  /** As the kits write it, so that it looks the same here, on the page and once published. */
+  const iconOf = (id, rules) => {
+    const { label, src } = rules.icons.find((icon) => icon.id === id);
+    const img = el("img", { alt: label, src: new URL(src, location.href).href });
+    img.dataset.siteIcon = id;
+    img.setAttribute("style", "display:inline;width:1em;height:1em;object-fit:contain;vertical-align:-.15em");
+    return img;
+  };
+  const iconHtml = (id, rules) => iconOf(id, rules).outerHTML;
+  /** `json` as DOM nodes. Its icons must be the field's: see allowOnly. */
+  const drawn = (json, rules) => json.map((n) => nodeOf(n, rules));
+  const nodeOf = (json, rules) => {
+    if (json.type === "text" || json.type === "icon") {
       return (json.marks ?? []).reduceRight((inner, mark) => {
         const wrap = el(mark.type === "link" ? "a" : TAGS[mark.type]);
         if (mark.type === "link") wrap.setAttribute("href", mark.attrs.href);
         wrap.append(inner);
         return wrap;
-      }, document.createTextNode(json.text));
+      }, json.type === "icon" ? iconOf(json.attrs.id, rules) : document.createTextNode(json.text));
     }
-    return el(json.type === "heading" ? `h${json.attrs.level}` : TAGS[json.type], {}, ...(json.content ?? []).map(nodeOf));
+    return el(json.type === "heading" ? `h${json.attrs.level}` : TAGS[json.type], {}, ...drawn(json.content ?? [], rules));
   };
 
-  /** Rich text with only the formats its field allows: a heading becomes a paragraph, a list its items. */
+  /** The formats and icons that the rich text in `body` may use. */
+  const rulesOf = (body) => {
+    const { features, icons } = body?.closest("[data-rich]")?.dataset ?? { features: "", icons: "[]" };
+    return { formats: features.split(" "), icons: JSON.parse(icons) };
+  };
+
+  /** Rich text with only what its field allows: a heading becomes a paragraph, a list its items. */
   const NEEDS = { heading: "heading", bulletList: "bullet_list", orderedList: "ordered_list", blockquote: "blockquote" };
-  const allowedIn = (body) => body?.closest("[data-rich]")?.dataset.features?.split(" ");
-  const allowOnly = (nodes, allowed) => !allowed ? nodes : nodes.flatMap((n) => {
-    if (n.type === "text") { const marks = n.marks?.filter((m) => allowed.includes(m.type)); return [{ type: "text", ...(marks?.length && { marks }), text: n.text }]; }
-    const content = n.content && allowOnly(n.content, allowed);
-    if (NEEDS[n.type] && !allowed.includes(NEEDS[n.type])) return n.type === "heading" ? [{ type: "paragraph", content }] : content.flatMap((c) => (c.type === "listItem" ? c.content : [c]));
+  const allowOnly = (nodes, rules) => nodes.flatMap((n) => {
+    if (n.type === "icon" && !rules.icons.some((icon) => icon.id === n.attrs.id)) return [];
+    if (n.type === "text" || n.type === "icon") {
+      const { type, marks: given, ...rest } = n;
+      const marks = given?.filter((m) => rules.formats.includes(m.type));
+      return [{ type, ...(marks?.length && { marks }), ...rest }];
+    }
+    const content = n.content && allowOnly(n.content, rules);
+    if (NEEDS[n.type] && !rules.formats.includes(NEEDS[n.type])) return n.type === "heading" ? [{ type: "paragraph", content }] : content.flatMap((c) => (c.type === "listItem" ? c.content : [c]));
     return [{ ...n, ...(content && { content }) }];
   });
 
   const writeRich = (body) => {
     const shown = blocksOf(body, false);
-    const content = allowOnly(shown, allowedIn(body));
+    const rules = rulesOf(body);
+    const content = allowOnly(shown, rules);
     // A shortcut such as Ctrl+B can add a format the field does not allow: show what is kept.
-    if (JSON.stringify(content) !== JSON.stringify(shown)) body.replaceChildren(...content.map(nodeOf));
+    if (JSON.stringify(content) !== JSON.stringify(shown)) body.replaceChildren(...drawn(content, rules));
     $("textarea", body.parentElement).value = content.length ? JSON.stringify({ type: "doc", content }) : "";
   };
   const richEdit = (body, command, value) => {
@@ -554,7 +584,7 @@
     event.preventDefault();
     const html = event.clipboardData.getData("text/html");
     if (!html) return richEdit(body, "insertText", event.clipboardData.getData("text/plain"));
-    const clean = cleanHtml(html, "", allowedIn(body));
+    const clean = cleanHtml(html, "", rulesOf(body));
     // The browser would put pasted blocks inside an empty heading instead of in its place.
     const at = document.getSelection().anchorNode, heading = (at?.nodeType === 1 ? at : at?.parentElement)?.closest(HEADINGS);
     if (/^<(p|h\d|ul|ol|blockquote)>/.test(clean) && heading && !heading.textContent.trim()) document.execCommand("formatBlock", false, "p");
@@ -597,6 +627,20 @@
     if (!isSafe(href)) return toast("Use a path such as /about, or a full https:// address.", true);
     body.focus();
     richEdit(body, "createLink", href);
+  };
+
+  const chooseIcon = async (body) => {
+    const rules = rulesOf(body);
+    const selection = document.getSelection();
+    const range = selection.rangeCount && body.contains(selection.anchorNode) ? selection.getRangeAt(0) : null;
+    const choices = rules.icons.map((icon) => el("button", { value: icon.id, title: icon.label, className: "quiet" }, iconOf(icon.id, rules)));
+    const id = await modal(el("form", { method: "dialog" }, el("h2", { textContent: "Put an icon in the text" }), el("div", { className: "icon-choices" }, ...choices),
+      el("div", { className: "row" }, el("button", { value: "", className: "quiet", textContent: "Cancel" }))), "ask");
+    if (!id) return;
+    body.focus();
+    // Without a place in the text, the icon goes at its end.
+    if (range) { selection.removeAllRanges(); selection.addRange(range); } else { selection.selectAllChildren(body); selection.collapseToEnd(); }
+    richEdit(body, "insertHTML", iconHtml(id, rules));
   };
 
   // ---- Media ----
@@ -658,6 +702,22 @@
   const chooseMedia = async (box) => {
     const chosen = await pickFile(box.dataset.media);
     if (chosen) setMedia(box, chosen.id, chosen.thumb);
+  };
+
+  /** Shows the picture of an icon in Structure as its address is typed. */
+  const showIcon = (input) => {
+    const row = input.closest("[data-icon-row]");
+    const src = input.value.trim();
+    const img = $("img", row);
+    img.hidden = !src;
+    img.src = /^\/(?!media\/)/.test(src) ? row.dataset.site + src : src;
+  };
+  const chooseIconPicture = async (row) => {
+    const chosen = await pickFile("image");
+    if (!chosen) return;
+    const input = $("[data-icon-src]", row);
+    input.value = `/media/${chosen.id}/${encodeURIComponent(chosen.filename)}`;
+    showIcon(input);
   };
 
   for (const type of ["dragover", "dragleave", "drop"]) {
@@ -778,6 +838,8 @@
     if ((t = hit("[data-go]"))) { t.closest("dialog")?.close(); return goTo(t.dataset.go, t.dataset.goField); }
     if ((t = hit("[data-cmd]"))) return richEdit($(".rich-body", t.closest(".rich")), t.dataset.cmd);
     if ((t = hit("[data-link]"))) return chooseLink($(".rich-body", t.closest(".rich")));
+    if ((t = hit("[data-insert-icon]"))) return chooseIcon($(".rich-body", t.closest(".rich")));
+    if ((t = hit("[data-choose-icon]"))) return chooseIconPicture(t.closest("[data-icon-row]"));
     if ((t = hit("[data-choose-media]"))) return chooseMedia(t.closest("[data-media]"));
     if ((t = hit("[data-clear-media]"))) return setMedia(t.closest("[data-media]"), "", el("span", { className: "none", textContent: "Nothing chosen" }));
     if ((t = hit("[data-remove-item]"))) { const list = t.closest("[data-items]"); t.closest("li").remove(); return touched(list); }

@@ -87,9 +87,14 @@ pub fn describe_media(actor: Actor, id: str, alt: str, folder: str) -> () needs 
     if sql"UPDATE media SET alt = ${alt.trim()}, folder = ${folder.trim()} WHERE id = $id".exec()? == 0 { fail .Missing }
 }
 
-/// The paths and names of everything that uses the file, in a draft, live or on a schedule.
+/// The paths and names of everything that uses the file: a draft, something live or on a schedule,
+/// or a definition with an icon.
 pub fn media_users(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
-    let out = draft_users(known()?, { refs => refs.media.contains(id) })?
+    let k = known()?
+    let out = draft_users(k, { refs => refs.media.contains(id) })?
+    for t in k.component_types { if offers_icon(t.fields, id) { out.push("the component type ${t.name}") } }
+    for t in k.templates { if offers_icon(t.fields, id) { out.push("the template ${t.name}") } }
+    for t in k.item_types { if offers_icon(t.fields, id) { out.push("the shared content type ${t.name}") } }
     for row in sql"SELECT doc FROM snapshots UNION ALL SELECT doc FROM schedules UNION ALL SELECT doc FROM reviews WHERE status = 'submitted'".query_as<DocRow>()? {
         let snap = from_doc<Snapshot>(row.doc)?
         if snap.media.any({ m => m.id == id }) && !out.contains(snap.page.slug) { out.push(snap.page.slug.clone()) }
@@ -99,6 +104,12 @@ pub fn media_users(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Faul
         if snap.media.any({ m => m.id == id }) && !out.contains(snap.item.name) { out.push(snap.item.name.clone()) }
     }
     out
+}
+
+priv fn offers_icon(fields: Vec<Field>, media: str) -> bool {
+    let refs = Refs {}
+    collect_icon_media(fields, mut refs)
+    refs.media.contains(media)
 }
 
 /// The paths of the page drafts and live, scheduled or submitted pages that show the file.

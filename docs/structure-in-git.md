@@ -72,6 +72,8 @@ The installation keeps one record and does not know about branches. Switching to
 
 The CMS applies a push in one transaction, under the same lock as the admin. Changed definitions are stored first, so two that refer to each other can arrive together. Then each one goes through the admin's own save, which checks it and every draft against it. A deletion goes through the admin's delete, which refuses a definition that a page, shared content or another remaining definition still uses. If anything fails, nothing changes, and the message names the file. Published pages keep their own copies, so a push never changes the live site.
 
+A push refuses an [icon](../README.md#icons-inside-text) whose picture is in another installation's media library, because files do not travel this way. For icons kept in Git, use a path on your site or a full `https://` address, or bring the files over first with **Export and import**, which keeps their IDs.
+
 If the connection breaks during a push, the push applied completely or not at all; `status` shows which. `pull` replaces each file whole. If it is interrupted, some files are new and some old; run it again. `push` refuses a folder that holds a temporary file an interrupted pull left, until `pull` removes it.
 
 ## Files stay inside the folder

@@ -39,10 +39,12 @@ priv fn button(v: View, f: std.json.Value, class: str) -> sitegore.kit.html.Html
     html"<a class=\"btn $class\" href=\"$url\"><span${v.marks.field("button_label")}>$label</span> <span aria-hidden=\"true\">→</span></a>"
 }
 
-priv fn rich(v: View, f: std.json.Value, name: str, class: str) -> sitegore.kit.html.Html {
-    let raw = sitegore.kit.text(f, name)
-    if sitegore.kit.rich_text_plain(raw).trim().len() == 0 { return sitegore.kit.html.none() }
-    html"<div class=\"$class\"${v.marks.field(name)}>${sitegore.kit.rich(raw, v.config.public_url)}</div>"
+/// The rich text in field `name` of `c`, with the icons the field offers.
+priv fn rich(v: View, c: sitegore.kit.Component, name: str, class: str) -> sitegore.kit.html.Html {
+    let raw = sitegore.kit.text(c.fields, name)
+    if sitegore.kit.rich_text_is_empty(raw) { return sitegore.kit.html.none() }
+    let icons = match v.content.component_types.find({ t => t.id == c.type_id }) { .Some(t) => sitegore.kit.icons_of(t.fields, name), .None => [] }
+    html"<div class=\"$class\"${v.marks.field(name)}>${sitegore.kit.rich(raw, v.config.public_url, icons)}</div>"
 }
 
 priv fn heading(v: View, f: std.json.Value, name: str, tag: str) -> sitegore.kit.html.Html {
@@ -98,7 +100,7 @@ priv fn hero(v: View, c: sitegore.kit.Component, is_title: bool) -> sitegore.kit
             <div class="hero__text">
               ${sitegore.kit.html.when(eyebrow.len() > 0, html"<p class=\"eyebrow\"${m.field("eyebrow")}>$eyebrow</p>")}
               $heading
-              ${rich(v, f, "body", "hero__body")}
+              ${rich(v, c, "body", "hero__body")}
               ${button(v, f, "")}
             </div>
             $art
@@ -109,7 +111,7 @@ priv fn hero(v: View, c: sitegore.kit.Component, is_title: bool) -> sitegore.kit
 
 priv fn text_block(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
     let f = c.fields
-    let body = rich(v, f, "body", "prose")
+    let body = rich(v, c, "body", "prose")
     let body_or_gap = if body.as_str().len() > 0 { body } else { sitegore.kit.html.when(v.marks.on, html"<div class=\"prose\"${v.marks.field("body")} data-sg-empty><p class=\"gap\">Body is empty</p></div>") }
     let picture = image(v, sitegore.kit.text(f, "image"), v.marks.field("image"), true)
     html"""
@@ -129,7 +131,7 @@ priv fn callout(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
           <div class="callout__inner wrap">
             <div class="callout__text">
               ${if title.as_str().len() > 0 { title } else { missing(v.marks, "Title") }}
-              ${rich(v, f, "body", "prose prose--light")}
+              ${rich(v, c, "body", "prose prose--light")}
             </div>
             ${button(v, f, "btn--light")}
           </div>

@@ -43,7 +43,7 @@ fn history_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { s
 priv fn value_text(def: Field, values: std.json.Value, ch: Choices) -> str {
     let raw = text_of(values, def.name)
     match def.kind {
-        .Richtext => kit.rich_text_plain(raw),
+        .Richtext => kit.rich_text_plain(raw, true),
         .Boolean => if values.get_view(def.name) is .Some(v) { if v.as_bool() ?? false { "Yes" } else { "No" } } else { "No" },
         .Number => if values.get_view(def.name) is .Some(v) { if v.is_number() { v.encode() } else { "" } } else { "" },
         .Page => if ch.pages.find({ p => p.id == raw }) is .Some(p) { p.title } else { raw },

@@ -4,22 +4,24 @@
 ///
 /// A rich-text value may be sent as `{"markdown": "..."}` or `{"html": "..."}` wherever a page or
 /// shared item is saved: the admin, MCP and imports. It is stored as the document, never as the
-/// object.
+/// object. An icon the field offers is `:id:` in Markdown and `<img data-site-icon="id">` in HTML,
+/// which is what the kits write.
 namespace sitegore
 
 /// Everything a rich-text field may hold, named as BaddieCore names them.
 pub const RICH_FEATURES: [str; 9] = ["bold", "italic", "underline", "strike", "heading", "bullet_list", "ordered_list", "blockquote", "link"]
 
-/// Text with the same formatting. A `\n` in `text` is a line break.
-priv struct Run { text: str, marks: Vec<str>, href: str }
+/// Text with the same formatting, or the icon with the ID `icon`. A `\n` in `text` is a line break.
+priv struct Run { text: str, marks: Vec<str>, href: str, icon: str = "" }
 
 /// A paragraph, `h2`, `h3`, `quote`, `bullet` or `ordered` (one list item).
 priv struct Block { kind: str, runs: Vec<Run> }
 
 // Markdown
 
-/// `md` as a rich-text document holding only `features`, or "" when nothing is left.
-pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
+/// `md` as a rich-text document holding only `features` and the icons with the IDs `icons`, or ""
+/// when nothing is left. `:id:` with another ID stays text.
+pub fn markdown_to_rich(md: str, features: Vec<str>, icons: Vec<str> = []) -> str {
     let blocks: Vec<Block> = []
     let pending = ""
     let kind = "paragraph"
@@ -34,7 +36,7 @@ pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
                 code = ""
                 fenced = false
             } else {
-                md_flush(mut blocks, mut pending, kind)
+                md_flush(mut blocks, mut pending, kind, icons)
                 fenced = true
             }
             continue
@@ -45,20 +47,20 @@ pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
             continue
         }
         if line.len() == 0 {
-            md_flush(mut blocks, mut pending, kind)
+            md_flush(mut blocks, mut pending, kind, icons)
             kind = "paragraph"
             continue
         }
         if is_rule(line) {
-            md_flush(mut blocks, mut pending, kind)
+            md_flush(mut blocks, mut pending, kind, icons)
             kind = "paragraph"
             continue
         }
         let hashes = count_leading(line, '#')
         if hashes >= 1 && hashes <= 6 && (line.len() == hashes || line.byte(hashes) == ' ') {
-            md_flush(mut blocks, mut pending, kind)
+            md_flush(mut blocks, mut pending, kind, icons)
             let text = heading_text(line[hashes..].trim())
-            blocks.push(Block { kind: if hashes <= 2 { "h2" } else { "h3" }, runs: md_runs(text) })
+            blocks.push(Block { kind: if hashes <= 2 { "h2" } else { "h3" }, runs: md_runs(text, icons) })
             kind = "paragraph"
             continue
         }
@@ -78,12 +80,12 @@ pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
             }
         }
         if next == "bullet" || next == "ordered" || (next == "quote" && !kind.starts_with("quote")) {
-            md_flush(mut blocks, mut pending, kind)
+            md_flush(mut blocks, mut pending, kind, icons)
             kind = next.clone()
         }
         // A bare > ends a paragraph inside the quote.
         if next == "quote" && rest.len() == 0 {
-            md_flush(mut blocks, mut pending, kind)
+            md_flush(mut blocks, mut pending, kind, icons)
             kind = "quote+"
             continue
         }
@@ -96,12 +98,12 @@ pub fn markdown_to_rich(md: str, features: Vec<str>) -> str {
         broke = raw.ends_with("  ") || hard
     }
     if fenced { blocks.push(Block { kind: "paragraph", runs: [Run { text: code.clone(), marks: [], href: "" }] }) }
-    md_flush(mut blocks, mut pending, kind)
+    md_flush(mut blocks, mut pending, kind, icons)
     rich_doc(blocks, features)
 }
 
-priv fn md_flush(mut blocks: Vec<Block>, mut pending: str, kind: str) {
-    if pending.trim().len() > 0 { blocks.push(Block { kind: kind.clone(), runs: md_runs(pending) }) }
+priv fn md_flush(mut blocks: Vec<Block>, mut pending: str, kind: str, icons: Vec<str>) {
+    if pending.trim().len() > 0 { blocks.push(Block { kind: kind.clone(), runs: md_runs(pending, icons) }) }
     pending = ""
 }
 
@@ -114,9 +116,9 @@ priv fn heading_text(text: str) -> str {
     text.clone()
 }
 
-priv fn md_runs(text: str) -> Vec<Run> {
+priv fn md_runs(text: str, icons: Vec<str>) -> Vec<Run> {
     let out: Vec<Run> = []
-    md_inline(text, [], "", mut out)
+    md_inline(text, [], "", icons, mut out)
     out
 }
 
@@ -146,11 +148,11 @@ priv fn count_digits(s: str) -> u64 {
 /// How deep emphasis and links may nest in Markdown; deeper text stays plain.
 priv const MD_DEPTH: u64 = 4
 
-/// Inline Markdown: emphasis, strike, code, links and backslash escapes. Each kind of closing
+/// Inline Markdown: emphasis, strike, code, links, icons and backslash escapes. Each kind of closing
 /// mark that a search did not find is not looked for again, so time grows with the text.
-priv fn md_inline(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>) { md_inline_at(s, marks, href, mut out, 0) }
+priv fn md_inline(s: str, marks: Vec<str>, href: str, icons: Vec<str>, mut out: Vec<Run>) { md_inline_at(s, marks, href, icons, mut out, 0) }
 
-priv fn md_inline_at(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>, depth: u64) {
+priv fn md_inline_at(s: str, marks: Vec<str>, href: str, icons: Vec<str>, mut out: Vec<Run>, depth: u64) {
     let plain = ""
     let from: u64 = 0
     let i: u64 = 0
@@ -176,6 +178,17 @@ priv fn md_inline_at(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>, dept
             }
             gone[0] = true
         }
+        if b == ':' && icons.len() > 0 {
+            let id = icon_at(s, i, icons)
+            if id.len() > 0 {
+                plain.push(s[from..i])
+                push_run(mut out, mut plain, marks, href)
+                i += id.len() + 2
+                out.push(Run { text: "", marks: marks.clone(), href: href.clone(), icon: move id })
+                from = i
+                continue
+            }
+        }
         if b == '[' && !gone[1] && !gone[2] && depth < MD_DEPTH {
             let close = s.find_from("](", i + 1) ?? s.len()
             if close >= s.len() { gone[1] = true }
@@ -187,7 +200,7 @@ priv fn md_inline_at(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>, dept
                 let target = s[close + 2..paren].trim()
                 let space = target.find(" ") ?? target.len()
                 let url = std.text.trim_matches(target[0..space].clone(), "<>")
-                md_inline_at(s[i + 1..close].clone(), marks, if safe_href(url) { url } else { href.clone() }, mut out, depth + 1)
+                md_inline_at(s[i + 1..close].clone(), marks, if safe_href(url) { url } else { href.clone() }, icons, mut out, depth + 1)
                 i = paren + 1
                 from = i
                 continue
@@ -208,7 +221,7 @@ priv fn md_inline_at(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>, dept
                 let mark = if delim == "~~" { "strike" } else if delim.len() == 2 { "bold" } else { "italic" }
                 let more = marks.clone()
                 if !more.contains(mark) { more.push(mark) }
-                md_inline_at(s[start..end].clone(), more, href, mut out, depth + 1)
+                md_inline_at(s[start..end].clone(), more, href, icons, mut out, depth + 1)
                 i = end + delim.len()
                 from = i
                 continue
@@ -221,6 +234,18 @@ priv fn md_inline_at(s: str, marks: Vec<str>, href: str, mut out: Vec<Run>, dept
     }
     plain.push(s[from..])
     push_run(mut out, mut plain, marks, href)
+}
+
+/// The ID of the icon that `:id:` at `at` names, or "" when it names none of `icons`.
+priv fn icon_at(s: str, at: u64, icons: Vec<str>) -> str {
+    let end = at + 1
+    while end < s.len() && end - at <= 201 && s.byte(end) != ':' {
+        if !(std.text.is_ascii_alnum(s.byte(end)) || s.byte(end) == '-' || s.byte(end) == '_') { return "" }
+        end += 1
+    }
+    if end >= s.len() || s.byte(end) != ':' { return "" }
+    let id = s[at + 1..end].clone()
+    if icons.contains(id) { id } else { "" }
 }
 
 /// Where `d` next appears from `at` without a backslash before it; `s.len()` when it does not.
@@ -265,6 +290,8 @@ priv struct Reader {
     /// How many of each of [[MARK_ORDER]] are open. Counts, so that a thousand open <b> cost nothing.
     counts: Vec<u64>,
     hrefs: Vec<str>,
+    /// The IDs of the icons the field offers.
+    icons: Vec<str>,
     /// The next paragraph opens a quote rather than continuing one.
     quote_fresh: bool,
     /// Whether quotes in tags are honoured, until the first tag that never ends.
@@ -280,12 +307,13 @@ const HIDDEN_TAGS: [str; 11] = ["script", "style", "template", "head", "title", 
 /// Elements that end a paragraph.
 const BREAK_TAGS: [str; 17] = ["p", "div", "section", "article", "header", "footer", "main", "aside", "nav", "figure", "figcaption", "table", "tr", "dl", "dt", "dd", "hr"]
 
-/// `html` as a rich-text document holding only `features`, or "" when nothing is left. Scripts,
-/// styles and attributes other than a safe link's address are dropped.
-pub fn html_to_rich(html: str, features: Vec<str>) -> str {
+/// `html` as a rich-text document holding only `features` and the icons with the IDs `icons`, or ""
+/// when nothing is left. Scripts, styles, other pictures, and attributes other than a safe link's
+/// address and an icon's ID are dropped.
+pub fn html_to_rich(html: str, features: Vec<str>, icons: Vec<str> = []) -> str {
     let src = clean_text(html)
     let lower = ascii_lower(src)
-    let r = Reader { blocks: [], runs: [], kind: "paragraph", lists: [], items: 0, quotes: 0, pre: 0, counts: [0, 0, 0, 0], hrefs: [],
+    let r = Reader { blocks: [], runs: [], kind: "paragraph", lists: [], items: 0, quotes: 0, pre: 0, counts: [0, 0, 0, 0], hrefs: [], icons: icons.clone(),
         quote_fresh: false, quotes_ok: true, next_gt: 0 }
     let from: u64 = 0
     let i: u64 = 0
@@ -370,7 +398,7 @@ priv fn Reader.base(r: Reader) -> str {
 }
 
 priv fn Reader.flush(mut r: Reader) {
-    let any = r.runs.any({ x => x.text.trim().len() > 0 })
+    let any = r.runs.any({ x => x.text.trim().len() > 0 || x.icon.len() > 0 })
     if any {
         let last = r.runs.len() - 1
         r.runs[last].text = r.runs[last].text.trim_end()
@@ -400,10 +428,11 @@ priv fn Reader.text(mut r: Reader, raw: str) {
         text = out
     }
     if text.len() == 0 { return }
-    let marks: Vec<str> = []
-    for k in 0..4 { if r.counts[k] > 0 { marks.push(MARK_ORDER[k].clone()) } }
-    r.runs.push(Run { text, marks, href: top(r.hrefs, "") })
+    r.runs.push(Run { text, marks: r.marks(), href: top(r.hrefs, "") })
 }
+
+/// The formats open now.
+priv fn Reader.marks(r: Reader) -> Vec<str> { [MARK_ORDER[k].clone() for k in 0..4 if r.counts[k] > 0] }
 
 priv fn Reader.tag(mut r: Reader, name: str, closing: bool, attrs: str) {
     let mark = if name == "b" || name == "strong" { "bold" } else if name == "i" || name == "em" { "italic" }
@@ -425,6 +454,11 @@ priv fn Reader.tag(mut r: Reader, name: str, closing: bool, attrs: str) {
     }
     if name == "br" {
         r.runs.push(Run { text: "\n", marks: [], href: "" })
+        return
+    }
+    if name == "img" {
+        let id = decode_entities(attr_value(attrs, "data-site-icon"))
+        if r.icons.contains(id) { r.runs.push(Run { text: "", marks: r.marks(), href: top(r.hrefs, ""), icon: id }) }
         return
     }
     if name == "td" || name == "th" {
@@ -602,20 +636,20 @@ priv fn inline_json(runs: Vec<Run>, features: Vec<str>) -> str {
     let order: [str; 4] = ["bold", "italic", "underline", "strike"]
     // Neighbours with the same formatting are one text.
     let merged: Vec<Run> = []
-    let last_breaks = false
+    let last_alone = false
     for given in runs {
         let run = Run {
             text: given.text.clone(), marks: [m.clone() for m in given.marks if features.contains(m)],
-            href: if features.contains("link") && safe_href(given.href) { given.href.clone() } else { "" },
+            href: if features.contains("link") && safe_href(given.href) { given.href.clone() } else { "" }, icon: given.icon.clone(),
         }
         let n = merged.len()
-        let breaks = run.text.contains("\n")
-        if n > 0 && !breaks && !last_breaks && merged[n - 1].href == run.href && merged[n - 1].marks == run.marks {
+        let alone = run.text.contains("\n") || run.icon.len() > 0
+        if n > 0 && !alone && !last_alone && merged[n - 1].href == run.href && merged[n - 1].marks == run.marks {
             merged[n - 1].text.push(run.text)
         } else {
             merged.push(run.clone())
         }
-        last_breaks = breaks
+        last_alone = alone
     }
     for run in merged {
         let marks: Vec<str> = []
@@ -624,6 +658,10 @@ priv fn inline_json(runs: Vec<Run>, features: Vec<str>) -> str {
             marks.push("{\"type\":\"link\",\"attrs\":{\"href\":${std.json.Value.Str(run.href.clone()).encode()}}}")
         }
         let marked = if marks.len() > 0 { ",\"marks\":[${std.text.join(marks, ",")}]" } else { "" }
+        if run.icon.len() > 0 {
+            out.push("{\"type\":\"icon\",\"attrs\":{\"id\":${std.json.Value.Str(run.icon.clone()).encode()}}$marked}")
+            continue
+        }
         let first = true
         for part in std.text.split(run.text, "\n") {
             if !first { out.push("{\"type\":\"hardBreak\"}") }
@@ -646,8 +684,15 @@ priv fn safe_href(url: str) -> bool { url.len() <= 2048 && kit.is_safe_url(url) 
 
 /// The rich-text formats a field allows.
 pub fn rich_features(def: Field) -> Vec<str> {
-    match def.richtext { .Some(rt) => rt.features.clone(), .None => [f.clone() for f in RICH_FEATURES] }
+    match def.richtext { .Some(rt) => rt.features.clone(), .None => every_format() }
 }
+
+/// The icons a rich-text field offers.
+pub fn rich_icons(def: Field) -> Vec<kit.RichIcon> {
+    match def.richtext { .Some(rt) => rt.icons.clone(), .None => [] }
+}
+
+pub fn rich_icon_ids(def: Field) -> Vec<str> { [i.id.clone() for i in rich_icons(def)] }
 
 /// `values` with every rich-text value sent as `{"markdown": ...}` or `{"html": ...}` turned into
 /// a document, in groups too. Other values stay as they are, for the checks to judge.
@@ -661,8 +706,8 @@ pub fn convert_markup(defs: Vec<Field>, values: std.json.Value) -> std.json.Valu
         if def.kind == .Richtext && value.is_object() {
             let md = value.get_view("markdown")
             let html = value.get_view("html")
-            let converted = if md is .Some(m) { markdown_to_rich(m.as_str() ?? "", rich_features(def)) }
-                else if html is .Some(h) { html_to_rich(h.as_str() ?? "", rich_features(def)) }
+            let converted = if md is .Some(m) { markdown_to_rich(m.as_str() ?? "", rich_features(def), rich_icon_ids(def)) }
+                else if html is .Some(h) { html_to_rich(h.as_str() ?? "", rich_features(def), rich_icon_ids(def)) }
                 else { out.push(keys[i], value.clone()); continue }
             out.push(keys[i], std.json.Value.Str(converted))
             continue

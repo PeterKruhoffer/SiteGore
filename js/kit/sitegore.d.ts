@@ -2,6 +2,12 @@
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 export type Fields = { [name: string]: Json };
 
+/** An icon a rich-text field offers. `src` is a site path, an http(s) address, or `/media/…` on the CMS. */
+export interface RichIcon {
+  id: string;
+  label: string;
+  src: string;
+}
 /** A field's definition, from a template, a component type or an item type. */
 export interface Field {
   name: string;
@@ -11,6 +17,8 @@ export interface Field {
   options?: { value: string; label: string }[];
   /** The fields of each entry of a group field. */
   fields?: Field[];
+  /** A rich-text field's settings. Without them it allows every format and offers no icons. */
+  richtext?: { features: string[]; icons?: RichIcon[] };
 }
 export interface Region {
   name: string;
@@ -118,7 +126,7 @@ export interface Client {
 /** A client for the headless API. Server side only: it holds the API key. */
 export function createClient(options: { url: string; key: string }): Client;
 
-export function richTextHtml(value: string | undefined, cmsUrl?: string): string;
+export function richTextHtml(value: string | undefined, cmsUrl?: string, icons?: RichIcon[]): string;
 export function isSafeUrl(url: string): boolean;
 export function origin(url: string): string;
 export function previewHeaders(publicUrl: string): Record<string, string>;

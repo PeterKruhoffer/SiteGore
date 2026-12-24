@@ -14,3 +14,21 @@ test "unsafe links keep their text and lose the link" {
 test "plain values become paragraphs" {
     assert rich_text_html("one\n\ntwo <b>", "").as_str() == "<p>one</p><p>two &lt;b&gt;</p>"
 }
+
+priv fn icon_node(id: str) -> str { "{\"type\":\"icon\",\"attrs\":{\"id\":\"$id\"}}" }
+
+test "an icon is a picture from the field's definition, in its marks, and an unknown or unsafe one is left out" {
+    let icons: Vec<RichIcon> = [
+        RichIcon { id: "star", label: "Star \"gold\"", src: "/icons/star.svg" }, RichIcon { id: "drop", label: "Drop", src: "/media/m1/drop.png" },
+        RichIcon { id: "bad", label: "Bad", src: "javascript:alert(1)" }, RichIcon { id: "tel", label: "Tel", src: "tel:112" },
+    ]
+    let doc = "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[${icon_node("star")},{\"type\":\"icon\",\"attrs\":{\"id\":\"drop\"},\"marks\":[{\"type\":\"link\",\"attrs\":{\"href\":\"/x\"}}]},${icon_node("bad")},${icon_node("tel")},${icon_node("gone")}]}]}"
+    let style = "style=\"display:inline;width:1em;height:1em;object-fit:contain;vertical-align:-.15em\""
+    assert rich_text_html(doc, "https://cms.example", icons).as_str()
+        == "<p><img data-site-icon=\"star\" src=\"/icons/star.svg\" alt=\"Star &quot;gold&quot;\" $style><a href=\"/x\"><img data-site-icon=\"drop\" src=\"https://cms.example/media/m1/drop.png\" alt=\"Drop\" $style></a></p>"
+    assert rich_text_html(doc, "").as_str() == "<p></p>"
+    // An icon alone is content, though it has no words.
+    let alone = "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[${icon_node("star")}]}]}"
+    assert rich_text_plain(alone) == "" && !rich_text_is_empty(alone)
+    assert rich_text_is_empty("{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\"}]}")
+}

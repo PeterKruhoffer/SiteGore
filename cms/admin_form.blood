@@ -63,12 +63,22 @@ pub struct Choices {
     pages: Vec<PageLink> = [],
     items: Vec<ItemRow> = [],
     media: Vec<Media> = [],
+    /// Where the connected site is, for icons it serves.
+    site: str = "",
 }
 
 pub fn choices() -> Choices needs { sql.Db } fails { sql.Error } {
     let pages = sql"SELECT id, slug, title FROM pages".query_as<PageLink>()?
     pages.sort_by { a, b => path_order(a.slug, b.slug) }
-    Choices { pages, items: list_items()?, media: list_media()? }
+    Choices { pages, items: list_items()?, media: list_media()?, site: site_origin()? }
+}
+
+/// The scheme and host of the connected site, or "" when none is.
+fn site_origin() -> str needs { sql.Db } fails { sql.Error } { kit.origin(setting("preview_url")?) }
+
+/// Where the admin loads an icon's picture from: a path on the site needs the site's address.
+fn icon_src(src: str, site: str) -> str {
+    if src.starts_with("/") && is_media_path(src) is .None { "$site$src" } else { src.clone() }
 }
 
 
@@ -109,7 +119,7 @@ fn input(def: Field, values: std.json.Value, name: str, ch: Choices) -> kit.html
             kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Nothing chosen</option>$options</select></label>"
         },
         .Items => items_input(def, values, name, label, ch),
-        .Richtext => rich_input(name, raw, label, rich_features(def)),
+        .Richtext => rich_input(name, raw, label, def, ch.site),
         .Media | .File => media_input(def.kind, name, raw, label, ch),
         .Group => group_input(def, values, name, label, ch),
     }
@@ -138,9 +148,11 @@ fn items_input(def: Field, values: std.json.Value, name: str, label: kit.html.Ht
         """
 }
 
-/// A rich-text editor whose toolbar offers only the formats in `features`.
-fn rich_input(name: str, raw: str, label: kit.html.Html, features: Vec<str>) -> kit.html.Html {
-    let shown = kit.html.Html.trusted(kit.rich_text_html(raw, "").into_str())
+/// A rich-text editor whose toolbar offers only the formats and icons `def` allows.
+fn rich_input(name: str, raw: str, label: kit.html.Html, def: Field, site: str) -> kit.html.Html {
+    let features = rich_features(def)
+    let icons = [kit.RichIcon { src: icon_src(i.src, site), ..i.clone() } for i in rich_icons(def)]
+    let shown = kit.html.Html.trusted(kit.rich_text_html(raw, "", icons).into_str())
     let headings = kit.html.when(features.contains("heading"), kit.html"<option value=\"h2\">Heading</option><option value=\"h3\">Subheading</option>")
     let quote = kit.html.when(features.contains("blockquote"), kit.html"<option value=\"blockquote\">Quote</option>")
     let styles = kit.html.when(features.contains("heading") || features.contains("blockquote"),
@@ -153,9 +165,10 @@ fn rich_input(name: str, raw: str, label: kit.html.Html, features: Vec<str>) -> 
         rich_tool(features, "bullet_list", kit.html"<button type=\"button\" data-cmd=\"insertUnorderedList\" title=\"Bulleted list\">${icon("list")}</button>"),
         rich_tool(features, "ordered_list", kit.html"<button type=\"button\" data-cmd=\"insertOrderedList\" title=\"Numbered list\">${icon("numbers")}</button>"),
         rich_tool(features, "link", kit.html"<button type=\"button\" data-link title=\"Link\">${icon("link")}</button>"),
+        kit.html.when(icons.len() > 0, kit.html"<button type=\"button\" data-insert-icon title=\"Icon\">${icon("smile")}</button>"),
     ]
     kit.html"""
-        <div class="field" data-field="$name"><span>$label</span><div class="rich" data-rich data-features="${std.text.join(features, " ")}">
+        <div class="field" data-field="$name"><span>$label</span><div class="rich" data-rich data-features="${std.text.join(features, " ")}" data-icons="${std.json.encode<Vec<kit.RichIcon>>(icons)}">
         <div class="rich-tools" role="toolbar">$styles$buttons</div>
         <div class="rich-body" contenteditable="true" role="textbox" aria-multiline="true">$shown</div>
         <textarea name="$name" hidden>$raw</textarea></div></div>

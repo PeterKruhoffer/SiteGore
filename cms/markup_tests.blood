@@ -188,3 +188,104 @@ test "Markdown keeps letters outside ASCII, inside and beside its marks" {
     assert markdown_to_rich("Rød **grød** 😀 [fløde](/fløde)", all_features())
         == rt_doc(rt_para(std.text.join([rt_text("Rød "), rt_marked("grød", bold), rt_text(" 😀 "), rt_marked("fløde", link)], ",")))
 }
+
+priv fn rt_icon(id: str) -> str { "{\"type\":\"icon\",\"attrs\":{\"id\":\"$id\"}}" }
+
+/// A document of one paragraph.
+priv fn rt_line(nodes: Vec<str>) -> str { rt_doc(rt_para(std.text.join(nodes, ","))) }
+
+test "Markdown and HTML name the icons a field offers, and other names stay text" {
+    let icons: Vec<str> = ["star", "red_drop"]
+    let bold = "{\"type\":\"bold\"}"
+    assert markdown_to_rich("Blå :star: **stor :red_drop:** :gone: 10:30:00", all_features(), icons)
+        == rt_line([rt_text("Blå "), rt_icon("star"), rt_text(" "), rt_marked("stor ", bold), "{\"type\":\"icon\",\"attrs\":{\"id\":\"red_drop\"},\"marks\":[$bold]}", rt_text(" :gone: 10:30:00")])
+    // A backslash, code and a field without icons keep the characters.
+    assert markdown_to_rich("\\:star: `:star:`", all_features(), icons) == rt_line([rt_text(":star: :star:")])
+    assert markdown_to_rich("a :star: b", all_features()) == rt_line([rt_text("a :star: b")])
+    assert markdown_to_rich("::star::star:ø:star", all_features(), icons) == rt_line([rt_text(":"), rt_icon("star"), rt_icon("star"), rt_text("ø:star")])
+    assert html_to_rich("<p>Take <img src=\"/x.png\" data-site-icon=\"star\" alt=\"Star\"> two<img src=\"/x.png\"><img data-site-icon=\"gone\"></p><p><img data-site-icon=red_drop></p>", all_features(), icons)
+        == rt_doc("${rt_para(std.text.join([rt_text("Take "), rt_icon("star"), rt_text(" two")], ","))},${rt_para(rt_icon("red_drop"))}")
+    // What the kit writes comes back as it was.
+    let doc = markdown_to_rich("## :star: Hej\n\n- [:red_drop: a](/a)", all_features(), icons)
+    let shown = sitegore.kit.rich_text_html(doc, "", [kit.RichIcon { id: "star", label: "S", src: "/s.svg" }, kit.RichIcon { id: "red_drop", label: "D", src: "/d.svg" }])
+    assert html_to_rich(shown.into_str(), all_features(), icons) == doc
+    assert rich_problem(doc, all_features(), icons) is .None
+    assert rich_problem(doc, all_features()) is .Some(_)
+}
+
+test "an administrator gives a field icons, editors use them, and their pictures stay in the library" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            set_setting("preview_url", "https://site.example/preview")?
+            let v = visit("admin")?
+            let drop = add_media(boss(), "drop.png", b"\x89PNG\r\n\x1a\ndrop")?
+            let pdf = add_media(boss(), "a.pdf", b"%PDF-1.7 a")?
+            let base: Vec<(str, str)> = [("name", "Note"), ("d.entry", "0"), ("d.0.label", "Text"), ("d.0.kind", "richtext"), ("d.0.required", "true"), ("d.0.formats-shown", "1"),
+                ("d.0.icon", "0"), ("d.0.icon.0.label", "Gold star"), ("d.0.icon.0.src", "/icons/star.svg"), ("d.0.icon.0.id", ""),
+                ("d.0.icon", "1"), ("d.0.icon.1.label", "Drop"), ("d.0.icon.1.src", "/media/${drop.id}/drop.png"), ("d.0.icon.1.id", "drop")]
+            for f in RICH_FEATURES { base.push(("d.0.formats", f.clone())) }
+            let save = base.clone()
+            save.push(("do", "save"))
+            // Add and remove show the changed form and store nothing.
+            let more = base.clone()
+            more.push(("do", "drop-icon:d.0:0"))
+            let shown = post(v, "/admin/structure/item/new", more).body_text()?
+            assert !shown.contains("Gold star") && shown.contains("value=\"Drop\"") && known()?.item_type("note") is .None
+
+            assert post(v, "/admin/structure/item/new", save).status == 303
+            let .Some(note) = known()?.item_type("note") else { assert false; return }
+            let icons = rich_icons(note.fields[0])
+            assert [i.id.clone() for i in icons] == ["gold-star", "drop"] && rich_features(note.fields[0]) == all_features()
+
+            // The icons a definition may not have.
+            let bad: Vec<Vec<kit.RichIcon>> = [
+                [kit.RichIcon { id: "a b", label: "A", src: "/a.svg" }], [kit.RichIcon { id: "a", label: " ", src: "/a.svg" }],
+                [kit.RichIcon { id: "a", label: "A", src: "javascript:alert(1)" }], [kit.RichIcon { id: "a", label: "A", src: "//evil.example/a.svg" }],
+                [kit.RichIcon { id: "a", label: "A", src: "/media/gone/a.png" }], [kit.RichIcon { id: "a", label: "A", src: "/media/${pdf.id}/a.pdf" }],
+                [kit.RichIcon { id: "a", label: "A", src: "/a.svg" }, kit.RichIcon { id: "a", label: "B", src: "/b.svg" }],
+            ]
+            for list in bad {
+                let def = ItemType { id: "x", name: "X", fields: [Field { name: "t", label: "T", kind: .Richtext, richtext: .Some(RichTextOptions { icons: list.clone() }) }] }
+                assert try { save_item_type(boss(), def)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+            }
+
+            // An icon alone fills a required field; one the field does not offer is refused.
+            let item = create_item(boss(), "note", "One")?
+            item.fields = demo_jobj([("text", demo_js(rt_doc(rt_para(rt_icon("nope")))))])
+            assert try { let _ = save_item(boss(), item.clone())?; false } catch { Fault.Bad { message } => message.contains("nope"), _ => ? }
+            item.fields = demo_jobj([("text", demo_jobj([("markdown", demo_js(":drop:"))]))])
+            let saved = save_item(boss(), item)?
+            assert text_of(saved.fields, "text") == rt_doc(rt_para(rt_icon("drop")))
+            publish_item(boss(), saved.id, saved.revision)?
+
+            // The form shows pictures where the admin can load them.
+            let form = get(v, "/admin/items/${saved.id}").body_text()?
+            assert form.contains("data-insert-icon") && form.contains("https://site.example/icons/star.svg") && form.contains("<img data-site-icon=\"drop\" src=\"/media/${drop.id}/drop.png\"")
+
+            // A definition that drops a used icon is refused. (Outside a request nothing rolls it back.) Once nothing uses it, what is live still does.
+            let without = note.clone()
+            without.fields[0].richtext = .None
+            assert try { save_item_type(boss(), without.clone())?; false } catch { Fault.Conflict { message } => message.contains("One"), _ => ? }
+            save_item_type(boss(), note)?
+            let again = load_item(saved.id)?
+            again.fields = demo_jobj([("text", demo_js("Words"))])
+            let words = save_item(boss(), again)?
+            assert try { delete_media(boss(), drop.id)?; false } catch { Fault.Conflict { message } => message.contains("the shared content type Note"), _ => ? }
+            save_item_type(boss(), without)?
+            assert try { delete_media(boss(), drop.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+            publish_item(boss(), words.id, words.revision)?
+            delete_media(boss(), drop.id)?
+        }
+    }
+}
+
+test "rich-text settings without icons keep their JSON, and settings without formats allow all" {
+    let old = "{\"features\":[\"bold\"]}"
+    assert std.json.encode<RichTextOptions>(std.json.decode<RichTextOptions>(old)?) == old
+    assert std.json.decode<RichTextOptions>("{\"icons\":[{\"id\":\"a\",\"label\":\"A\",\"src\":\"/a.svg\"}]}")?.features == all_features()
+}

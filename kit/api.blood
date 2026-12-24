@@ -18,6 +18,19 @@ pub struct Field {
     options: Vec<Choice> = [],
     fields: Vec<Field> = [],
     item_types: Vec<str> = [],
+    richtext: RichTextOptions = RichTextOptions {},
+}
+
+/// What a site needs of a rich-text field's settings.
+@derive(std.Json)
+pub struct RichTextOptions {
+    icons: Vec<RichIcon> = [],
+}
+
+/// The icons the rich-text field `name` offers, from the `fields` of a component type, template,
+/// group or shared item (its `definitions`).
+pub fn icons_of(fields: Vec<Field>, name: str) -> Vec<RichIcon> {
+    match fields.find({ f => f.name == name }) { .Some(f) => f.richtext.icons, .None => [] }
 }
 
 @derive(std.Json)
