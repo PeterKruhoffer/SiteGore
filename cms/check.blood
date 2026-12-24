@@ -400,7 +400,7 @@ pub fn rich_problem(raw: str, features: Vec<str>, icons: Vec<str> = []) -> Optio
     rich_node_problem(doc, features, icons, 0)
 }
 
-const RICH_NODES: [str; 10] = ["doc", "paragraph", "text", "icon", "hardBreak", "heading", "bulletList", "orderedList", "listItem", "blockquote"]
+const RICH_NODES: [str; 14] = ["doc", "paragraph", "text", "icon", "hardBreak", "heading", "bulletList", "orderedList", "listItem", "blockquote", "table", "tableRow", "tableHeader", "tableCell"]
 const RICH_MARKS: [str; 5] = ["bold", "italic", "underline", "strike", "link"]
 
 priv fn is_one_of(names: [str], name: str) -> bool {
@@ -412,8 +412,43 @@ priv fn is_one_of(names: [str], name: str) -> bool {
 priv fn feature_of(kind: view str) -> str {
     if kind == "bulletList" { return "bullet_list" }
     if kind == "orderedList" { return "ordered_list" }
-    if kind == "heading" || kind == "blockquote" || kind == "link" || kind == "bold" || kind == "italic" || kind == "underline" || kind == "strike" { return kind.to_owned() }
+    if kind == "heading" || kind == "blockquote" || kind == "link" || kind == "bold" || kind == "italic" || kind == "underline" || kind == "strike" || kind == "table" { return kind.to_owned() }
     ""
+}
+
+/// What is wrong with the shape of `node` and the nodes right inside it, as far as tables go: a
+/// table stands by itself in the text, its rows are equally long, and a cell holds paragraphs and lists.
+priv fn table_problem(node: std.json.Value) -> Option<str> {
+    let kind = sitegore.kit.type_of(node)
+    let cell = kind == "tableHeader" || kind == "tableCell"
+    if cell {
+        if node.get_view("attrs") is .Some(attrs) {
+            for name in ["colspan", "rowspan"] {
+                if attrs.get_view(name) is .Some(n) { if (n.as_i64() ?? 1) != 1 { return .Some("has a table with merged cells, which are not supported") } }
+            }
+        }
+    }
+    let row: u64 = 0
+    if node.get_view("content") is .Some(children) {
+        for i in 0..children.len() {
+            let .Some(child) = children.at_view(i) else { break }
+            let inner = sitegore.kit.type_of(child)
+            let inner_cell = inner == "tableHeader" || inner == "tableCell"
+            let fits = if inner == "table" { kind == "doc" }
+                else if inner == "tableRow" || kind == "table" { kind == "table" && inner == "tableRow" }
+                else if inner_cell || kind == "tableRow" { kind == "tableRow" && inner_cell }
+                else { !cell || inner == "paragraph" || inner == "bulletList" || inner == "orderedList" }
+            if !fits { return .Some("has a $inner where it cannot be, in a $kind") }
+            if kind == "table" {
+                let n = match child.get_view("content") { .Some(cells) => cells.len(), .None => 0 }
+                if i == 0 { row = n }
+                if n != row { return .Some("has a table whose rows do not all have $row cells") }
+            }
+        }
+    }
+    if kind == "table" && row == 0 { return .Some("has a table without cells") }
+    if row > MAX_TABLE_COLUMNS { return .Some("has a table with more than $MAX_TABLE_COLUMNS columns") }
+    .None
 }
 
 priv fn rich_node_problem(node: std.json.Value, features: Vec<str>, icons: Vec<str>, depth: u64) -> Option<str> {
@@ -422,6 +457,7 @@ priv fn rich_node_problem(node: std.json.Value, features: Vec<str>, icons: Vec<s
     if !is_one_of(RICH_NODES, kind) { return .Some("has unsupported content: $kind") }
     let needs = feature_of(kind)
     if needs.len() > 0 && !features.contains(needs) { return .Some("does not allow ${needs.replace("_", " ")}s") }
+    if table_problem(node) is .Some(why) { return .Some(why) }
     if kind == "icon" {
         let id = sitegore.kit.icon_id(node)
         if !icons.contains(id) { return .Some("does not offer an icon called \"$id\"") }

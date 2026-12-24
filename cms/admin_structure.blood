@@ -57,11 +57,11 @@ priv fn read_fields(f: Form, prefix: str) -> Vec<Field> fails { Fault } {
             }
         }
         if kind == .Group { field.fields = read_fields(f, "$at.sub")? }
-        // The boxes are on the form only once the field was rich text; all of them means no setting.
+        // The boxes are on the form only once the field was rich text; the usual ones mean no setting.
         if kind == .Richtext && f.has("$at.formats-shown") {
             let on = [x.clone() for x in RICH_FEATURES if f.all("$at.formats").contains(x)]
             let icons = read_icons(f, at)
-            if on.len() < RICH_FEATURES.len() || icons.len() > 0 { field.richtext = .Some(RichTextOptions { features: on, icons }) }
+            if on != every_format() || icons.len() > 0 { field.richtext = .Some(RichTextOptions { features: on, icons }) }
         }
         if kind == .Item || kind == .Items { field.item_types = f.all("$at.types") }
         field.help = f.get("$at.help").trim()
@@ -154,8 +154,8 @@ priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, site: str, in_grou
         if d.kind == .Group { more = kit.html"<div class=\"sub-fields\">${field_rows(d.fields, "$at.sub", k, site, true)}</div>" }
         if d.kind == .Richtext {
             let allowed = rich_features(d)
-            let names: [(str, str); 9] = [("bold", "Bold"), ("italic", "Italic"), ("underline", "Underline"), ("strike", "Strikethrough"), ("heading", "Headings"),
-                ("bullet_list", "Bulleted lists"), ("ordered_list", "Numbered lists"), ("blockquote", "Quotes"), ("link", "Links")]
+            let names: [(str, str); 10] = [("bold", "Bold"), ("italic", "Italic"), ("underline", "Underline"), ("strike", "Strikethrough"), ("heading", "Headings"),
+                ("bullet_list", "Bulleted lists"), ("ordered_list", "Numbered lists"), ("blockquote", "Quotes"), ("link", "Links"), ("table", "Tables")]
             let boxes = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$at.formats\" value=\"${n.0}\"${flag("checked", allowed.contains(n.0))}><span>${n.1}</span></label>" for n in names]
             more = kit.html"<fieldset class=\"checks\"><legend>Formats editors may use</legend><input type=\"hidden\" name=\"$at.formats-shown\" value=\"1\">$boxes</fieldset>${icon_rows(d, at, site)}"
         }

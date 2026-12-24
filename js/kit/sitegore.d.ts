@@ -17,7 +17,7 @@ export interface Field {
   options?: { value: string; label: string }[];
   /** The fields of each entry of a group field. */
   fields?: Field[];
-  /** A rich-text field's settings. Without them it allows every format and offers no icons. */
+  /** A rich-text field's settings. Without them it allows every format but tables, and offers no icons. */
   richtext?: { features: string[]; icons?: RichIcon[] };
 }
 export interface Region {

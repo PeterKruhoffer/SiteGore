@@ -138,10 +138,30 @@ test "a rich-text field can switch formats off, and the form, the check and Mark
             let .Some(quote) = known()?.item_type("quote") else { assert false; return }
             assert quote.fields[0].richtext == .Some(RichTextOptions { features: ["bold", "link"] })
             let every: Vec<(str, str)> = [("do", "save"), ("name", "Note"), ("d.entry", "0"), ("d.0.label", "Text"), ("d.0.kind", "richtext"), ("d.0.formats-shown", "1")]
-            for f in RICH_FEATURES { every.push(("d.0.formats", f.clone())) }
+            for f in every_format() { every.push(("d.0.formats", f.clone())) }
             assert post(v, "/admin/structure/item/new", every).status == 303
             let .Some(note) = known()?.item_type("note") else { assert false; return }
-            assert note.fields[0].richtext is .None
+            assert note.fields[0].richtext is .None && !rich_features(note.fields[0]).contains("table")
+            // Tables are the one format a field gets only when it is ticked.
+            every.push(("d.0.formats", "table"))
+            every[1] = ("name", "Plan")
+            assert post(v, "/admin/structure/item/new", every).status == 303
+            let .Some(plan) = known()?.item_type("plan") else { assert false; return }
+            assert rich_features(plan.fields[0]) == all_features()
+            let table = "| a |\n|---|\n| b |"
+            for t in ["note", "plan"] {
+                let it = create_item(boss(), t, "T")?
+                it.fields = demo_jobj([("text", demo_jobj([("markdown", demo_js(table))]))])
+                let stored = text_of(save_item(boss(), it.clone())?.fields, "text")
+                assert stored.contains("\"table\"") == (t == "plan") && stored.contains("a")
+                let form = get(v, "/admin/items/${it.id}").body_text()?
+                assert form.contains("data-table") == (t == "plan")
+            }
+            // Taking tables away while a draft has one is refused.
+            let fewer = plan.clone()
+            fewer.fields[0].richtext = .None
+            assert try { save_item_type(boss(), fewer)?; false } catch { Fault.Conflict { message } => message.contains("T"), _ => ? }
+            save_item_type(boss(), plan)?
 
             // Definitions name only real formats, once, on rich-text fields.
             let bad = [
@@ -287,5 +307,114 @@ test "an administrator gives a field icons, editors use them, and their pictures
 test "rich-text settings without icons keep their JSON, and settings without formats allow all" {
     let old = "{\"features\":[\"bold\"]}"
     assert std.json.encode<RichTextOptions>(std.json.decode<RichTextOptions>(old)?) == old
-    assert std.json.decode<RichTextOptions>("{\"icons\":[{\"id\":\"a\",\"label\":\"A\",\"src\":\"/a.svg\"}]}")?.features == all_features()
+    assert std.json.decode<RichTextOptions>("{\"icons\":[{\"id\":\"a\",\"label\":\"A\",\"src\":\"/a.svg\"}]}")?.features == every_format()
+}
+
+priv fn rt_cell(kind: str, nodes: str) -> str { "{\"type\":\"$kind\",\"content\":[$nodes]}" }
+
+/// A table of plain texts. A text that starts with # is a header cell, and "" an empty cell.
+priv fn rt_table(rows: Vec<Vec<str>>) -> str {
+    let out: Vec<str> = []
+    for row in rows {
+        let cells: Vec<str> = []
+        for t in row {
+            let words = if t.starts_with("#") { t[1..].clone() } else { t.clone() }
+            cells.push(rt_cell(if t.starts_with("#") { "tableHeader" } else { "tableCell" }, if words.len() == 0 { "{\"type\":\"paragraph\"}" } else { rt_para(rt_text(words)) }))
+        }
+        out.push(rt_cell("tableRow", std.text.join(cells, ",")))
+    }
+    rt_cell("table", std.text.join(out, ","))
+}
+
+test "a Markdown table becomes a table between its neighbours, with rows made equally long" {
+    let got = markdown_to_rich("Prices:\nShade | Price\n:--- | ---:\nRød 😀 | 18\n| a \\| b |\n| x | y | extra |\nAfter **it**.\n\n- one | two\n--- | ---", all_features())
+    assert got == rt_doc(std.text.join([
+        rt_para(rt_text("Prices:")),
+        rt_table([["#Shade", "#Price", "#"], ["Rød 😀", "18", ""], ["a | b", "", ""], ["x", "y", "extra"]]),
+        rt_para("${rt_text("After ")},${rt_marked("it", "{\"type\":\"bold\"}")},${rt_text(".")}"),
+        "{\"type\":\"bulletList\",\"content\":[{\"type\":\"listItem\",\"content\":[${rt_para(rt_text("one | two --- | ---"))}]}]}",
+    ], ","))
+    assert rich_problem(got, all_features()) is .None
+    // Marks, links and line breaks work in cells.
+    let cell = markdown_to_rich("| a |\n|---|\n| **b**<br>[c](/c) |", all_features())
+    assert cell == rt_doc(rt_cell("table", std.text.join([rt_cell("tableRow", rt_cell("tableHeader", rt_para(rt_text("a")))),
+        rt_cell("tableRow", rt_cell("tableCell", rt_para("${rt_marked("b", "{\"type\":\"bold\"}")},{\"type\":\"hardBreak\"},${rt_marked("c", "{\"type\":\"link\",\"attrs\":{\"href\":\"/c\"}}")}")))], ",")))
+    // Words with a | are words when no rule follows, and everywhere in a field without tables.
+    assert markdown_to_rich("a | b\nc | d", all_features()) == rt_doc(rt_para(rt_text("a | b c | d")))
+    assert markdown_to_rich("a | b\n--- | ---", every_format()) == rt_doc(rt_para(rt_text("a | b --- | ---")))
+}
+
+test "an HTML table keeps its headers and cells, and merged cells come apart" {
+    let html = "<p>Before</p><table><caption>Hours</caption><colgroup><col></colgroup><thead><tr><td>Day<td>Open</tr></thead><tbody><tr><th>Mon</th><td>9</td></tr><tr><th>Tue<td>10<th>x</tbody></table>After"
+    assert html_to_rich(html, all_features()) == rt_doc(std.text.join([rt_para(rt_text("Before")), rt_para(rt_text("Hours")),
+        rt_table([["#Day", "#Open", "#"], ["#Mon", "9", ""], ["#Tue", "10", "x"]]), rt_para(rt_text("After"))], ","))
+    // a covers two columns and b two rows; the last row's 100 columns are only what they reach over.
+    let merged = "<table><tr><td colspan=2>a</td><td rowspan='2'>b</td></tr><tr><td>c</td><td>d</td></tr><tr><td>e</td><td>f</td><td>g</td></tr><tr><td colspan=100>h</td></tr></table>"
+    assert html_to_rich(merged, all_features()) == rt_doc(rt_table([["a", "", "b"], ["c", "d", ""], ["e", "f", "g"], ["h", "", ""]]))
+    // A cell reaching down at the start and in the middle moves what follows to the right.
+    assert html_to_rich("<table><tr><td rowspan=2>a<td>b<td rowspan=3>c<td>d<tr><td>e<td>f<tr><td>g<td>h<td>i</table>", all_features())
+        == rt_doc(rt_table([["a", "b", "c", "d"], ["", "e", "", "f"], ["g", "h", "", "i"]]))
+    // Formats left open end with their cell. A heading and an inner table are words, a list stays a list.
+    let bold = "{\"type\":\"bold\"}"
+    assert html_to_rich("<table><tr><td><b>x</td><td><h2>y</h2><ul><li>z</ul></td><td><table><tr><td>in<td>side</table></td></tr></table>w", all_features())
+        == rt_doc("${rt_cell("table", rt_cell("tableRow", std.text.join([rt_cell("tableCell", rt_para(rt_marked("x", bold))),
+            rt_cell("tableCell", "${rt_para(rt_text("y"))},{\"type\":\"bulletList\",\"content\":[{\"type\":\"listItem\",\"content\":[${rt_para(rt_text("z"))}]}]}"),
+            rt_cell("tableCell", rt_para(rt_text("in side")))], ",")))},${rt_para(rt_text("w"))}")
+    // Without tables, and in a list, a row is a line of words, as before tables existed.
+    assert html_to_rich("<table><tr><th>a</th><td>b</td></tr><tr><td>c</td></tr></table>", every_format()) == rt_doc("${rt_para(rt_text("a b"))},${rt_para(rt_text("c"))}")
+    assert !html_to_rich("<ul><li><table><tr><td>a<td>b</table></li></ul>", all_features()).contains("table")
+    assert html_to_rich("<table><tr><td> </td></tr></table>", all_features()) == ""
+}
+
+test "what the kit writes for a table comes back as it was, empty cells too" {
+    let doc = rt_doc(std.text.join([rt_table([["#a", "#"], ["", "d"], ["e", ""]]), rt_table([["#x", "y"], ["#", "z"]]), rt_para(rt_text("end"))], ","))
+    assert rich_problem(doc, all_features()) is .None
+    assert html_to_rich(kit.rich_text_html(doc, "").into_str(), all_features()) == doc
+}
+
+test "a table too large to edit becomes paragraphs, and a short text never grows into a huge one" {
+    let wide = "<table><tr>${repeated("<td>x", 5 * 51)}</table>"
+    let got = html_to_rich(wide, all_features())
+    assert !got.contains("table") && std.text.split(got, "paragraph").len() == 52
+    assert html_to_rich("<table><tr>${repeated("<td>x", 5 * 50)}</table>", all_features()).contains("table")
+    provide { std.sys.Host } {
+        let spread = "<table><tr>${repeated("<td>x", 5 * 50)}${repeated("<tr><td>x", 320 * 1024)}</table>"
+        for html in [spread, repeated("<td colspan=50 rowspan=99999>x<tr>", 320 * 1024), "<table>${repeated("<td colspan=50 rowspan=99999>x<tr>", 320 * 1024)}", repeated("<table><tr><td>x", 320 * 1024),
+            repeated("<table><tr><td colspan=50>x</table>", 320 * 1024), "<table>${repeated("<a href=/x><td>", 320 * 1024)}"] {
+            let at = std.sys.Clock.now()
+            let out = html_to_rich(html, all_features())
+            let ms = (std.sys.Clock.now() - at) / 1_000_000
+            assert ms < 1500 && out.len() < 6 * 1024 * 1024
+        }
+        for piece in ["|a|b|\n|-|-|\n", "|", "|-", "|\n"] {
+            let at = std.sys.Clock.now()
+            let out = markdown_to_rich("|a|\n|-|\n${repeated(piece, 320 * 1024)}", all_features())
+            let ms = (std.sys.Clock.now() - at) / 1_000_000
+            assert ms < 1500 && out.len() < 12 * 1024 * 1024
+        }
+    }
+}
+
+test "a table sent as a document must be one that editors can change and both kits can show" {
+    let cell = rt_cell("tableCell", rt_para(rt_text("a")))
+    let good = rt_cell("table", rt_cell("tableRow", "$cell,$cell"))
+    // Tiptap writes these attributes on every cell.
+    let tiptap = good.replace("\"tableCell\"", "\"tableCell\",\"attrs\":{\"colspan\":1,\"rowspan\":1,\"colwidth\":null}")
+    assert rich_problem(rt_doc(good), all_features()) is .None && rich_problem(rt_doc(tiptap), all_features()) is .None
+    assert rich_problem(rt_doc(good), every_format()) == .Some("does not allow tables")
+    let bad: Vec<(str, str)> = [
+        (tiptap.replace("\"colspan\":1", "\"colspan\":2"), "merged cells"),
+        (rt_cell("table", "${rt_cell("tableRow", "$cell,$cell")},${rt_cell("tableRow", cell)}"), "do not all have 2 cells"),
+        ("{\"type\":\"table\"}", "without cells"),
+        (rt_cell("table", rt_cell("tableRow", rt_cell("tableCell", good))), "a table where it cannot be"),
+        (rt_cell("blockquote", good), "a table where it cannot be"),
+        (cell.clone(), "a tableCell where it cannot be"),
+        (rt_cell("table", rt_para(rt_text("a"))), "a paragraph where it cannot be"),
+        (rt_cell("table", rt_cell("tableRow", rt_cell("tableCell", rt_text("a")))), "a text where it cannot be"),
+        (rt_cell("table", rt_cell("tableRow", std.text.join([cell.clone() for _ in 0..51], ","))), "more than 50 columns"),
+    ]
+    for b in bad {
+        let why = rich_problem(rt_doc(b.0), all_features()) ?? ""
+        assert why.contains(b.1)
+    }
 }

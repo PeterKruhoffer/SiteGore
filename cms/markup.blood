@@ -8,14 +8,25 @@
 /// which is what the kits write.
 namespace sitegore
 
-/// Everything a rich-text field may hold, named as BaddieCore names them.
-pub const RICH_FEATURES: [str; 9] = ["bold", "italic", "underline", "strike", "heading", "bullet_list", "ordered_list", "blockquote", "link"]
+/// Everything a rich-text field may hold, named as BaddieCore names them. BaddieCore has no `table`,
+/// and a field holds tables only when its definition says so; see [[every_format]].
+pub const RICH_FEATURES: [str; 10] = ["bold", "italic", "underline", "strike", "heading", "bullet_list", "ordered_list", "blockquote", "link", "table"]
+
+/// The most columns of a table. A wider one that comes in as Markdown or HTML becomes paragraphs.
+pub const MAX_TABLE_COLUMNS: u64 = 50
+/// The most cells that the tables of one Markdown or HTML text may have, counting the empty ones that
+/// make rows equally long, so that a short text never grows into a huge document.
+priv const MAX_TABLE_CELLS: u64 = 10_000
 
 /// Text with the same formatting, or the icon with the ID `icon`. A `\n` in `text` is a line break.
 priv struct Run { text: str, marks: Vec<str>, href: str, icon: str = "" }
 
-/// A paragraph, `h2`, `h3`, `quote`, `bullet` or `ordered` (one list item).
-priv struct Block { kind: str, runs: Vec<Run> }
+/// A paragraph, `h2`, `h3`, `quote`, `bullet` or `ordered` (one list item), or a `table`, which has
+/// `rows` instead of `runs`.
+priv struct Block { kind: str, runs: Vec<Run>, rows: Vec<Vec<Cell>> = [] }
+
+/// A cell of a table. An empty one has no blocks.
+priv struct Cell { header: bool = false, blocks: Vec<Block> = [] }
 
 // Markdown
 
@@ -28,7 +39,13 @@ pub fn markdown_to_rich(md: str, features: Vec<str>, icons: Vec<str> = []) -> st
     let code = ""
     let fenced = false
     let broke = false
-    for raw in clean_text(md).lines() {
+    let lines: Vec<str> = [l.clone() for l in clean_text(md).lines()]
+    let tables = features.contains("table")
+    let cells: u64 = 0
+    let next_line: u64 = 0
+    while next_line < lines.len() {
+        let raw: view str = lines[next_line]
+        next_line += 1
         let line = raw.trim()
         if line.starts_with("```") || line.starts_with("~~~") {
             if fenced {
@@ -49,6 +66,18 @@ pub fn markdown_to_rich(md: str, features: Vec<str>, icons: Vec<str> = []) -> st
         if line.len() == 0 {
             md_flush(mut blocks, mut pending, kind, icons)
             kind = "paragraph"
+            continue
+        }
+        if tables && next_line < lines.len() && is_table_row(line) && is_table_rule(lines[next_line].trim(), line) {
+            md_flush(mut blocks, mut pending, kind, icons)
+            kind = "paragraph"
+            let rows: Vec<Vec<Cell>> = [md_row(line, true, icons)]
+            next_line += 1
+            while next_line < lines.len() && is_table_row(lines[next_line].trim()) {
+                rows.push(md_row(lines[next_line].trim(), false, icons))
+                next_line += 1
+            }
+            push_table(mut blocks, rows, mut cells)
             continue
         }
         if is_rule(line) {
@@ -105,6 +134,71 @@ pub fn markdown_to_rich(md: str, features: Vec<str>, icons: Vec<str> = []) -> st
 priv fn md_flush(mut blocks: Vec<Block>, mut pending: str, kind: str, icons: Vec<str>) {
     if pending.trim().len() > 0 { blocks.push(Block { kind: kind.clone(), runs: md_runs(pending, icons) }) }
     pending = ""
+}
+
+// Tables, as GitHub writes them: a header row, a rule such as |---|:-:|, and rows until a line that is none.
+
+priv fn is_table_row(line: str) -> bool {
+    if line.starts_with("|") { return true }
+    for start in [">", "#", "- ", "* ", "+ ", "```", "~~~"] { if line.starts_with(start) { return false } }
+    line.contains("|")
+}
+
+/// Whether `line` is the rule under the header row `header`, with as many cells. Alignment is not kept.
+priv fn is_table_rule(line: str, header: str) -> bool {
+    if !line.contains("|") || !line.contains("-") { return false }
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b != '|' && b != '-' && b != ':' && b != ' ' { return false }
+    }
+    let parts = md_cells(line)
+    parts.len() == md_cells(header).len() && parts.all({ p => p.contains("-") && !p.contains(" ") })
+}
+
+/// The text of each cell of a row, split at every | that has no backslash before it.
+priv fn md_cells(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = if line.starts_with("|") { 1 } else { 0 }
+    for i in from..line.len() {
+        if line.byte(i) != '|' || (i > 0 && line.byte(i - 1) == '\\') { continue }
+        out.push(line[from..i].trim().replace("\\|", "|"))
+        from = i + 1
+    }
+    if from < line.len() { out.push(line[from..].trim().replace("\\|", "|")) }
+    out
+}
+
+priv fn md_row(line: str, header: bool, icons: Vec<str>) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for text in md_cells(line) {
+        let blocks: Vec<Block> = []
+        // The only way to write a line break inside a cell.
+        let pending = text.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+        md_flush(mut blocks, mut pending, "paragraph", icons)
+        out.push(Cell { header, blocks })
+    }
+    out
+}
+
+/// Adds a table with rows of equal length, or, when it is too large to be one, its text. `cells`
+/// counts those of the text's tables so far. A table without content is left out.
+priv fn push_table(mut blocks: Vec<Block>, rows: Vec<Vec<Cell>>, mut cells: u64) {
+    if !rows.any({ row => row.any({ c => c.blocks.len() > 0 }) }) { return }
+    let width: u64 = 0
+    for row in rows { width = std.num.max(width, row.len()) }
+    cells += width * rows.len()
+    if width > MAX_TABLE_COLUMNS || cells > MAX_TABLE_CELLS {
+        for row in rows { for cell in row { for b in cell.blocks { blocks.push(b.clone()) } } }
+        return
+    }
+    let table: Vec<Vec<Cell>> = []
+    for row in rows {
+        let whole = row.clone()
+        let header = row.len() > 0 && row.all({ c => c.header })
+        while whole.len() < width { whole.push(Cell { header }) }
+        table.push(whole)
+    }
+    blocks.push(Block { kind: "table", runs: [], rows: table })
 }
 
 /// A heading's text without its closing #s, which count only after a space: `# C#` is "C#".
@@ -298,6 +392,35 @@ priv struct Reader {
     quotes_ok: bool,
     /// The next `>` at or after where the reader is, or the end.
     next_gt: u64,
+    /// The table being read. The field takes tables when `on` is set.
+    table: Table,
+}
+
+/// A table while it is read. Merged cells come apart: the first keeps the text, the rest are empty.
+priv struct Table {
+    on: bool,
+    /// How many tables are open; the text of one inside another goes into the outer one's cell.
+    depth: u64 = 0,
+    rows: Vec<Vec<Cell>> = [],
+    row: Vec<Cell> = [],
+    /// The open cell, and what it holds so far.
+    in_cell: bool = false,
+    cell: Cell = Cell {},
+    /// How many columns and rows the open cell covers.
+    across: u64 = 1,
+    down: u64 = 1,
+    in_row: bool = false,
+    in_head: bool = false,
+    /// For each column, how many more rows a cell above reaches into.
+    reach: Vec<u64> = [],
+    /// How many columns hold cells of their own; what merged cells add after them is dropped.
+    width: u64 = 0,
+    /// How many empty cells merged ones left, in all tables; and all cells of the tables so far.
+    empty: u64 = 0,
+    cells: u64 = 0,
+    /// The formats and link that were open around the table, which each cell starts with.
+    counts: Vec<u64> = [],
+    href: str = "",
 }
 
 priv const MARK_ORDER: [str; 4] = ["bold", "italic", "underline", "strike"]
@@ -314,7 +437,7 @@ pub fn html_to_rich(html: str, features: Vec<str>, icons: Vec<str> = []) -> str 
     let src = clean_text(html)
     let lower = ascii_lower(src)
     let r = Reader { blocks: [], runs: [], kind: "paragraph", lists: [], items: 0, quotes: 0, pre: 0, counts: [0, 0, 0, 0], hrefs: [], icons: icons.clone(),
-        quote_fresh: false, quotes_ok: true, next_gt: 0 }
+        quote_fresh: false, quotes_ok: true, next_gt: 0, table: Table { on: features.contains("table") } }
     let from: u64 = 0
     let i: u64 = 0
     while i < src.len() {
@@ -355,6 +478,7 @@ pub fn html_to_rich(html: str, features: Vec<str>, icons: Vec<str> = []) -> str 
     }
     r.text(src[from..].clone())
     r.flush()
+    r.end_table()
     rich_doc(r.blocks, features)
 }
 
@@ -405,9 +529,127 @@ priv fn Reader.flush(mut r: Reader) {
         // The first paragraph in a quote opens it; the ones after continue it.
         let kind = if r.kind == "quote" && !r.quote_fresh { "quote+" } else { r.kind.clone() }
         if r.kind == "quote" { r.quote_fresh = false }
-        r.blocks.push(Block { kind, runs: r.runs.clone() })
+        let block = Block { kind, runs: r.runs.clone() }
+        if r.table.in_cell { r.table.cell.blocks.push(block) } else { r.blocks.push(block) }
     }
     r.runs = []
+}
+
+/// Reads a tag of a table, and says whether it was one. Inside a list or a quote, or in another
+/// table's cell, a table is no more than its text.
+priv fn Reader.table_tag(mut r: Reader, name: str, closing: bool, attrs: str) -> bool {
+    if !r.table.on { return false }
+    if name == "table" {
+        if closing {
+            if r.table.depth == 0 { return false }
+            if r.table.depth == 1 { r.end_table() } else {
+                r.table.depth -= 1
+                r.flush()
+            }
+            return true
+        }
+        if r.table.depth == 0 {
+            if r.items > 0 || r.quotes > 0 { return false }
+            r.table.counts = r.counts.clone()
+            r.table.href = top(r.hrefs, "")
+        }
+        r.flush()
+        r.table.depth += 1
+        return true
+    }
+    if r.table.depth != 1 { return false }
+    if name == "td" || name == "th" {
+        r.end_cell()
+        if !closing { r.start_cell(name == "th", attrs) }
+        return true
+    }
+    if name == "tr" || name == "thead" || name == "tbody" || name == "tfoot" {
+        r.end_row()
+        if name == "tr" { r.table.in_row = !closing } else { r.table.in_head = name == "thead" && !closing }
+        return true
+    }
+    // Its words become a paragraph above the table.
+    if name == "caption" { r.flush() }
+    name == "caption"
+}
+
+priv fn Reader.start_cell(mut r: Reader, header: bool, attrs: str) {
+    r.table.in_row = true
+    r.pass_reached(false)
+    // Header cells are a row at the top or a column at the start; elsewhere they are plain cells.
+    let edge = r.table.rows.len() == 0 || r.table.row.len() == 0
+    r.table.cell = Cell { header: edge && (header || r.table.in_head) }
+    r.table.across = std.num.min(span_of(attrs, "colspan"), MAX_TABLE_COLUMNS + 1)
+    r.table.down = span_of(attrs, "rowspan")
+    r.table.in_cell = true
+    r.pre = 0
+    r.counts = r.table.counts.clone()
+    r.hrefs = [r.table.href.clone()]
+    r.kind = "paragraph"
+}
+
+priv fn Reader.end_cell(mut r: Reader) {
+    r.flush()
+    if !r.table.in_cell { return }
+    r.table.in_cell = false
+    r.lists = []
+    r.items = 0
+    r.quotes = 0
+    let at = r.table.row.len()
+    let header = r.table.cell.header && r.table.rows.len() == 0
+    r.table.row.push(r.table.cell.clone())
+    r.table.width = std.num.max(r.table.width, at + 1)
+    // A row this long makes no table, and enough empty cells are enough.
+    if at >= MAX_TABLE_COLUMNS || r.table.empty > MAX_TABLE_CELLS { return }
+    for n in 0..r.table.across {
+        if n > 0 {
+            r.table.row.push(Cell { header })
+            r.table.empty += 1
+        }
+        while r.table.reach.len() <= at + n { r.table.reach.push(0) }
+        r.table.reach[at + n] = r.table.down - 1
+    }
+}
+
+/// Puts empty cells where cells of the rows above reach: up to the next free column, or, at the
+/// end of a row, all that are left.
+priv fn Reader.pass_reached(mut r: Reader, all: bool) {
+    let last = r.table.reach.len()
+    if all { while last > 0 && r.table.reach[last - 1] == 0 { last -= 1 } }
+    while r.table.row.len() < last && r.table.empty <= MAX_TABLE_CELLS {
+        let at = r.table.row.len()
+        if r.table.reach[at] > 0 { r.table.reach[at] -= 1 } else if !all { return }
+        r.table.row.push(Cell {})
+        r.table.empty += 1
+    }
+}
+
+priv fn Reader.end_row(mut r: Reader) {
+    r.end_cell()
+    if !r.table.in_row { return }
+    r.table.in_row = false
+    r.pass_reached(true)
+    if r.table.row.len() > 0 { r.table.rows.push(r.table.row.clone()) }
+    r.table.row = []
+}
+
+priv fn Reader.end_table(mut r: Reader) {
+    if r.table.depth == 0 { return }
+    r.end_row()
+    let rows: Vec<Vec<Cell>> = []
+    for row in r.table.rows { rows.push([row[i].clone() for i in 0..std.num.min(row.len(), r.table.width)]) }
+    push_table(mut r.blocks, rows, mut r.table.cells)
+    r.counts = r.table.counts.clone()
+    r.hrefs = if r.table.href.len() > 0 { [r.table.href.clone()] } else { [] }
+    r.pre = 0
+    r.kind = "paragraph"
+    r.table = Table { on: true, empty: r.table.empty, cells: r.table.cells }
+}
+
+/// How many columns or rows a cell covers.
+priv fn span_of(attrs: str, name: str) -> u64 {
+    let n = std.num.parse_u64(attr_value(attrs, name).trim()) ?? 1
+    std.num.max(1, std.num.min(n, 100_000))
 }
 
 priv fn Reader.text(mut r: Reader, raw: str) {
@@ -461,6 +703,7 @@ priv fn Reader.tag(mut r: Reader, name: str, closing: bool, attrs: str) {
         if r.icons.contains(id) { r.runs.push(Run { text: "", marks: r.marks(), href: top(r.hrefs, ""), icon: id }) }
         return
     }
+    if r.table_tag(name, closing, attrs) { return }
     if name == "td" || name == "th" {
         r.text(" ")
         return
@@ -593,10 +836,37 @@ priv fn clean_text(s: str) -> str {
 /// `blocks` as a rich-text document, with formats outside `features` taken off: a heading becomes
 /// a paragraph, a list item a paragraph, a link its text.
 priv fn rich_doc(blocks: Vec<Block>, features: Vec<str>) -> str {
+    let nodes = rich_nodes(blocks, features)
+    if nodes.len() == 0 { return "" }
+    "{\"type\":\"doc\",\"content\":[${std.text.join(nodes, ",")}]}"
+}
+
+/// A table as JSON. Its cells hold paragraphs and lists.
+priv fn table_json(rows: Vec<Vec<Cell>>, features: Vec<str>) -> str {
+    let inside = [f.clone() for f in features if f != "heading" && f != "blockquote" && f != "table"]
+    let out: Vec<str> = []
+    for row in rows {
+        let cells: Vec<str> = []
+        for cell in row {
+            let nodes = rich_nodes(cell.blocks, inside)
+            if nodes.len() == 0 { nodes.push("{\"type\":\"paragraph\"}") }
+            cells.push("{\"type\":\"${if cell.header { "tableHeader" } else { "tableCell" }}\",\"content\":[${std.text.join(nodes, ",")}]}")
+        }
+        out.push("{\"type\":\"tableRow\",\"content\":[${std.text.join(cells, ",")}]}")
+    }
+    "{\"type\":\"table\",\"content\":[${std.text.join(out, ",")}]}"
+}
+
+priv fn rich_nodes(blocks: Vec<Block>, features: Vec<str>) -> Vec<str> {
     let nodes: Vec<str> = []
     let i: u64 = 0
     while i < blocks.len() {
         let kind = blocks[i].kind.clone()
+        if kind == "table" {
+            nodes.push(table_json(blocks[i].rows, features))
+            i += 1
+            continue
+        }
         let wrap = if kind == "bullet" && features.contains("bullet_list") { "bulletList" }
             else if kind == "ordered" && features.contains("ordered_list") { "orderedList" }
             else if (kind == "quote" || kind == "quote+") && features.contains("blockquote") { "blockquote" } else { "" }
@@ -622,8 +892,7 @@ priv fn rich_doc(blocks: Vec<Block>, features: Vec<str>) -> str {
         }
         i += 1
     }
-    if nodes.len() == 0 { return "" }
-    "{\"type\":\"doc\",\"content\":[${std.text.join(nodes, ",")}]}"
+    nodes
 }
 
 priv fn paragraph(runs: Vec<Run>, features: Vec<str>) -> str {

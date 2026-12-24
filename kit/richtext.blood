@@ -17,6 +17,10 @@ pub struct RichIcon {
 /// How an icon sits in a line, whatever the site's own styles say about pictures.
 pub const ICON_STYLE: str = "display:inline;width:1em;height:1em;object-fit:contain;vertical-align:-.15em"
 
+/// How a table sits on a page: one wider than its column scrolls by itself, so that a phone never
+/// scrolls the whole page sideways.
+pub const TABLE_STYLE: str = "overflow-x:auto"
+
 /// `value` as HTML with all text escaped. Links and icons under `/media/` get `cms_url` in front,
 /// because the CMS serves those files. `icons` are the field's, from its definition; an icon not
 /// among them is left out. A value that is not a rich-text document shows as plain paragraphs.
@@ -43,8 +47,13 @@ pub fn rich_text_plain(value: str, name_icons: bool = false) -> str {
     out.trim()
 }
 
-/// Whether `value` shows nothing: neither words nor an icon.
-pub fn rich_text_is_empty(value: str) -> bool { rich_text_plain(value, true).trim().len() == 0 }
+/// Whether `value` shows nothing: no words, icon or table.
+pub fn rich_text_is_empty(value: str) -> bool {
+    if rich_text_plain(value, true).trim().len() > 0 { return false }
+    if !value.starts_with("{") { return true }
+    let doc = std.json.Value.parse(value) ?? std.json.Value.Null
+    !children_of(doc).any({ n => type_of(n) == "table" })
+}
 
 /// A link target that is safe to put in `href`: a site path, an anchor, or an http(s) or mail address.
 pub fn is_safe_url(url: str) -> bool {
@@ -70,6 +79,43 @@ pub fn type_of(node: std.json.Value) -> view str {
     ""
 }
 
+/// The nodes inside `node`, none for a text.
+pub fn children_of(node: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if node.get_view("content") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(child) { out.push(child.to_owned()) } }
+    }
+    out
+}
+
+/// A table in a box that scrolls. A header cell says what it heads, for screen readers: its column
+/// in a first row of only header cells, its row anywhere else.
+priv fn push_table(mut out: http.HtmlBuf, table: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
+    // The tab stop lets a keyboard scroll the box in browsers that give it none.
+    out.open("div", [("data-site-table", ""), ("tabindex", "0"), ("style", TABLE_STYLE)])
+    out.open("table", [])
+    out.open("tbody", [])
+    let rows = children_of(table)
+    for r in 0..rows.len() {
+        if type_of(rows[r]) != "tableRow" { continue }
+        let cells = children_of(rows[r])
+        let heads_columns = r == 0 && cells.all({ c => type_of(c) == "tableHeader" })
+        out.open("tr", [])
+        for cell in cells {
+            let kind = type_of(cell)
+            if kind != "tableHeader" && kind != "tableCell" { continue }
+            let tag = if kind == "tableHeader" { "th" } else { "td" }
+            if kind == "tableHeader" { out.open("th", [("scope", if heads_columns { "col" } else { "row" })]) } else { out.open("td", []) }
+            push_children(mut out, cell, cms_url, icons, depth + 2)
+            out.close(tag)
+        }
+        out.close("tr")
+    }
+    out.close("tbody")
+    out.close("table")
+    out.close("div")
+}
+
 priv fn push_children(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
     if depth > MAX_RICH_DEPTH { return }
     if node.get_view("content") is .Some(children) {
@@ -87,6 +133,10 @@ priv fn push_node(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, ico
     }
     if kind == "hardBreak" {
         out.raw("<br>")
+        return
+    }
+    if kind == "table" {
+        push_table(mut out, node, cms_url, icons, depth)
         return
     }
     let tag = if kind == "paragraph" { "p" }

@@ -35,6 +35,21 @@ test("hostile links and HTML stay harmless", () => {
   assert.ok(richTextHtml(deep).length < 1000);
 });
 
+// The same table as in kit/richtext_tests.blood.
+test("a table scrolls in a box of its own, and its header cells say what they head", () => {
+  const cell = (type, ...content) => ({ type, content: [p(...content)] });
+  const row = (...content) => ({ type: "tableRow", content });
+  const value = doc(
+    { type: "table", content: [row(cell("tableHeader", text("A")), cell("tableHeader")), row(cell("tableHeader", text("B")), cell("tableCell", text("1 < 2"))), p()] },
+    row(cell("tableCell", text("stray"))),
+  );
+  const box = '<div data-site-table="" tabindex="0" style="overflow-x:auto"><table><tbody>';
+  assert.equal(richTextHtml(value), `${box}<tr><th scope="col"><p>A</p></th><th scope="col"><p></p></th></tr><tr><th scope="row"><p>B</p></th><td><p>1 &lt; 2</p></td></tr></tbody></table></div>`);
+  assert.equal(richTextHtml(doc({ type: "table", content: [row(cell("tableHeader", text("B")), cell("tableCell"))] })),
+    `${box}<tr><th scope="row"><p>B</p></th><td><p></p></td></tr></tbody></table></div>`);
+  assert.equal(richTextHtml(doc({ type: "table", content: "x" }, { type: "table", content: [null, { type: "tableRow" }] })), `${box}</tbody></table></div>${box}<tr></tr></tbody></table></div>`);
+});
+
 const icon = (id, ...marks) => ({ type: "icon", attrs: { id }, marks });
 
 test("icons come from the field's definition, wherever the field is", () => {
