@@ -1,0 +1,128 @@
+/// Smaller versions of images: what is made, served and removed.
+namespace sitegore
+
+/// A picture whose left half is red and right half blue.
+fn two_halves(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for _ in 0..h { for x in 0..w { pixels.push_bytes(if x < w / 2 { b"\xe0\x10\x10\xff" } else { b"\x10\x10\xe0\xff" }) } }
+    image.Image { w, h, pixels }
+}
+
+/// `jpeg` with EXIF data that says it is shown turned.
+fn turned(jpeg: Vec<u8>, orientation: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(jpeg[..2])
+    out.push_bytes(b"\xff\xe1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0")
+    out.push_byte(orientation)
+    out.push_bytes(b"\0\0\0\0\0\0")
+    out.push_bytes(jpeg[2..])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Whether the pixel at (x, y) is more red than blue.
+fn is_red(p: image.Image, x: u64, y: u64) -> bool { let at = (y * p.w.to_u64() + x) * 4; p.pixels[at] > p.pixels[at + 2] }
+
+test "smaller versions are as wide as they say and the right way up" {
+    let jpeg = image.jpeg_encode(two_halves(1000, 600), 95)?
+    let plain = measure(jpeg, "image/jpeg")
+    assert plain.width == 1000 && plain.height == 600
+    assert [s.width for s in plain.sizes] == [480, 960]
+    let small = image.decode(plain.sizes[0].bytes, image.Caps.default())?
+    assert small.w == 480 && small.h == 288 && is_red(small, 10, 144) && !is_red(small, 470, 144)
+
+    // Orientation 6 is shown a quarter turn clockwise: what was left is on top. 8 is the other way.
+    for (orientation, red_on_top) in [(6u8, true), (8u8, false)] {
+        let m = measure(turned(jpeg, orientation), "image/jpeg")
+        assert m.width == 600 && m.height == 1000 && m.sizes.len() == 1
+        let shown = image.decode(m.sizes[0].bytes, image.Caps.default())?
+        assert shown.w == 480 && shown.h == 800
+        assert is_red(shown, 240, 20) == red_on_top && is_red(shown, 240, 780) != red_on_top
+    }
+}
+
+test "a damaged file, a small one and an animation get no smaller versions" {
+    let jpeg = image.jpeg_encode(two_halves(1000, 600), 95)?
+    let cut = measure(jpeg[..jpeg.len() / 2], "image/jpeg")
+    assert cut.sizes.len() == 0
+    assert measure(image.png_encode(two_halves(300, 300))?, "image/png").sizes.len() == 0
+    let gif = measure(image.gif_encode(two_halves(1000, 600))?, "image/gif")
+    assert gif.width == 1000 && gif.height == 600 && gif.sizes.len() == 0
+    assert measure(b"", "image/webp").width == 0
+}
+
+/// The file a browser gets for `w`, and how long it may keep it.
+fn served(id: str, w: str) -> (u64, str) needs { sql.Db, Files } fails { sql.Error, Fault } {
+    let res = serve_media(id, w)?
+    let width: u64 = match image.probe(res.body.as_bytes(), image.Caps.default()) { .Some(h) => h.w.to_u64(), .None => 0 }
+    (width, res.header("Cache-Control") ?? "")
+}
+
+test "a picture is served whole until its sizes are ready, and pages published before then name them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sitegore-sizes")?
+        defer dir.close() ?? ()
+        let folder = "${dir.path()}/media"
+        std.sys.Fs.make_dir_all(folder)?
+        let pool = scratch_pool()?
+        defer pool.close()
+        for stored in [false, true] {
+            provide { sql.pg.Pooled(pool), http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let schema = fresh_schema()?
+                defer drop_schema(schema)
+                provide { std.sys.Clock.Test } {
+                    start_clock()
+                    seed()?
+                    if stored { provide { FilesInStore(.Folder { path: folder.clone() }) } { check_sizes()? } } else { provide { FilesInDb } { check_sizes()? } }
+                }
+            }
+        }
+        // Nothing of the deleted picture stays behind.
+        assert std.sys.Fs.list(folder)?.len() == 0
+    }
+}
+
+fn check_sizes() needs { sql.Db, Files, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault, image.Error } {
+    let m = add_media(boss(), "wide.jpg", image.jpeg_encode(two_halves(1700, 100), 95)?)?
+    let p = page_at("P", "/p")?
+    p.components = [Component { id: "c", type_id: "hero", slot: "main", fields: values([("title", "T"), ("image", m.id.clone())]) }]
+    let saved = save_page(boss(), move p)?
+    publish_page(boss(), saved.id, saved.revision, .None, .None)?
+
+    assert served(m.id, "480")? == (1700, "public, max-age=60")
+    assert make_sizes()?
+    assert !make_sizes()?
+    let forever = "public, max-age=31536000, immutable"
+    for (w, width) in [("480", 480u64), ("481", 960), ("1600", 1600), ("1601", 1700), ("", 1700), ("x", 1700)] { assert served(m.id, w)? == (width, forever.clone()) }
+
+    let .Some(content) = live_content("/p")? else { assert false; return }
+    assert content.media[0].width == .Some(1700) && content.media[0].height == .Some(100) && content.media[0].widths == [480, 960, 1600]
+
+    unpublish_page(boss(), saved.id, "")?
+    let _ = sql"DELETE FROM pages".exec()?
+    delete_media(boss(), m.id)?
+    forget_file(m.id)?
+    assert sql"SELECT count(*) FROM media_sizes".scalar<i64>()? == 0
+    assert served(m.id, "480")?.0 == 0
+}
+
+test "a picture that ends the process each time is left alone after three tries" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let m = add_media(boss(), "a.jpg", image.jpeg_encode(two_halves(500, 100), 95)?)?
+            // As a process that was taking it and stopped leaves it: taken, until its time is up.
+            let _ = sql"UPDATE media SET measure_tries = 1, measure_at = ${now() + 100}".exec()?
+            assert !make_sizes()?
+            let _ = sql"UPDATE media SET measure_tries = 2, measure_at = ${now() - 1}".exec()?
+            assert make_sizes()?
+            let _ = sql"UPDATE media SET measure_tries = 3, measure_at = ${now() - 1}".exec()?
+            assert !make_sizes()?
+            // Nobody waits for it any more, so browsers may keep the original.
+            assert serve_media(m.id, "480")?.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        }
+    }
+}

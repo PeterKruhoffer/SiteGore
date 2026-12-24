@@ -49,6 +49,8 @@ Only worker 0 publishes and unpublishes on schedule and sends webhooks, so they 
 
 Each worker answers reads on one thread. Saves and every other change, sign-ins, and media uploads and downloads run on three more, so that a change waiting for another one, or a 10 MB file, does not hold up people reading. Changes happen one at a time across the CMS; one that has waited 15 seconds for its turn gives up and asks the person to try again. These threads share the worker's 4 database connections. Handing requests to them uses Blood's slightly slower server loop, which costs about 2% of cached read throughput at 4 workers.
 
+One more worker, numbered after the others, answers no requests. It reads each uploaded image and makes its smaller versions, one image at a time, and rests twice as long as each took, so the first start after an update can go through a large library without slowing the site. A 24-megapixel photo takes about half a second of work. The worker's memory grows to about 70 MB for such a photo, and to at most about 200 MB for the largest images it accepts; larger ones keep only the original. An image that stops the worker is left as it is after three tries. Until a version exists, requests for it get the original.
+
 More workers than CPU cores gain nothing. Set `SITEGORE_WORKERS=1` on a machine with one core.
 
 ### Media storage
@@ -89,9 +91,9 @@ This has been tested against Azurite, Microsoft's emulator, but not yet with a r
 | `AWS_ENDPOINT` | For stores other than AWS, such as `https://<account>.r2.cloudflarestorage.com`. Unset: AWS. |
 | `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` | `true` when the endpoint already names the bucket, as Railway's does. Otherwise requests name the bucket in the path. |
 
-**Moving existing files out of PostgreSQL.** Set the variables and restart. Worker 0 then moves the files still in PostgreSQL into the store, 20 every 5 seconds, and logs `SiteGore moved 20 files from PostgreSQL into the media folder /app/media; 180 to go`. It reads each file back from the store and deletes it from PostgreSQL only when the bytes match, so a wrong endpoint or a full disk loses nothing; such a file stays and is tried again. Files not moved yet are served from PostgreSQL meanwhile.
+**Moving existing files out of PostgreSQL.** Set the variables and restart. Worker 0 then moves the files still in PostgreSQL into the store, 20 every 5 seconds, and logs `SiteGore moved 20 files from PostgreSQL into the media folder /app/media; 180 to go`. It reads each file back from the store and deletes it from PostgreSQL only when the bytes match, so a wrong endpoint or a full disk loses nothing; such a file stays and is tried again. Smaller versions of images made before stay in PostgreSQL. Files not moved yet are served from PostgreSQL meanwhile.
 
-**Moving between a folder, a bucket and a container.** Every store names a file by its ID, with no extension. Copy the files with the provider's own tool, such as `aws s3 sync` or `azcopy`, then change the variables and restart. The CMS does not copy these itself.
+**Moving between a folder, a bucket and a container.** Every store names a file by its ID, with no extension, and an image's smaller versions by the ID and `.w480`, `.w960`, `.w1600` or `.w2400`. A version that was not copied is answered with the original. Copy the files with the provider's own tool, such as `aws s3 sync` or `azcopy`, then change the variables and restart. The CMS does not copy these itself.
 
 **Moving back to PostgreSQL** is an export with files from the installation and an import into one without `SITEGORE_MEDIA_STORE`, from **Connected site → Export and import** or `/api/export` and `/api/import`. Exports carry the files' bytes from wherever they are.
 

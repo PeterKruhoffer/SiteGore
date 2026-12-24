@@ -1,6 +1,7 @@
 ---
 // The components in one region of the page, or of `parent`. Map each component type to your own
 // markup. The kit's components show a field and, in a preview, let editors change it on the page.
+// `sizes` on a picture lets browsers load a small file where a small one will do.
 import Component from "@sitegore/kit/astro/Component.astro";
 import Image from "@sitegore/kit/astro/Image.astro";
 import Item from "@sitegore/kit/astro/Item.astro";
@@ -20,7 +21,7 @@ const { view, region, parent } = Astro.props;
             <Text view={view} source={c} field="title" as="h1" />
             <RichText view={view} source={c} field="body" />
           </div>
-          <Image view={view} source={c} field="image" />
+          <Image view={view} source={c} field="image" sizes="(min-width: 640px) 432px, 90vw" />
         </header>
       ) : c.type_id === "text" ? (
         <section class="text">
@@ -39,7 +40,7 @@ const { view, region, parent } = Astro.props;
         </figure>
       ) : c.type_id === "figure" ? (
         <figure class="figure">
-          <Image view={view} source={c} field="image" />
+          <Image view={view} source={c} field="image" sizes="(min-width: 960px) 864px, 90vw" />
           <Text view={view} source={c} field="caption" as="figcaption" />
         </figure>
       ) : c.type_id === "stats" ? (
@@ -62,7 +63,7 @@ const { view, region, parent } = Astro.props;
           <ul>
             {view.items(c, "people").map((person) => (
               <Item item={person} as="li">
-                <Image view={view} source={person} field="portrait" width={96} height={96} />
+                <Image view={view} source={person} field="portrait" sizes="96px" width={96} height={96} />
                 <h3>{person.name}</h3>
                 <Text view={view} source={person} field="role" as="p" />
               </Item>

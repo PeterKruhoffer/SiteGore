@@ -965,13 +965,17 @@ pub fn rich_icon_ids(def: Field) -> Vec<str> { [i.id.clone() for i in rich_icons
 
 /// `values` with every rich-text value sent as `{"markdown": ...}` or `{"html": ...}` turned into
 /// a document, in groups too. Other values stay as they are, for the checks to judge.
+/// Crops of images are tidied too: see crops.blood.
 pub fn convert_markup(defs: Vec<Field>, values: std.json.Value) -> std.json.Value {
     if !values.is_object() { return values.clone() }
     let .Object { keys, values: vals } = values else { return values.clone() }
     let out = std.json.object()
     for i in 0..keys.len() {
         let value = vals[i]
-        let .Some(def) = defs.find({ d => d.name == keys[i] }) else { out.push(keys[i], value.clone()); continue }
+        let .Some(def) = defs.find({ d => d.name == keys[i] }) else {
+            if !is_idle_crop(defs, values, keys[i], value) { out.push(keys[i], tidy_crop(defs, keys[i], value)) }
+            continue
+        }
         if def.kind == .Richtext && value.is_object() {
             let md = value.get_view("markdown")
             let html = value.get_view("html")

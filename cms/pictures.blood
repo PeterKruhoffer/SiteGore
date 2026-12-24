@@ -1,0 +1,298 @@
+/// Smaller versions of the library's images, so that a phone need not load a full-size photo.
+///
+/// Reading a picture someone uploaded is slow work on untrusted bytes, and a runtime error in Blood
+/// ends its process. So one process does only this (see [[make_sizes]] and supervisor.blood), a
+/// picture at a time, and requests never wait for it: until a size is there, the original is served.
+namespace sitegore
+
+/// How wide the smaller versions are, in pixels. A picture gets those narrower than itself.
+pub const PICTURE_WIDTHS: [u32; 4] = [480, 960, 1600, 2400]
+priv const JPEG_QUALITY: u32 = 80
+/// JPEGs are read at a half, a quarter or an eighth where that is enough; the others whole, at 4 to
+/// 8 bytes a pixel, so fewer pixels keep the memory for both under about 200 MB.
+priv const MAX_JPEG_PIXELS: u64 = 50_000_000
+priv const MAX_OTHER_PIXELS: u64 = 25_000_000
+/// How often a picture is tried. One that ends the process each time is then left as it is.
+pub const PICTURE_TRIES: i64 = 3
+/// How long one server has for a picture before another may take it, in seconds.
+priv const PICTURE_LEASE: i64 = 300
+
+pub struct SmallPicture { width: u32, content_type: str, bytes: Vec<u8> }
+
+/// A picture's width and height as browsers show it, 0 when unknown, and its smaller versions.
+pub struct Measured { width: u32 = 0, height: u32 = 0, sizes: Vec<SmallPicture> = [] }
+
+/// What a file says about its picture besides the pixels.
+priv struct About {
+    /// The EXIF orientation, 1 to 8. From 5 on, the picture is shown on its side.
+    orientation: u32 = 1,
+    /// The parts that say what the colors mean, as the smaller version must repeat them.
+    colors: Vec<u8> = [],
+    animated: bool = false,
+    /// It has colors or a rotation that a smaller version would lose.
+    odd: bool = false,
+}
+
+priv fn fits_in(bytes: [u8], from: u64, count: u64) -> bool { from <= bytes.len() && count <= bytes.len() - from }
+
+priv fn u16_at(bytes: [u8], at: u64, little: bool) -> u32 {
+    if little { std.bytes.load_u16_le(bytes, at).to_u32() } else { std.bytes.load_u16_be(bytes, at).to_u32() }
+}
+
+/// The orientation in EXIF data, which starts at its byte-order mark; 1, upright, when it says none.
+priv fn exif_orientation(tiff: [u8]) -> u32 {
+    if tiff.len() < 8 { return 1 }
+    let little = tiff[0] == 'I'
+    let start = (if little { std.bytes.load_u32_le(tiff, 4) } else { std.bytes.load_u32_be(tiff, 4) }).to_u64()
+    if !fits_in(tiff, start, 2) { return 1 }
+    for i in 0..u16_at(tiff, start, little).to_u64() {
+        let at = start + 2 + i * 12
+        if !fits_in(tiff, at, 12) { return 1 }
+        if u16_at(tiff, at, little) == 0x0112 {
+            let value = u16_at(tiff, at + 8, little)
+            return if value >= 1 && value <= 8 { value } else { 1 }
+        }
+    }
+    1
+}
+
+priv fn about_jpeg(bytes: [u8]) -> About {
+    let out = About {}
+    let at: u64 = 2
+    while fits_in(bytes, at, 4) && bytes[at] == 0xff {
+        let marker = bytes[at + 1]
+        if marker == 0xff { at += 1; continue }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) { at += 2; continue }
+        // The picture itself starts.
+        if marker == 0xda || marker == 0xd9 { break }
+        let len = u16_at(bytes, at + 2, false).to_u64()
+        if len < 2 || !fits_in(bytes, at + 2, len) { break }
+        let data = bytes[at + 4..at + 2 + len]
+        if marker == 0xe1 && data.starts_with(b"Exif\0\0") { out.orientation = exif_orientation(data[6..]) }
+        if marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0") { out.colors.push_bytes(bytes[at..at + 2 + len]) }
+        at += 2 + len
+    }
+    out
+}
+
+priv fn about_png(bytes: [u8]) -> About {
+    let out = About {}
+    let gray = bytes.len() > 25 && (bytes[25] == 0 || bytes[25] == 4)
+    let at: u64 = 8
+    while fits_in(bytes, at, 12) {
+        let len = std.bytes.load_u32_be(bytes, at).to_u64()
+        if !fits_in(bytes, at, len + 12) { break }
+        let kind = bytes[at + 4..at + 8]
+        if kind == b"acTL" { out.animated = true }
+        if kind == b"eXIf" && exif_orientation(bytes[at + 8..at + 8 + len]) != 1 { out.odd = true }
+        if kind == b"iCCP" || kind == b"sRGB" || kind == b"gAMA" || kind == b"cHRM" || kind == b"cICP" { out.colors.push_bytes(bytes[at..at + len + 12]) }
+        // The smaller version is in color, which a profile for grays does not fit.
+        if kind == b"iCCP" && gray { out.odd = true }
+        at += len + 12
+    }
+    out
+}
+
+priv fn about_webp(bytes: [u8]) -> About {
+    let out = About {}
+    let at: u64 = 12
+    while fits_in(bytes, at, 8) {
+        let len = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        if !fits_in(bytes, at + 8, len) { break }
+        let kind = bytes[at..at + 4]
+        let data = bytes[at + 8..at + 8 + len]
+        if kind == b"ANIM" { out.animated = true }
+        if kind == b"ICCP" { out.odd = true }
+        if kind == b"EXIF" && exif_orientation(if data.starts_with(b"Exif\0\0") { data[6..] } else { data }) != 1 { out.odd = true }
+        at += 8 + len + len % 2
+    }
+    out
+}
+
+/// An AVIF's size: that of its largest part, turned if the file says so. Blood cannot read the
+/// picture itself, so it gets no smaller versions.
+priv fn measure_avif(bytes: [u8]) -> Measured {
+    let out = Measured {}
+    let turned = false
+    for at in 4..std.num.min<u64>(bytes.len(), 65_536) {
+        if bytes[at] != 'i' || !fits_in(bytes, at, 5) { continue }
+        if bytes[at..at + 4] == b"irot" { turned = bytes[at + 4] % 2 == 1 }
+        if bytes[at..at + 4] == b"ispe" && fits_in(bytes, at, 16) {
+            let w = std.bytes.load_u32_be(bytes, at + 8)
+            let h = std.bytes.load_u32_be(bytes, at + 12)
+            if w <= 65_536 && h <= 65_536 && w.to_u64() * h.to_u64() > out.width.to_u64() * out.height.to_u64() { out.width = w; out.height = h }
+        }
+    }
+    if turned { Measured { width: out.height, height: out.width } } else { out }
+}
+
+/// The picture as `orientation` says it is shown.
+priv fn upright(p: image.Image, orientation: u32) -> image.Image {
+    let turned = orientation >= 5
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let out_w = if turned { h } else { w }
+    let out_h = if turned { w } else { h }
+    let pixels = std.bytes.Bytes.with_capacity(p.pixels.len())
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let (from_x, from_y) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                8 => (w - 1 - y, x),
+                _ => (x, y),
+            }
+            pixels.push_u32_le(std.bytes.load_u32_le(p.pixels, (from_y * w + from_x) * 4))
+        }
+    }
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: std.bytes.Bytes.into_vec(move pixels) }
+}
+
+/// `file` with `part` put in at byte `at`.
+priv fn spliced(file: Vec<u8>, part: Vec<u8>, at: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(file.len() + part.len())
+    out.push_bytes(file[..at])
+    out.push_bytes(part)
+    out.push_bytes(file[at..])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A picture's size and smaller versions. A file that is damaged, too large, animated or of a kind
+/// Blood cannot read gets none, and is served as it is.
+pub fn measure(bytes: [u8], content_type: str) -> Measured {
+    if content_type == "image/avif" { return measure_avif(bytes) }
+    let .Some(head) = image.probe(bytes, image.Caps { max_pixels: std.u32.MAX.to_u64() }) else { return Measured {} }
+    let about = match head.format { .Jpeg => about_jpeg(bytes), .Png => about_png(bytes), .Webp => about_webp(bytes), _ => About { animated: true } }
+    let turned = about.orientation >= 5
+    let out = Measured { width: if turned { head.h } else { head.w }, height: if turned { head.w } else { head.h } }
+    let gray_profile = head.format == .Jpeg && head.channels == 1 && about.colors.len() > 0
+    if about.animated || about.odd || head.channels == 4 && head.format == .Jpeg || gray_profile { return out }
+    if head.w.to_u64() * head.h.to_u64() > (if head.format == .Jpeg { MAX_JPEG_PIXELS } else { MAX_OTHER_PIXELS }) { return out }
+    out.sizes = try { smaller(bytes, head, about, out.width, out.height)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => [] }
+    out
+}
+
+/// `width` and `height` are the picture's as it is shown.
+priv fn smaller(bytes: [u8], head: image.Header, about: About, width: u32, height: u32) -> Vec<SmallPicture> fails { image.Error } {
+    let widths = [w for w in PICTURE_WIDTHS if w < width]
+    if widths.len() == 0 { return [] }
+    let most = widths[widths.len() - 1]
+    let source = if head.format == .Jpeg {
+        let scale: u32 = 1
+        while scale < 8 && width.to_u64() * scale.to_u64() < most.to_u64() * 8 { scale *= 2 }
+        image.jpeg_decode_with(bytes, image.Caps { max_pixels: MAX_JPEG_PIXELS }, image.JpegOptions { scale })?
+    } else { image.decode(bytes, image.Caps { max_pixels: MAX_OTHER_PIXELS })? }
+    let out: Vec<SmallPicture> = []
+    for w in widths {
+        let h = std.num.max<u64>(1, (w.to_u64() * height.to_u64() + width.to_u64() / 2) / width.to_u64()).to_u32()
+        let small = if about.orientation >= 5 { image.resize(source, h, w)? } else { image.resize(source, w, h)? }
+        if about.orientation != 1 { small = upright(small, about.orientation) }
+        let as_png = head.format == .Png || head.has_alpha
+        let file = if as_png { image.png_encode(small)? } else { image.jpeg_encode_420(small, JPEG_QUALITY)? }
+        if about.colors.len() > 0 {
+            // After a PNG's header, or a JPEG's first two bytes and its JFIF part.
+            let at: u64 = if as_png { 33 } else if file[3] == 0xe0 { 4 + u16_at(file, 4, false).to_u64() } else { 2 }
+            file = spliced(file, about.colors, at)
+        }
+        // One that saves little is not worth keeping: the next larger one does as well.
+        if file.len() * 10 <= bytes.len() * 8 { out.push(SmallPicture { width: w, content_type: if as_png { "image/png" } else { "image/jpeg" }, bytes: file }) }
+    }
+    out
+}
+
+/// The store's name for the `width` version of file `id`. No file has a point in its ID.
+fn size_name(id: str, width: i64) -> str { "$id.w$width" }
+
+@derive(sql.Row)
+struct Unmeasured { id: str, content_type: str }
+
+/// Measures the newest picture that has not been, and keeps its smaller versions. Returns false when
+/// none is waiting. Each is taken for [[PICTURE_LEASE]], so that several servers never do the same one.
+pub fn make_sizes() -> bool needs { sql.Db, Files, std.sys.Clock } fails { sql.Error, Fault } {
+    let at = now()
+    let .Some(next) = sql"""
+        UPDATE media SET measure_tries = measure_tries + 1, measure_at = ${at + PICTURE_LEASE} WHERE id = (
+            SELECT id FROM media WHERE measure_at <= $at AND measure_tries < $PICTURE_TRIES AND content_type LIKE 'image/%'
+            ORDER BY created_at DESC, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, content_type
+        """.query_opt<Unmeasured>()? else { return false }
+    try { size_picture(next.id, next.content_type)? } catch {
+        Fault.Unavailable { message } => {
+            // The store's trouble, not the picture's, so it does not count as a try.
+            let _ = sql"UPDATE media SET measure_tries = measure_tries - 1, measure_at = ${at + 60} WHERE id = ${next.id}".exec()?
+            fail Fault.Unavailable { message: message.clone() }
+        }
+        _ => ?,
+    }
+    true
+}
+
+priv fn size_picture(id: str, content_type: str) needs { sql.Db, Files } fails { sql.Error, Fault } {
+    let found = measure(load_file(id)? ?? [], content_type)
+    let stored: Vec<i64> = []
+    let done = false
+    // What is in the store without a row in media_sizes would stay there for good.
+    defer { if !done { for i in 0..stored.len() { let _ = (try Files.forget(size_name(id, stored[i]))).ok() } } }
+    for s in found.sizes {
+        if Files.put(size_name(id, s.width.to_i64()), s.content_type, s.bytes)? { stored.push(s.width.to_i64()) }
+    }
+    let tx = sql.Db.begin(.Immediate)?
+    let committed = false
+    defer { if !committed { let _ = (try sql.Db.rollback(tx)).ok() } }
+    let here = provide { sql.InTx(tx) } {
+        let here = sql"UPDATE media SET width = ${found.width.to_i64()}, height = ${found.height.to_i64()}, measure_at = NULL WHERE id = $id".exec()?
+        // The file may have been deleted meanwhile.
+        if here > 0 {
+            for s in found.sizes {
+                let own: Option<Vec<u8>> = if stored.len() > 0 { .None } else { .Some(s.bytes.clone()) }
+                let _ = sql"""
+                    INSERT INTO media_sizes(media_id, width, content_type, size, bytes)
+                    VALUES($id, ${s.width.to_i64()}, ${s.content_type}, ${s.bytes.len().to_i64()}, $own)
+                    """.exec()?
+            }
+        }
+        here > 0
+    }
+    sql.Db.commit(tx)?
+    committed = true
+    done = here
+}
+
+/// Has every server forget the answers it keeps, so that they tell of new sizes.
+pub fn tell_sizes() needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE live_version SET version = version + 1".exec()? }
+
+@derive(sql.Row)
+struct SizeRow { id: str, width: i64, height: i64, widths: str }
+
+/// Gives images their size and the widths of their smaller versions, which a publication does not
+/// store: they may be made after it.
+pub fn add_sizes(mut media: Vec<Media>) needs { sql.Db } fails { sql.Error } {
+    let rows = size_rows([m.id.clone() for m in media])?
+    for m in mut media { set_sizes(mut m, rows) }
+}
+
+/// [[add_sizes]] for the images of shared items.
+pub fn add_item_sizes(mut items: Vec<PublishedItem>) needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    for item in items { for m in item.media { if !ids.contains(m.id) { ids.push(m.id.clone()) } } }
+    let rows = size_rows(ids)?
+    for i in 0..items.len() { for j in 0..items[i].media.len() { set_sizes(mut items[i].media[j], rows) } }
+}
+
+priv fn size_rows(ids: Vec<str>) -> Vec<SizeRow> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 { return [] }
+    sql"""
+        SELECT id, width, height, (SELECT coalesce(json_agg(s.width ORDER BY s.width), '[]')::text FROM media_sizes s WHERE s.media_id = m.id) AS widths
+        FROM media m WHERE width > 0 AND id IN ${sql.list(ids)}
+        """.query_as<SizeRow>()?
+}
+
+priv fn set_sizes(mut m: Media, rows: Vec<SizeRow>) {
+    let .Some(i) = rows.find_index({ r => r.id == m.id }) else { return }
+    m.width = .Some(rows[i].width)
+    m.height = .Some(rows[i].height)
+    m.widths = std.json.decode<Vec<i64>>(rows[i].widths) ?? []
+}

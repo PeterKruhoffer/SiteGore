@@ -7,7 +7,8 @@ body { margin: 0; }
 main { max-width: 960px; margin: 0 auto; padding: 24px clamp(16px, 5vw, 48px) 80px; }
 h1, h2, h3 { line-height: 1.15; margin: 0 0 0.4em; }
 h1 { font-size: clamp(2rem, 6vw, 3.2rem); }
-img { max-width: 100%; height: auto; border-radius: 12px; }
+/* A picture an editor cropped is a [data-sg-crop] in place of the img. */
+img, [data-sg-crop] { max-width: 100%; height: auto; border-radius: 12px; }
 img[data-site-icon] { border-radius: 0; }
 a { color: var(--red); }
 [data-site-table] { margin: 24px 0; }
@@ -28,7 +29,7 @@ a { color: var(--red); }
 .stats dt { font-size: 2rem; font-weight: 800; color: var(--red); }
 .stats dd { margin: 0; }
 .people ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 24px; }
-.people img { border-radius: 50%; }
+.people :is(img, [data-sg-crop]) { width: 96px; height: 96px; object-fit: cover; border-radius: 50%; display: block; }
 .people h3 { margin: 8px 0 0; }
 .people p { margin: 0; color: #0009; }
 details { border-top: 1px solid #0002; padding: 12px 0; }

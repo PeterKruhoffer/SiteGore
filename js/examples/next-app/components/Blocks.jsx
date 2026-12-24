@@ -1,5 +1,6 @@
 // Map each component type to your own markup. The kit's components show a field and, in a
-// preview, let editors change it on the page; everything else is ordinary React.
+// preview, let editors change it on the page; everything else is ordinary React. `sizes` on a picture lets
+// browsers load a small file where a small one will do.
 import { Component, Image, Item, Region, RichText, Text } from "@sitegore/kit/react";
 
 const renderers = {
@@ -10,7 +11,7 @@ const renderers = {
         <Text view={view} source={c} field="title" as="h1" />
         <RichText view={view} source={c} field="body" />
       </div>
-      <Image view={view} source={c} field="image" />
+      <Image view={view} source={c} field="image" sizes="(min-width: 640px) 432px, 90vw" />
     </header>
   ),
   text: ({ view, c }) => (
@@ -33,7 +34,7 @@ const renderers = {
   ),
   figure: ({ view, c }) => (
     <figure className="figure">
-      <Image view={view} source={c} field="image" />
+      <Image view={view} source={c} field="image" sizes="(min-width: 960px) 864px, 90vw" />
       <Text view={view} source={c} field="caption" as="figcaption" />
     </figure>
   ),
@@ -58,7 +59,7 @@ const renderers = {
       <ul>
         {view.items(c, "people").map((person) => (
           <Item key={person.id} item={person} as="li">
-            <Image view={view} source={person} field="portrait" width={96} height={96} />
+            <Image view={view} source={person} field="portrait" sizes="96px" width={96} height={96} />
             <h3>{person.name}</h3>
             <Text view={view} source={person} field="role" as="p" />
           </Item>

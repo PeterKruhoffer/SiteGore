@@ -54,11 +54,10 @@ priv fn heading(v: View, f: std.json.Value, name: str, tag: str) -> sitegore.kit
     html"<h2${v.marks.field(name)}>$t</h2>"
 }
 
-priv fn image(v: View, id: str, mark: sitegore.kit.html.Html, lazy: bool) -> sitegore.kit.html.Html {
-    let .Some(m) = v.refs().media_of(id) else { return sitegore.kit.html.none() }
-    let src = sitegore.kit.media_url(v.config.public_url, m)
-    let loading = sitegore.kit.html.when(lazy, html" loading=\"lazy\"")
-    html"<img src=\"$src\" alt=\"${m.alt}\"$loading$mark>"
+/// The picture in field `name` of `fields`, as the editor framed it; nothing when there is none.
+fn image(v: View, refs: sitegore.kit.Refs, fields: std.json.Value, name: str, o: sitegore.kit.PictureOptions) -> sitegore.kit.html.Html {
+    let .Some(m) = refs.media_of(sitegore.kit.text(fields, name)) else { return sitegore.kit.html.none() }
+    sitegore.kit.picture(v.config.public_url, m, sitegore.kit.crop_of(fields, name), o)
 }
 
 /// One component. `is_title` gives a hero the page's `h1`.
@@ -91,7 +90,7 @@ priv fn hero(v: View, c: sitegore.kit.Component, is_title: bool) -> sitegore.kit
         else if is_title { html"<h1 class=\"hero__title\"${m.field("title")}>${headline(title)}</h1>" }
         else { html"<h2 class=\"hero__title\"${m.field("title")}>${headline(title)}</h2>" }
     let eyebrow = sitegore.kit.text(f, "eyebrow")
-    let picture = image(v, sitegore.kit.text(f, "image"), m.field("image"), false)
+    let picture = image(v, v.refs(), f, "image", sitegore.kit.PictureOptions { sizes: "(min-width: 900px) 520px, min(72vw, 360px)", mark: m.field("image") })
     let has_image = picture.as_str().len() > 0
     let art = if has_image { html"<div class=\"hero__art\">$picture</div>" } else { html"<div class=\"hero__art hero__art--drop\" aria-hidden=\"true\">${brand_mark()}</div>" }
     html"""
@@ -113,7 +112,7 @@ priv fn text_block(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html
     let f = c.fields
     let body = rich(v, c, "body", "prose")
     let body_or_gap = if body.as_str().len() > 0 { body } else { sitegore.kit.html.when(v.marks.on, html"<div class=\"prose\"${v.marks.field("body")} data-sg-empty><p class=\"gap\">Body is empty</p></div>") }
-    let picture = image(v, sitegore.kit.text(f, "image"), v.marks.field("image"), true)
+    let picture = image(v, v.refs(), f, "image", sitegore.kit.PictureOptions { sizes: "(min-width: 800px) 720px, 90vw", lazy: true, mark: v.marks.field("image") })
     html"""
         <section class="block text wrap wrap--narrow"${v.marks.component(c.id)}>
           ${heading(v, f, "title", "h2")}
@@ -258,10 +257,11 @@ priv fn shelf(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
 priv fn figure(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
     let f = c.fields
     let m = v.marks
-    let picture = image(v, sitegore.kit.text(f, "image"), m.field("image"), true)
+    let wide = sitegore.kit.flag(f, "wide")
+    let sizes = if wide { "(min-width: 1400px) 1300px, 92vw" } else { "(min-width: 800px) 720px, 90vw" }
+    let picture = image(v, v.refs(), f, "image", sitegore.kit.PictureOptions { sizes, lazy: true, mark: m.field("image") })
     let shown = if picture.as_str().len() > 0 { picture } else { html"<div class=\"gap gap--block\">${missing(m, "Image")}</div>" }
     let caption = sitegore.kit.text(f, "caption")
-    let wide = sitegore.kit.flag(f, "wide")
     html"""
         <figure class="figure${if wide { " figure--wide" } else { " wrap wrap--narrow" }}"${m.component(c.id)}>
           $shown
@@ -361,7 +361,7 @@ priv fn people(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
     let out: Vec<sitegore.kit.html.Html> = []
     for id in sitegore.kit.ids(f, "people") {
         let .Some(p) = refs.item_of(id) else { continue }
-        let face = image(v, sitegore.kit.text(p.fields, "portrait"), sitegore.kit.html.none(), true)
+        let face = image(v, refs, p.fields, "portrait", sitegore.kit.PictureOptions { sizes: "132px", lazy: true })
         out.push(html"""
             <li class="person"${v.marks.item(p)}>
               <div class="person__face">$face</div>
@@ -386,10 +386,9 @@ priv fn people(v: View, c: sitegore.kit.Component) -> sitegore.kit.html.Html {
 /// A card for a page in a listing: picture, category, date, title, teaser and author.
 fn teaser_card(v: View, refs: sitegore.kit.Refs, p: sitegore.kit.PageSummary, featured: bool) -> sitegore.kit.html.Html {
     let f = p.fields
-    let picture = match refs.media_of(sitegore.kit.text(f, "image")) {
-        .Some(m) => html"<div class=\"teaser__image\"><img src=\"${sitegore.kit.media_url(v.config.public_url, m)}\" alt=\"\" loading=\"lazy\"></div>",
-        .None => html"<div class=\"teaser__image teaser__image--none\" aria-hidden=\"true\">${brand_mark()}</div>",
-    }
+    let shown = image(v, refs, f, "image", sitegore.kit.PictureOptions { sizes: if featured { "(min-width: 900px) 660px, 92vw" } else { "(min-width: 700px) 400px, 92vw" }, lazy: true, alt: .Some("") })
+    let picture = if shown.as_str().len() > 0 { html"<div class=\"teaser__image\">$shown</div>" }
+        else { html"<div class=\"teaser__image teaser__image--none\" aria-hidden=\"true\">${brand_mark()}</div>" }
     let category = match refs.item_of(sitegore.kit.text(f, "category")) { .Some(c) => html"<span class=\"tag\">${c.name}</span>", .None => sitegore.kit.html.none() }
     let date = sitegore.kit.text(f, "date")
     let when = sitegore.kit.html.when(date.len() > 0, html"<time datetime=\"$date\">${long_date(date)}</time>")

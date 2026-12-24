@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isSafeUrl, richTextHtml, view } from "./sitegore.js";
+import { cropBox, cssText, isSafeUrl, richTextHtml, view } from "./sitegore.js";
 
 const doc = (...content) => JSON.stringify({ type: "doc", content });
 const p = (...content) => ({ type: "paragraph", content });
@@ -122,4 +122,32 @@ test("marks and gaps appear only in previews", () => {
     // An item's own fields are changed in the item, so they carry no marks of the page's.
     assert.deepEqual(v.text(item, "role"), { value: "", gap: "", attributes: {} });
   }
+});
+
+// The same cases as kit/picture_tests.blood, so both kits show a picture the same way.
+test("pictures come as the editor framed them, in the sizes there are", () => {
+  const shown = (crop, media = {}) => {
+    const data = content(false);
+    data.media = [{ id: "m1", filename: "a b.jpg", content_type: "image/jpeg", alt: "A drop", width: 3000, height: 2000, widths: [480, 960], ...media }];
+    data.page.components[0].fields["image.crop"] = crop;
+    return view(data, { publicUrl: "https://cms.example" }).image(data.page.components[0], "image");
+  };
+  const file = "https://cms.example/media/m1/a%20b.jpg";
+  const plain = shown(undefined);
+  assert.deepEqual([plain.src, plain.style, plain.crop, plain.width, plain.height], [file, {}, null, 3000, 2000]);
+  assert.equal(plain.srcset, `${file}?w=480 480w, ${file}?w=960 960w, ${file} 3000w`);
+  assert.equal(shown(undefined, { widths: undefined, width: undefined }).srcset, "", "a CMS or picture without sizes");
+  assert.deepEqual(shown({ media: "m1", focus_x: 0.875, focus_y: 0.2 }).style, { objectPosition: "87.5% 20%" });
+
+  const half = { media: "m1", x: 0.5, y: 0.25, width: 0.5, height: 0.5, focus_x: 0.875, focus_y: 0.5 };
+  const cut = shown(half);
+  assert.equal(cut.srcset, `${file}?w=480 240w, ${file}?w=960 480w, ${file} 1500w`);
+  assert.equal(cut.crop.ratio, 1.5);
+  assert.match(cssText(cut.crop.style), /left:calc\(75cqw - 0\.875 \* max\(200cqw, 300cqh\)\);top:calc\(50cqh - 0\.5 \* max\(133\.3333cqw, 200cqh\)\);width:max\(200cqw, 300cqh\);height:max\(133\.3333cqw, 200cqh\)/);
+  assert.equal(cssText(cropBox(1.5).shape), "padding-top:66.6667%");
+  assert.equal(cssText(cropBox(1.5, { width: "96", height: 96 }).shape), "padding-top:100%");
+
+  // Without the picture's size, the focus point still holds.
+  assert.deepEqual([shown(half, { width: undefined }).crop, shown(half, { width: undefined }).style], [null, { objectPosition: "87.5% 50%" }]);
+  for (const wrong of [{ ...half, media: "m2" }, { ...half, width: "wide" }, "m1", null]) assert.deepEqual([shown(wrong).crop, shown(wrong).style], [null, {}]);
 });

@@ -339,7 +339,12 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
             },
             .Date => if !is_date(raw) { wrong(mut out, at, path, "${def.label} must be a date such as 2026-12-24") },
             .Select => if !def.options.any({ o => o.value == raw }) { wrong(mut out, at, path, "${def.label} must be one of its options") },
-            .Media => if !known.is_image(raw) { gone(mut out, at, path, "${def.label} names an image that is no longer in the library") },
+            .Media => {
+                if !known.is_image(raw) { gone(mut out, at, path, "${def.label} names an image that is no longer in the library") }
+                if values.get_view(kit.crop_key(def.name)) is .Some(crop) {
+                    if crop_problem(crop) is .Some(why) { wrong(mut out, at, path, "${def.label} $why") }
+                }
+            },
             .File => if (known.media.get_cloned(raw) ?? "") != "application/pdf" { gone(mut out, at, path, "${def.label} names a PDF that is no longer in the library") },
             .Page => if !known.pages.contains(raw) { gone(mut out, at, path, "${def.label} links to a page that no longer exists") },
             .Item => check_item_ref(def, raw, known, at, path, mut out),
@@ -610,7 +615,11 @@ priv fn without_gone(defs: Vec<Field>, values: std.json.Value, known: Known) -> 
         let .Some(value) = values.get_view(def.name) else { continue }
         let problems: Vec<Problem> = []
         check_values([def.clone()], values, known, "", "", mut problems)
-        if !problems.any({ p => p.gone }) { out.push(def.name, value.to_owned()); continue }
+        if !problems.any({ p => p.gone }) {
+            out.push(def.name, value.to_owned())
+            if values.get_view(kit.crop_key(def.name)) is .Some(crop) { out.push(kit.crop_key(def.name), crop.to_owned()) }
+            continue
+        }
         if def.kind == .Items || def.kind == .Group {
             let kept: Vec<str> = []
             for i in 0..value.len() {

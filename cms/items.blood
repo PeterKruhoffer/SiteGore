@@ -243,6 +243,7 @@ pub fn resolve_items(ids: Vec<str>, drafts: bool, language: str = "") -> Vec<Pub
         }
     }
     follow_published(mut out, drafts)?
+    add_item_sizes(mut out)?
     out.sort_by { a, b => a.id.cmp(b.id) }
     out
 }

@@ -88,17 +88,30 @@ pub fn load_file(id: str) -> Option<Vec<u8>> needs { sql.Db, Files } fails { sql
     Files.read(id)?
 }
 
-/// A file's bytes from `media_bytes`, read in slices for the reason [[READ_SLICE]] gives.
+/// The bytes of a picture's smaller version, from `media_sizes` or the store.
+fn load_size(id: str, width: i64) -> Option<Vec<u8>> needs { sql.Db, Files } fails { sql.Error, Fault } {
+    let .Some(size) = sql"SELECT length(bytes)::bigint FROM media_sizes WHERE media_id = $id AND width = $width AND bytes IS NOT NULL".scalar_opt<i64>()? else { return Files.read(size_name(id, width))? }
+    let bytes = read_slices<sql.Error>(size) { from => sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_sizes WHERE media_id = $id AND width = $width".scalar<Vec<u8>>()? }?
+    .Some(bytes)
+}
+
+/// A file's bytes from `media_bytes`.
 priv fn read_db_bytes(id: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
     let .Some(size) = sql"SELECT length(bytes)::bigint FROM media_bytes WHERE media_id = $id".scalar_opt<i64>()? else { return .None }
+    let bytes = read_slices<sql.Error>(size) { from => sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar<Vec<u8>>()? }?
+    .Some(bytes)
+}
+
+/// `size` bytes, read in slices for the reason [[READ_SLICE]] gives. `slice` reads the one that starts
+/// at its number, counted from 1.
+priv fn read_slices<E>(size: i64, slice: |i64| -> Vec<u8> fails E) -> Vec<u8> fails E {
     let out = std.bytes.Bytes.with_capacity(size.to_u64())
     loop (from: i64 = 1) {
         if from > size { break }
-        let part = sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar<Vec<u8>>()?
-        out.push_bytes(part)
+        out.push_bytes(slice(from)?)
         continue(from + READ_SLICE)
     }
-    .Some(std.bytes.Bytes.into_vec(move out))
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Moves up to `n` files that are still in `media_bytes` into the store, and returns how many
@@ -149,10 +162,17 @@ priv fn folder_fault(folder: str, e: std.sys.IoError) -> Fault {
     .Unavailable { message: "Cannot use the media folder $folder: ${e.kind.message()}" }
 }
 
+/// A file's ID, or an ID and a smaller version's width as [[size_name]] puts them together.
+priv fn check_store_name(name: str) fails { Fault } {
+    let end = name.find(".") ?? name.len()
+    check_import_id(name[..end])?
+    if end < name.len() { check_import_id(name[end + 1..])? }
+}
+
 /// Writes the file whole or not at all, and has the disk keep it, before the database says it is
 /// there: into a new file beside it, flushed, then renamed.
 priv fn folder_put(folder: str, id: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
-    check_import_id(id)?
+    check_store_name(id)?
     let f = std.sys.AtomicFile.create("$folder/$id", 0o644) catch { e => fail folder_fault(folder, e) }
     match (try std.sys.AtomicFile.write_all(f, bytes)) {
         .Ok(_) => std.sys.AtomicFile.commit_durable(move f, .Stable) catch { e => fail folder_fault(folder, e) },
@@ -166,7 +186,7 @@ priv fn folder_put(folder: str, id: str, bytes: [u8]) needs { std.sys.Fs } fails
 /// `None` when the folder has no such file. A folder that is itself gone, such as a disk that is
 /// not mounted, is a fault, so that visitors are not told the file does not exist.
 priv fn folder_get(folder: str, id: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Fault } {
-    check_import_id(id)?
+    check_store_name(id)?
     try { .Some(std.sys.Fs.read("$folder/$id")?) } catch {
         e => {
             if e.kind == .NotFound && (std.sys.Fs.exists(folder) ?? false) { return .None }
@@ -176,7 +196,7 @@ priv fn folder_get(folder: str, id: str) -> Option<Vec<u8>> needs { std.sys.Fs }
 }
 
 priv fn folder_delete(folder: str, id: str) needs { std.sys.Fs } fails { Fault } {
-    check_import_id(id)?
+    check_store_name(id)?
     std.sys.Fs.remove("$folder/$id") catch { e => { if e.kind != .NotFound { fail folder_fault(folder, e) } } }
 }
 

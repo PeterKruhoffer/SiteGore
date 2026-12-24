@@ -48,7 +48,10 @@ priv fn value_text(def: Field, values: std.json.Value, ch: Choices) -> str {
         .Number => if values.get_view(def.name) is .Some(v) { if v.is_number() { v.encode() } else { "" } } else { "" },
         .Page => if ch.pages.find({ p => p.id == raw }) is .Some(p) { p.title } else { raw },
         .Item => if ch.items.find({ i => i.id == raw }) is .Some(i) { i.name } else { raw },
-        .Media | .File => if ch.media.find({ m => m.id == raw }) is .Some(m) { m.filename } else { raw },
+        .Media | .File => {
+            let name = if ch.media.find({ m => m.id == raw }) is .Some(m) { m.filename } else { raw }
+            match kit.crop_of(values, def.name) { .Some(c) => "$name, ${crop_words(c)}", .None => name }
+        },
         .Items => {
             let names: Vec<str> = []
             if values.get_view(def.name) is .Some(list) {

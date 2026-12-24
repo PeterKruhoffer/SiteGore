@@ -1,0 +1,26 @@
+namespace sitegore.kit
+
+fn a_photo() -> Media { Media { id: "m1", filename: "a b.jpg", alt: "A \"drop\"", width: 3000, height: 2000, widths: [480, 960] } }
+
+fn framed_as(raw: str) -> Option<Crop> { crop_of(std.json.Value.parse("{\"image\":\"m1\",\"image.crop\":$raw}") ?? .Null, "image") }
+
+// js/kit/sitegore.test.js has the same cases, so both kits show a picture the same way.
+test "a focus point goes on the img, and a crop in a box that any shape of place can take" {
+    assert picture("https://cms.example", a_photo(), .None).as_str() == "<img src=\"https://cms.example/media/m1/a%20b.jpg\" alt=\"A &quot;drop&quot;\">"
+    let focus = picture("https://cms.example", a_photo(), framed_as(r#"{"media":"m1","focus_x":0.875,"focus_y":0.2}"#), PictureOptions { sizes: "50vw" })
+    assert focus.as_str() == "<img src=\"https://cms.example/media/m1/a%20b.jpg\" srcset=\"https://cms.example/media/m1/a%20b.jpg?w=480 480w, https://cms.example/media/m1/a%20b.jpg?w=960 960w, https://cms.example/media/m1/a%20b.jpg 3000w\" sizes=\"50vw\" alt=\"A &quot;drop&quot;\" style=\"object-position:87.5% 20%\">"
+    let half = framed_as(r#"{"media":"m1","x":0.5,"y":0.25,"width":0.5,"height":0.5,"focus_x":0.875,"focus_y":0.5}"#)
+    let cropped = picture("https://cms.example", a_photo(), half, PictureOptions { sizes: "50vw", class: "face" }).as_str().to_owned()
+    // Half the picture shows, so a browser needs a file twice as wide.
+    assert cropped.contains("?w=480 240w") && cropped.contains(" 1500w\"")
+    assert cropped.starts_with("<div data-sg-crop class=\"face\" style=\"overflow:hidden;contain:paint\"><div style=\"padding-top:66.6667%\"></div>")
+    assert cropped.contains("left:calc(75cqw - 0.875 * max(200cqw, 300cqh));top:calc(50cqh - 0.5 * max(133.3333cqw, 200cqh));width:max(200cqw, 300cqh);height:max(133.3333cqw, 200cqh)")
+    // Without the picture's size, the place shows as much as it can: the focus point.
+    assert picture("", Media { width: 0, ..a_photo() }, half).as_str().contains("object-position:87.5% 50%")
+}
+
+test "a crop for another picture, or one that is no crop, counts for nothing" {
+    assert framed_as(r#"{"media":"m2","width":0.5}"#) is .None
+    assert framed_as(r#"{"media":"m1","width":"wide"}"#) is .None
+    assert framed_as(r#""m1""#) is .None
+}

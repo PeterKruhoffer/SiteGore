@@ -174,7 +174,7 @@ fn find_screen(ctx: Ctx, query: str, bare: bool) -> http.Response needs { sql.Db
             let to = if r.slug.len() == 0 { "/admin/items/${r.id}" } else { "/admin/pages/${r.id}" }
             rows.push(kit.html"<li><a href=\"$to\"><b>${r.title}</b><span class=\"path\">${if r.slug.len() == 0 { "Shared content" } else { r.slug }}</span><span class=\"excerpt\">${marked(r.excerpt)}</span></a></li>")
         }
-        for m in sql"SELECT id, filename, content_type, size, alt, folder, uploaded_by, created_at FROM media WHERE strpos(lower(filename || ' ' || alt), lower(${query.trim()})) > 0 ORDER BY created_at DESC LIMIT 5".query_as<Media>()? {
+        for m in find_media(query.trim(), 5)? {
             rows.push(kit.html"<li><a href=\"/media/${m.id}\" target=\"_blank\" rel=\"noopener\"><b>${m.filename}</b><span class=\"path\">Media</span><span class=\"excerpt\">${m.alt}</span></a></li>")
         }
     }

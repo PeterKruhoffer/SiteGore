@@ -72,7 +72,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 13, name: "scheduled items", up: SCHEDULE_ITEMS },
         sql.Migration { version: 14, name: "old addresses", up: OLD_ADDRESSES },
         sql.Migration { version: 15, name: "notices", up: NOTICES },
-        sql.Migration { version: 16, name: "languages", up: LANGUAGES }])?
+        sql.Migration { version: 16, name: "languages", up: LANGUAGES },
+        sql.Migration { version: 17, name: "picture sizes", up: PICTURE_SIZES }])?
 }
 
 /// Shared content that goes live with a scheduled page, as it was when the page was scheduled.
@@ -217,4 +218,15 @@ const LANGUAGES: str = """
     CREATE TABLE translation_sources(
         page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, source_id TEXT NOT NULL, revision BIGINT NOT NULL,
         doc TEXT NOT NULL);
+    """
+
+/// How large each image is, and its smaller versions, whose bytes are here unless a store has them. An
+/// image waits to be measured while `measure_at` is set, from that time on. See pictures.blood.
+const PICTURE_SIZES: str = """
+    ALTER TABLE media ADD COLUMN width BIGINT NOT NULL DEFAULT 0, ADD COLUMN height BIGINT NOT NULL DEFAULT 0,
+        ADD COLUMN measure_at BIGINT DEFAULT 0, ADD COLUMN measure_tries BIGINT NOT NULL DEFAULT 0;
+    CREATE INDEX media_unmeasured ON media(measure_at) WHERE measure_at IS NOT NULL;
+    CREATE TABLE media_sizes(
+        media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE, width BIGINT NOT NULL, content_type TEXT NOT NULL,
+        size BIGINT NOT NULL, bytes BYTEA, PRIMARY KEY (media_id, width));
     """

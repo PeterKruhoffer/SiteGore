@@ -2,7 +2,7 @@
 // server components; the bridge is a plain script tag. Each takes `view`, from view() in
 // sitegore.js, and puts the bridge's marks on what it renders only in previews.
 import { createElement as h, Fragment } from "react";
-import { bridgeUrl } from "./sitegore.js";
+import { bridgeUrl, cropBox } from "./sitegore.js";
 
 /** One component's root element, `div` unless `as` says otherwise. */
 export function Component({ view, component, as = "div", ...props }) {
@@ -28,11 +28,22 @@ export function RichText({ view, source, field, as = "div", ...props }) {
   return html ? h(as, { ...props, ...attributes, dangerouslySetInnerHTML: { __html: html } }) : h(as, { ...props, ...attributes }, h("p", null, gap));
 }
 
-/** A picture field. Other props go to the `img`. */
-export function Image({ view, source, field, ...props }) {
-  const { src, alt, gap, attributes } = view.image(source, field);
-  if (src) return h("img", { alt, ...props, src, ...attributes });
-  return gap ? h("span", attributes, gap) : null;
+/**
+ * A picture field, as an `img` that takes the other props. With `sizes`, browsers load the smallest file
+ * that is sharp enough. One an editor cropped comes as a `div` with `data-sg-crop` that takes the
+ * `className`, `style`, `width` and `height` in place of the `img`; without a shape of its own, it has the crop's.
+ */
+export function Image({ view, source, field, className, style, id, width, height, ...props }) {
+  const { src, alt, srcset, style: focus, crop, gap, attributes } = view.image(source, field);
+  if (!src) return gap ? h("span", attributes, gap) : null;
+  const files = props.sizes && srcset ? { srcSet: srcset } : {};
+  if (!crop) {
+    const all = { ...focus, ...style };
+    return h("img", { alt, id, className, width, height, ...files, ...props, ...(Object.keys(all).length && { style: all }), src, ...attributes });
+  }
+  const { box, shape, inside } = cropBox(crop.ratio, { width, height });
+  return h("div", { "data-sg-crop": "", id, className, style: { ...box, ...style }, ...attributes },
+    h("div", { style: shape }), h("div", { style: inside }, h("img", { alt, ...files, ...props, src, style: crop.style })));
 }
 
 /** A file field, as a link that shows the filename unless it has children. Other props go to the `a`. */

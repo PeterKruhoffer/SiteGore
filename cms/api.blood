@@ -21,7 +21,7 @@ fn one_of(names: [str], name: str) -> bool {
     false
 }
 
-priv fn query_value(req: http.Request, name: str) -> str {
+fn query_value(req: http.Request, name: str) -> str {
     std.url.query_param(std.bytes.to_str(req.query()) ?? "", name) ?? ""
 }
 

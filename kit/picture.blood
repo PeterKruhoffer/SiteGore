@@ -1,0 +1,124 @@
+/// Pictures as editors framed them: cropped, around the point that must stay in view, and in the
+/// size a screen needs.
+namespace sitegore.kit
+
+/// The part of a picture that one place shows, as fractions of the picture's own width and height.
+/// The field `image` keeps the picture's ID, and `image.crop` beside it this.
+@derive(Eq, std.Json)
+pub struct Crop {
+    /// The picture it was made for.
+    media: str,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    width: f64 = 1.0,
+    height: f64 = 1.0,
+    /// The point that stays in view when the place has another shape than the crop.
+    focus_x: f64 = 0.5,
+    focus_y: f64 = 0.5,
+}
+
+pub fn crop_key(name: str) -> str { "$name.crop" }
+
+/// How an editor framed the picture in field `name`; `.None` when they did not.
+pub fn crop_of(fields: std.json.Value, name: str) -> Option<Crop> {
+    let .Some(v) = fields.get_view(crop_key(name)) else { return .None }
+    let .Some(c) = read_crop(v) else { return .None }
+    if c.media == text(fields, name) { .Some(c) } else { .None }
+}
+
+/// The crop in `v`, or `.None` when that holds none. Without a focus point, it is the middle.
+pub fn read_crop(v: std.json.Value) -> Option<Crop> {
+    let media = text(v, "media")
+    if media.len() == 0 { return .None }
+    for key in ["x", "y", "width", "height", "focus_x", "focus_y"] {
+        if v.get_view(key) is .Some(n) { if !n.is_number() { return .None } }
+    }
+    let x = number(v, "x") ?? 0.0
+    let y = number(v, "y") ?? 0.0
+    let width = number(v, "width") ?? 1.0
+    let height = number(v, "height") ?? 1.0
+    .Some(Crop { media, x, y, width, height, focus_x: number(v, "focus_x") ?? x + width / 2.0, focus_y: number(v, "focus_y") ?? y + height / 2.0 })
+}
+
+/// Whether the crop leaves some of the picture out, not only names a point to keep.
+pub fn Crop.cuts(c: Crop) -> bool { c.width < 1.0 || c.height < 1.0 }
+
+pub struct PictureOptions {
+    /// How wide the picture shows, as in an `img`'s `sizes`, such as `(min-width: 60rem) 50vw, 100vw`.
+    /// With it, browsers load the smallest file that is sharp enough.
+    sizes: str = "",
+    lazy: bool = false,
+    /// Goes on the outermost element.
+    class: str = "",
+    /// In place of the description in the library; "" for a picture that only decorates.
+    alt: Option<str> = .None,
+    /// In pixels; 0 leaves them to your CSS.
+    width: u64 = 0,
+    height: u64 = 0,
+    /// The mark that lets editors change it on the page, from [[Marks.field]].
+    mark: html.Html = html.none(),
+}
+
+/// A picture as an `img`. Your CSS gives it its shape, with `object-fit: cover`.
+///
+/// One an editor cropped comes as a `div` with `data-sg-crop` that takes the place of the `img`: give
+/// it the same size and shape, as in `.card :is(img, [data-sg-crop])`. Without a shape of its own, it
+/// has the crop's.
+pub fn picture(public_url: str, m: Media, crop: Option<Crop>, o: PictureOptions = PictureOptions {}) -> html.Html {
+    let src = media_url(public_url, m)
+    let share = match crop { .Some(c) => c.width, .None => 1.0 }
+    let srcset = if o.sizes.len() > 0 { srcset(public_url, m, share) } else { "" }
+    let files = html.when(srcset.len() > 0, html" srcset=\"$srcset\" sizes=\"${o.sizes}\"")
+    let lazy = html.when(o.lazy, html" loading=\"lazy\"")
+    let alt = o.alt ?? m.alt
+    let class = html.when(o.class.len() > 0, html" class=\"${o.class}\"")
+    if crop is .Some(c) {
+        if c.cuts() && m.width > 0 && m.height > 0 {
+            let box = if o.width > 0 { "width:${o.width}px;max-width:100%;" } else { "" }
+            let ratio = if o.width > 0 && o.height > 0 { o.height.to_f64() / o.width.to_f64() } else { m.height.to_f64() * c.height / (m.width.to_f64() * c.width) }
+            return html"<div data-sg-crop$class style=\"${box}overflow:hidden;contain:paint\"${o.mark}><div style=\"padding-top:${css(ratio * 100.0)}%\"></div><div style=\"position:absolute;inset:0;container-type:size\"><img src=\"$src\"$files alt=\"$alt\"$lazy style=\"${crop_style(m, c)}\"></div></div>"
+        }
+    }
+    let focus = match crop { .Some(c) => html" style=\"object-position:${css(c.focus_x * 100.0)}% ${css(c.focus_y * 100.0)}%\"", .None => html.none() }
+    let width = html.when(o.width > 0, html" width=\"${o.width}\"")
+    let height = html.when(o.height > 0, html" height=\"${o.height}\"")
+    html"<img$class src=\"$src\"$files alt=\"$alt\"$width$height$lazy$focus${o.mark}>"
+}
+
+/// The files of a picture for `srcset`, or "" when it has no smaller versions. `share` is how much of
+/// its width shows: a browser that needs 500 pixels for half a picture needs a file 1000 wide.
+pub fn srcset(public_url: str, m: Media, share: f64 = 1.0) -> str {
+    if m.widths.len() == 0 { return "" }
+    let src = media_url(public_url, m)
+    let files = ["$src?w=$w ${wide(w, share)}w" for w in m.widths]
+    files.push("$src ${wide(m.width, share)}w")
+    std.text.join(files, ", ")
+}
+
+priv fn wide(w: i64, share: f64) -> i64 { std.num.max<i64>(1, std.f64.round(w.to_f64() * share).to_i64()) }
+
+/// Places the whole picture so that the crop fills the box around it, whatever shape that has, and
+/// what does not fit is cut evenly around the focus point, as `object-position` does it. `cqw` and
+/// `cqh` are hundredths of the box's width and height.
+priv fn crop_style(m: Media, c: Crop) -> str {
+    let shape = m.width.to_f64() / m.height.to_f64()
+    let width = "max(${css(100.0 / c.width)}cqw, ${css(100.0 * shape / c.height)}cqh)"
+    let height = "max(${css(100.0 / (c.width * shape))}cqw, ${css(100.0 / c.height)}cqh)"
+    let left = "calc(${css((c.focus_x - c.x) / c.width * 100.0)}cqw - ${css(c.focus_x)} * $width)"
+    let top = "calc(${css((c.focus_y - c.y) / c.height * 100.0)}cqh - ${css(c.focus_y)} * $height)"
+    "display:block;position:absolute;left:$left;top:$top;width:$width;height:$height;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;box-shadow:none;object-fit:fill"
+}
+
+/// `n` to four decimals, as CSS and the JavaScript kit write it: `20`, not `20.0`, and no exponents.
+priv fn css(n: f64) -> str {
+    let units = std.f64.round(n * 10000.0).to_i64()
+    let size = if units < 0 { -units } else { units }
+    let sign = if units < 0 { "-" } else { "" }
+    let rest = size % 10000
+    if rest == 0 { return "$sign${size / 10000}" }
+    // Leading zeros count, trailing ones do not: 10250 of 1.025 becomes "025".
+    let digits = 10000 + rest
+    while digits % 10 == 0 { digits = digits / 10 }
+    let shown = "$digits"
+    "$sign${size / 10000}.${shown[1..]}"
+}

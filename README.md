@@ -84,6 +84,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-ch
 - **Languages**: a page has a version per language, each with its own address, draft, review and publication. **Translations** lists what is missing, and what is outdated because the page it was translated from has been published with changes since. Shared content is translated field by field. A site with one language sees none of this. See [Languages](#languages).
 - **Shared content**, such as an author or product, written once and shown on many pages.
 - **Media** in the database, in a folder on disk, in an S3-compatible bucket such as AWS S3, Cloudflare R2 or Railway Buckets, or in Azure Blob Storage: images and PDFs up to 10 MB, recognised by content, not by name. See [media storage](docs/deployment.md#media-storage).
+- **Cropping**: in each place that shows an image, an editor can crop it and choose the point that must stay visible, from the form or on the page. The file stays as it is, and the same image can have another crop elsewhere. SiteGore also makes smaller versions of large images, so a phone need not load a full-size photo. See [Images](#images).
 - **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field. A save made from an outdated copy is refused, so nobody overwrites a colleague. A rich-text field can limit which formats editors may use, and offer [icons](#icons-inside-text) and [tables](#tables-inside-text) to put in the text.
 - **Guidance in the form**: under Structure, a field can have a help text, a limit on its length and a starting value for new content. The limit holds in the form, on the page, over MCP and in imports, and one that a page already exceeds is refused with the page's name. Rich text counts its characters without the formats, and an emoji counts as two, as in a browser's own limit. A template can start new pages with a copy of the components of a page built for it.
 - **Agents** over MCP, with a personal token or by signing in from Claude or ChatGPT. They read content and, when allowed, write drafts and send them for review. Rich text can be sent as Markdown or HTML. No tool publishes, approves or deletes.
@@ -119,6 +120,29 @@ A path does not decide a page's language, but a new page takes that of the page 
 Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
 
 A site that wants editing on the page puts `data-sg-component="<component id>"` on each component and `data-sg-field="<field name>"` on the element that shows a field, and loads `/assets/bridge.js` from the CMS on its preview page only. `data-sg-region="<region>"` on the element that holds a region's components lets editors drag into it while it is empty. The top of that file describes both marks, fields inside groups and empty fields.
+
+### Images
+
+An image field holds the image's ID, and the answer's `media` has the file. Two things come with it when there is something to say, and a site that ignores both shows the whole original as before.
+
+**The crop** is beside the field, under its name and `.crop`, in fractions of the image from its top left corner:
+
+```json
+{
+  "image": "3075b00dc89e65b31d9681ec",
+  "image.crop": { "media": "3075b00dc89e65b31d9681ec", "x": 0.5, "y": 0, "width": 0.5, "height": 1, "focus_x": 0.88, "focus_y": 0.16 }
+}
+```
+
+Show that part of the image, and where the place has another shape, cut what does not fit around the focus point. For an image with only a focus point, whose `width` and `height` are 1, CSS does it: `object-fit: cover; object-position: 88% 16%`. A crop whose `media` is not the field's own ID was made for another image, so skip it. The image for search engines and social media has no crop.
+
+**Smaller versions**: `/media/{id}?w=960` answers with the smallest version at least 960 pixels wide, or the original when there is none. In `media`, `width` and `height` are the image's size in pixels and `widths` lists its smaller versions, up to 480, 960, 1600 and 2400 pixels wide, for `srcset`. All three are left out until SiteGore has measured the image, seconds after an upload. Versions are JPEG or PNG and keep the original's colors and rotation. GIF, AVIF, animated and CMYK images, JPEGs over 50 megapixels and others over 25 have none.
+
+The kits do all of this. `kit.picture` in Blood and `Image` for React and Astro write an `img`, or for a cropped image a `div` with `data-sg-crop` that takes its place. Style both alike, and pass `sizes` to let the browser choose a file:
+
+```css
+.card :is(img, [data-sg-crop]) { width: 100%; aspect-ratio: 4 / 5; object-fit: cover; }
+```
 
 ### Icons inside text
 
@@ -175,7 +199,7 @@ Paste `https://<your CMS>/mcp` into an app that supports MCP and sign-in. It ope
 - A runtime error in Blood, such as an integer overflow, ends the process instead of one request. The CMS serves from several worker processes and starts one again when it stops, so such a bug fails the requests that worker holds, not the CMS. See [Workers](docs/deployment.md#workers).
 - SiteGore builds with a copy of Blood's HTTP package that accepts up to 100 header lines and 32 KiB of headers per request, instead of 32 lines and 8 KiB. See `vendor/http/PATCHES.md`.
 - Blood's PostgreSQL client connects over IPv4 only and refuses a certificate it cannot verify, hence `sslmode=disable` on private networks.
-- A worker reads the body of an upload itself, so other requests on that worker can wait up to about 20 ms during a 10 MB upload. Storing the file and reading files run on threads of their own.
+- A worker reads the body of an upload itself, so other requests on that worker can wait up to about 20 ms during a 10 MB upload. Storing the file and reading files run on threads of their own, and making smaller versions of images in a process of its own.
 - Eight wrong passwords lock a username for ten minutes. A browser its member signed in from before keeps a device cookie and has eight tries of its own, so a guesser cannot lock them out of it; a new password forgets those browsers. Limit sign-in attempts per address at the reverse proxy too.
 
 ## Test

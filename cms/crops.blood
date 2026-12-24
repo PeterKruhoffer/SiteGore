@@ -1,0 +1,73 @@
+/// How editors frame a picture in one place: which part of it shows, and the point that must stay in
+/// view. The file never changes, so the same picture can be framed differently elsewhere.
+///
+/// The frame is in the content as `image.crop` beside the field `image`, which no field name can be,
+/// so whoever knows nothing of it finds the picture's ID where it always was. See kit/picture.blood.
+namespace sitegore
+
+/// The image field among `defs` that `key` frames.
+priv fn framed_field(defs: Vec<Field>, key: str) -> Option<Field> {
+    defs.find({ d => d.kind == .Media && kit.crop_key(d.name) == key })
+}
+
+/// Whether the crop `value` under `key` does nothing: it was made for a picture that has been
+/// replaced or removed since, or it shows everything with the middle in view.
+fn is_idle_crop(defs: Vec<Field>, values: std.json.Value, key: str, value: std.json.Value) -> bool {
+    let .Some(def) = framed_field(defs, key) else { return false }
+    if value.is_null() { return true }
+    let .Some(c) = kit.read_crop(value) else { return false }
+    c.media != text_of(values, def.name) || c == kit.Crop { media: c.media.clone() }
+}
+
+/// A crop with all its numbers, to four decimals, so that whoever reads it need not know what stands
+/// for one left out. Anything else as it is.
+fn tidy_crop(defs: Vec<Field>, key: str, value: std.json.Value) -> std.json.Value {
+    if framed_field(defs, key) is .None { return value.clone() }
+    let .Some(c) = kit.read_crop(value) else { return value.clone() }
+    let tidy = kit.Crop {
+        media: c.media.clone(), x: decimals(c.x), y: decimals(c.y), width: decimals(c.width), height: decimals(c.height),
+        focus_x: decimals(c.focus_x), focus_y: decimals(c.focus_y),
+    }
+    std.json.Value.parse(std.json.encode<kit.Crop>(tidy)) ?? value.clone()
+}
+
+priv fn decimals(n: f64) -> f64 { std.f64.round(n * 10000.0) / 10000.0 }
+
+/// The least a crop may keep of a picture's width and height.
+priv const LEAST: f64 = 0.01
+
+/// Why `value` cannot frame a picture, or `.None`.
+fn crop_problem(value: std.json.Value) -> Option<str> {
+    let .Some(c) = kit.read_crop(value) else {
+        return .Some("needs its crop as {\"media\", \"x\", \"y\", \"width\", \"height\", \"focus_x\", \"focus_y\"}: the image's ID, and numbers from 0 to 1")
+    }
+    // A little more than 1 is what rounding leaves.
+    let end = 1.0002
+    if c.x < 0.0 || c.y < 0.0 || !(c.width >= LEAST) || !(c.height >= LEAST) || c.x + c.width > end || c.y + c.height > end {
+        return .Some("has a crop that reaches outside the image, or is too small")
+    }
+    let near = 0.0002
+    if c.focus_x < c.x - near || c.focus_x > c.x + c.width + near || c.focus_y < c.y - near || c.focus_y > c.y + c.height + near {
+        return .Some("has its focus point outside the crop")
+    }
+    .None
+}
+
+/// A crop in words, for comparing versions.
+fn crop_words(c: kit.Crop) -> str {
+    let focus = "focus ${percent(c.focus_x)} across and ${percent(c.focus_y)} down"
+    if !c.cuts() { return focus }
+    "cropped to ${percent(c.width)} × ${percent(c.height)} from ${percent(c.x)} across and ${percent(c.y)} down, $focus"
+}
+
+priv fn percent(n: f64) -> str { "${std.f64.round(n * 100.0).to_i64()}%" }
+
+/// `values` with the crop that `from` has for the image field `name`, or without one.
+fn with_crop(values: std.json.Value, name: str, from: std.json.Value) -> std.json.Value {
+    let key = kit.crop_key(name)
+    if from.get_view(key) is .Some(crop) { return with_value(values, key, crop.to_owned()) }
+    let .Object { keys, values: old } = values else { return values.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], old[i].clone()) } }
+    out.finish()
+}

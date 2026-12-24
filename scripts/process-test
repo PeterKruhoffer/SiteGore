@@ -86,8 +86,9 @@ class Cms:
             time.sleep(0.2)
         raise AssertionError("the CMS did not answer /health within 30 seconds; see /tmp/process-test.log")
 
-    def workers(self):
-        return [int(p) for p in subprocess.run(["pgrep", "-P", str(self.process.pid)], capture_output=True, text=True).stdout.split()]
+    def answering(self):
+        # Not the last worker, which answers no requests: it makes smaller versions of images.
+        return [int(p) for p in subprocess.run(["pgrep", "-P", str(self.process.pid), "-f", "--", "--worker [01]$"], capture_output=True, text=True).stdout.split()]
 
 
 class HeldLock:
@@ -248,7 +249,7 @@ def servers_start_side_by_side(cms):
 
 
 def kill_a_worker(cms):
-    workers = cms.workers()
+    workers = cms.answering()
     if workers:
         os.kill(workers[-1], signal.SIGKILL)
 

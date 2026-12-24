@@ -200,6 +200,38 @@ priv fn send_mail(database_url: str, server: MailServer) needs {
     }
 }
 
+/// Measures images and makes their smaller versions, in a process of its own; see pictures.blood.
+/// It rests twice as long as each picture took, so that a library being gone through for the first
+/// time leaves the processor to requests.
+priv fn size_pictures() needs { sql.Db, Files, std.sys.Clock, std.sys.Stdio } {
+    let told = std.sys.Clock.now()
+    let untold = false
+    while true {
+        let began = std.sys.Clock.now()
+        let pause = std.time.seconds(1)
+        try {
+            let more = make_sizes()?
+            if more {
+                untold = true
+                pause = std.time.nanos((std.sys.Clock.now() - began) * 2)
+            }
+            // Telling the servers empties their answers, so not after each of many.
+            if untold && (!more || began - told > 30_000_000_000) {
+                tell_sizes()?
+                untold = false
+                told = began
+            }
+        } catch {
+            Fault.Unavailable { message } => std.sys.Stdio.eprintln("error: smaller images wait: $message"),
+            _ => {
+                std.sys.Stdio.eprintln("error: the database did not answer while making smaller images; trying again in 5 seconds")
+                pause = std.time.seconds(5)
+            }
+        }
+        std.sys.Clock.sleep(pause)
+    }
+}
+
 /// Moves files uploaded before the store was set into it, a few at a time, and says so.
 priv fn move_files(s: Store) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Fault } {
     let moved = move_to_store(s, 20)?
@@ -277,6 +309,11 @@ priv fn run(config: Config, worker: Option<u64>, pool: sql.pg.Pool, store: Optio
     std.sys.Stdio, http.Client, std.tasks.Tasks, std.sys.Fs
 } fails { sql.Error, Fault, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     if worker is .Some(n) {
+        if n == config.workers {
+            std.sys.Stdio.eprintln("SiteGore worker $n makes smaller images")
+            size_pictures()
+            return ""
+        }
         serve(config, n, pool, store, mail_server(config)?)?
         return ""
     }
@@ -327,7 +364,8 @@ pub fn main() -> u8 {
             return 1
         }
         if worker is .Some(_) { return 0 }
-        supervise(config.workers)
+        // The last one makes smaller images; the others answer requests.
+        supervise(config.workers + 1)
     }
 }
 

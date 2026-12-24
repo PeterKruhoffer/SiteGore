@@ -136,7 +136,19 @@ a.chip { text-decoration: none; } a.chip:hover { text-decoration: underline; } .
 .media-card button:hover .thumb { border-color: var(--blood); }
 .pdf { display: grid; justify-items: center; gap: 6px; padding: 12px; color: var(--soft); font-size: .85rem; overflow-wrap: anywhere; text-align: center; } .pdf .i { width: 28px; height: 28px; stroke-width: 1; }
 .drop-zone.over { outline: 2px dashed var(--blood); outline-offset: 12px; }
-.media-field { display: grid; grid-template-columns: 96px 1fr; gap: 12px; align-items: center; } .media-now { width: 96px; aspect-ratio: 4 / 3; display: grid; place-items: center; background: var(--sunk); border-radius: var(--radius); overflow: hidden; text-align: center; font-size: .75rem; color: var(--soft); } .media-now img { width: 100%; height: 100%; object-fit: cover; }
+.media-field { display: grid; grid-template-columns: 96px 1fr; gap: 12px; align-items: center; } .media-now { width: 96px; aspect-ratio: 4 / 3; display: grid; place-items: center; background: var(--sunk); border-radius: var(--radius); overflow: hidden; text-align: center; font-size: .75rem; color: var(--soft); } .media-now > :is(img, [data-sg-crop]) { width: 100%; height: 100%; object-fit: cover; }
+.framed { position: relative; overflow: hidden; container-type: size; width: 100%; height: 100%; } .framed img { display: block; position: absolute; max-width: none; }
+
+/* Cropping */
+dialog.crop { width: min(820px, calc(100vw - 24px)); } .crop .head { margin-bottom: 8px; } .crop .head h2 { flex: 1; } .crop .head label { display: flex; align-items: center; gap: 8px; } .crop .head select { width: auto; }
+.stage { position: relative; width: fit-content; margin: 14px auto; overflow: hidden; border-radius: 4px; background: var(--sunk); touch-action: none; user-select: none; cursor: crosshair; } .stage > img { display: block; max-width: 100%; max-height: min(52dvh, 520px); }
+.frame { position: absolute; box-shadow: 0 0 0 9999px #000a; outline: 1.5px solid #fff; outline-offset: -1.5px; }
+.grab { position: absolute; min-height: 0; padding: 0; width: 28px; height: 28px; margin: -14px 0 0 -14px; border: 0; border-radius: 50%; background: none; } .grab:hover { background: none; }
+.grab::before { content: ""; position: absolute; inset: 8px; background: #fff; border: 1px solid #0008; border-radius: 2px; }
+.nw, .w, .sw { left: 0; } .n, .s { left: 50%; } .ne, .e, .se { left: 100%; } .nw, .n, .ne { top: 0; } .w, .e { top: 50%; } .sw, .s, .se { top: 100%; }
+.nw, .se { cursor: nwse-resize; } .ne, .sw { cursor: nesw-resize; } .n, .s { cursor: ns-resize; } .w, .e { cursor: ew-resize; } .locked :is(.n, .s, .w, .e) { display: none; }
+.frame .grab { z-index: 1; } .grab.focus { cursor: grab; } .grab.focus::before { inset: 3px; background: #c8102e; border: 3px solid #fff; border-radius: 50%; box-shadow: 0 1px 5px #000a; }
+.previews { display: flex; gap: 16px; align-items: end; margin: 0 0 18px; } .previews .framed { width: auto; height: min(96px, 16vw); border-radius: 4px; } .previews figcaption { font-size: .8rem; color: var(--soft); margin-top: 4px; }
 
 /* The page editor */
 .wide { grid-template-columns: 53px minmax(0, 1fr); } .wide .side { padding-inline: 9px; } .wide .side span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } .wide .brand { padding: 4px 7px; } .wide .nav-link { padding-inline: 9px; position: relative; } .wide .count { position: absolute; top: 0; right: 0; min-width: 16px; padding: 0 4px; line-height: 16px; font-size: .65rem; }

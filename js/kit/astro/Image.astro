@@ -1,8 +1,21 @@
 ---
-// A picture field. Other props go to the img.
-import type { View, Source } from "../sitegore.js";
+// A picture field, as an img that takes the other props. With `sizes`, browsers load the smallest file
+// that is sharp enough. One an editor cropped comes as a div with data-sg-crop that takes the class,
+// style, width and height in place of the img; without a shape of its own, it has the crop's.
+import { cropBox, cssText, type View, type Source } from "../sitegore.js";
 interface Props { view: View; source: Source; field: string; [attribute: string]: unknown }
-const { view, source, field, ...props } = Astro.props;
-const { src, alt, gap, attributes } = view.image(source, field);
+const { view, source, field, class: className, style, id, width, height, ...props } = Astro.props;
+const { src, alt, srcset, style: focus, crop, gap, attributes } = view.image(source, field);
+const files = props.sizes && srcset ? { srcset } : {};
+const { box, shape, inside } = cropBox(crop?.ratio ?? 1, { width, height } as { width?: number; height?: number });
+const styled = (own: Record<string, string>) =>
+  [cssText(own), typeof style === "string" ? style : cssText((style ?? {}) as Record<string, string>)].filter(Boolean).join(";") || undefined;
 ---
-{src ? <img alt={alt} {...props} src={src} {...attributes} /> : gap && <span {...attributes}>{gap}</span>}
+{crop ? (
+  <div data-sg-crop id={id} class={className} style={styled(box)} {...attributes}>
+    <div style={cssText(shape)}></div>
+    <div style={cssText(inside)}><img alt={alt} {...files} {...props} src={src} style={cssText(crop.style)} /></div>
+  </div>
+) : src ? (
+  <img alt={alt} id={id} class={className} width={width} height={height} {...files} {...props} style={styled(focus)} src={src} {...attributes} />
+) : gap && <span {...attributes}>{gap}</span>}

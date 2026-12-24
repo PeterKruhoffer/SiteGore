@@ -217,11 +217,14 @@ fn Query.run(q: Query, move entries: Vec<Entry>) -> (Vec<u64>, u64) {
     (out, total)
 }
 
-/// `fields` with only the asked-for names.
+/// `fields` with only the asked-for names, an image's with its crop.
 fn Query.pick(q: Query, fields: std.json.Value) -> std.json.Value {
     let .Some(names) = q.fields else { return fields.clone() }
     let out = std.json.object()
-    for name in names { if fields.get_view(name) is .Some(v) { out.push(name, v.to_owned()) } }
+    for name in names {
+        if fields.get_view(name) is .Some(v) { out.push(name, v.to_owned()) }
+        if fields.get_view(kit.crop_key(name)) is .Some(crop) { out.push(kit.crop_key(name), crop.to_owned()) }
+    }
     out.finish()
 }
 
@@ -260,6 +263,7 @@ pub fn query_pages(q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } f
         pages.push(PageSummary { id: page.id, title: page.title, slug: page.slug, template_id: page.template_id, revision: page.revision, fields, language: language_code(all, page.language) })
     }
     media.sort_by { a, b => a.id.cmp(b.id) }
+    add_sizes(mut media)?
     let items = resolve_items(refs.items, false, wanted ?? "")?
     for item in items { collect_refs(item.definitions, item.fields, mut refs) }
     Listing { pages, total, offset: q.offset, limit: q.limit, media, links: live_links(refs.pages, wanted ?? "")?, items }
@@ -287,6 +291,7 @@ pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails
         items.push(item)
     }
     follow_published(mut items, drafts)?
+    add_item_sizes(mut items)?
     let related = resolve_items(refs.items, drafts, language)?
     for item in related { collect_refs(item.definitions, item.fields, mut refs) }
     ItemListing { items, total, offset: q.offset, limit: q.limit, related, links: live_links(refs.pages, language)? }

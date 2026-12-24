@@ -254,6 +254,8 @@ fn item_in(item: Item, def: ItemType, language: str) -> (str, std.json.Value) {
         let value = t.fields.get_view(f.name)
         if is_empty_value(f.kind, value) { continue }
         if value is .Some(v) { fields = with_value(fields, f.name, v.to_owned()) }
+        // A picture comes with its own crop, or with none.
+        if f.kind == .Media { fields = with_crop(fields, f.name, t.fields) }
     }
     (if t.name.trim().len() > 0 { t.name.clone() } else { item.name.clone() }, fields)
 }

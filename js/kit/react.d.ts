@@ -10,7 +10,7 @@ export function Region<E extends ElementType = "div">(
 ): ReactNode;
 export function Text<E extends ElementType = "span">(props: As<E, Shows>): ReactNode;
 export function RichText<E extends ElementType = "div">(props: As<E, Shows>): ReactNode;
-export function Image(props: Shows & Omit<ComponentPropsWithoutRef<"img">, "src">): ReactNode;
+export function Image(props: Shows & Omit<ComponentPropsWithoutRef<"img">, "src" | "srcSet">): ReactNode;
 export function File(props: Shows & Omit<ComponentPropsWithoutRef<"a">, "href">): ReactNode;
 export function Item<E extends ElementType = "div">(
   props: As<E, { item: SharedItem & { attributes: Record<string, string> } }>,

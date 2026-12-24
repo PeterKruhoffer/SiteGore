@@ -144,6 +144,51 @@ export const previewHeaders = (publicUrl) => ({
 /** The CMS's bridge script, which previews load. `publicUrl` is the CMS as browsers reach it. */
 export const bridgeUrl = (publicUrl) => `${String(publicUrl).replace(/\/+$/, "")}/assets/bridge.js`;
 
+// ---- Pictures ----
+
+/** `n` to four decimals, as CSS and the Blood kit write it. */
+const four = (n) => String(Math.round(n * 1e4) / 1e4);
+
+/** How an editor framed the picture in `field`: `{field}.crop` beside it, if it is for that picture. */
+const cropOf = (source, field) => {
+  const crop = source?.fields?.[`${field}.crop`];
+  if (!crop || crop.media !== source.fields[field]) return null;
+  const { x = 0, y = 0, width = 1, height = 1 } = crop;
+  const { focus_x = x + width / 2, focus_y = y + height / 2 } = crop;
+  return [x, y, width, height, focus_x, focus_y].every(Number.isFinite) && width > 0 && height > 0 ? { x, y, width, height, focus_x, focus_y } : null;
+};
+
+/**
+ * Places the whole picture so that the crop fills the box around it, whatever shape that has, and what
+ * does not fit is cut evenly around the focus point, as `object-position` does it. `cqw` and `cqh` are
+ * hundredths of the box's width and height.
+ */
+const cropStyle = (shape, { x, y, width: w, height: h, focus_x, focus_y }) => {
+  const width = `max(${four(100 / w)}cqw, ${four((100 * shape) / h)}cqh)`;
+  const height = `max(${four(100 / (w * shape))}cqw, ${four(100 / h)}cqh)`;
+  return {
+    display: "block", position: "absolute",
+    left: `calc(${four(((focus_x - x) / w) * 100)}cqw - ${four(focus_x)} * ${width})`,
+    top: `calc(${four(((focus_y - y) / h) * 100)}cqh - ${four(focus_y)} * ${height})`,
+    width, height, maxWidth: "none", maxHeight: "none", margin: "0", padding: "0", border: "0", borderRadius: "0", boxShadow: "none", objectFit: "fill",
+  };
+};
+
+/** The styles of the elements around a cropped picture: the box itself, one that gives it the crop's shape when it has none, and one to measure it. */
+export const cropBox = (ratio, { width, height } = {}) => {
+  const px = Number.parseFloat(width) > 0 ? Number.parseFloat(width) : 0;
+  const shape = px && Number.parseFloat(height) > 0 ? Number.parseFloat(height) / px : 1 / ratio;
+  return {
+    box: { ...(px && { width: `${px}px`, maxWidth: "100%" }), overflow: "hidden", contain: "paint" },
+    shape: { paddingTop: `${four(shape * 100)}%` },
+    inside: { position: "absolute", inset: "0", containerType: "size" },
+  };
+};
+
+/** A style object, as React takes it, as the text of a `style` attribute. */
+export const cssText = (style) =>
+  Object.entries(style).map(([name, value]) => `${name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}:${value}`).join(";");
+
 const string = (source, field) => (typeof source?.fields?.[field] === "string" ? source.fields[field] : "");
 
 /**
@@ -212,11 +257,29 @@ export function view(content, { publicUrl }) {
       const empty = !/<br>|<img |<table>|[^\s<>](?![^<]*>)/.test(html);
       return { html: empty ? "" : html, gap: gap(source, field, empty), attributes: fieldMarks(source, field, empty) };
     },
-    /** A picture field, with its alt text from the media library. */
+    /**
+     * A picture field, with its alt text from the media library and as the editor framed it.
+     * `srcset` names its smaller versions; use it together with `sizes`. `style` keeps the editor's
+     * focus point in view where your CSS has `object-fit: cover`. `crop` is null unless the editor cut
+     * something off: then show the `img` with `crop.style` inside the boxes of `cropBox(crop.ratio)`,
+     * as the kit's `Image` components do. `width` and `height` are the file's own, 0 when unknown.
+     */
     image(source, field) {
       const m = file(source, field);
       const shown = !!m && !isPdf(m);
-      return { src: shown ? url(m) : "", alt: shown ? m.alt ?? "" : "", gap: gap(source, field, !shown), attributes: fieldMarks(source, field, !shown) };
+      const crop = shown ? cropOf(source, field) : null;
+      const { width = 0, height = 0, widths = [] } = shown ? m : {};
+      const cuts = !!crop && width > 0 && height > 0 && (crop.width < 1 || crop.height < 1);
+      // A browser that needs 500 pixels for half a picture needs a file 1000 wide.
+      const wide = (w) => `${Math.max(1, Math.round(w * (crop?.width ?? 1)))}w`;
+      return {
+        src: shown ? url(m) : "", alt: shown ? m.alt ?? "" : "",
+        srcset: widths.length ? [...widths.map((w) => `${url(m)}?w=${w} ${wide(w)}`), `${url(m)} ${wide(width)}`].join(", ") : "",
+        width, height,
+        style: crop && !cuts ? { objectPosition: `${four(crop.focus_x * 100)}% ${four(crop.focus_y * 100)}%` } : {},
+        crop: cuts ? { ratio: (width * crop.width) / (height * crop.height), style: cropStyle(width / height, crop) } : null,
+        gap: gap(source, field, !shown), attributes: fieldMarks(source, field, !shown),
+      };
     },
     /** A file field, such as a PDF. `size` is in bytes. */
     file(source, field) {

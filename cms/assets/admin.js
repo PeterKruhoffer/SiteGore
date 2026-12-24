@@ -541,7 +541,10 @@
     if (action === "parent") return goTo(component);
     // A shared item opens beside the page, which stays as it is.
     if (action === "item") return window.open(`/admin/items/${encodeURIComponent(item)}`, "_blank");
-    if (action === "media") { const box = $("[data-media]", fieldBox(component, field) ?? document.createElement("div")); return box && chooseMedia(box); }
+    if (action === "media" || action === "crop") {
+      const box = $("[data-media]", fieldBox(component, field) ?? document.createElement("div"));
+      return box && (action === "crop" ? cropMedia(box) : chooseMedia(box));
+    }
     if (action === "move") {
       const unit = document.getElementById(`c-${component}`)?.closest("[data-node]");
       const target = $$("#editor [data-region]").find((r) => regionKey(r) === region);
@@ -966,10 +969,148 @@
   };
 
   const setMedia = (box, id, thumb) => {
+    if ($("input", box).value === id) return;
     $("input", box).value = id;
     $(".media-now", box).replaceChildren(thumb);
     $("[data-clear-media]", box).hidden = !id;
+    // A crop belongs to the picture it was made for.
+    const crop = $("[data-crop]", box);
+    if (crop) { crop.value = ""; $("[data-crop-media]", box).hidden = !id; }
     touched($("input", box));
+  };
+
+  /** A box that shows the part of a picture an editor chose, as the kits do (see kit/picture.blood). `shape`
+   *  is the picture's width by its height. */
+  const framed = (src, shape, { x, y, width: w, height: h, focus_x, focus_y }) => {
+    const width = `max(${100 / w}cqw, ${(100 * shape) / h}cqh)`, height = `max(${100 / (w * shape)}cqw, ${100 / h}cqh)`;
+    const img = el("img", { src, alt: "" });
+    Object.assign(img.style, {
+      width, height, left: `calc(${((focus_x - x) / w) * 100}cqw - ${focus_x} * ${width})`, top: `calc(${((focus_y - y) / h) * 100}cqh - ${focus_y} * ${height})`,
+    });
+    return el("div", { className: "framed" }, img);
+  };
+
+  const WHOLE = { x: 0, y: 0, width: 1, height: 1, focus_x: 0.5, focus_y: 0.5 };
+  const SHAPES = [["Free", 0], ["Wide 16:9", 16 / 9], ["Photo 3:2", 3 / 2], ["Square 1:1", 1], ["Portrait 4:5", 4 / 5], ["Tall 9:16", 9 / 16]];
+  const LEAST = 0.04; // of the picture's width or height; less is a slip of the hand
+  const clamp = (n, low, high) => Math.min(Math.max(n, low), high);
+
+  /** Lets the editor crop the picture in `box` and choose the point that stays in view. */
+  const cropMedia = async (box) => {
+    const id = $("input", box).value;
+    const input = $("[data-crop]", box);
+    const src = `/media/${id}?w=1600`;
+    const picture = el("img", { src, alt: "", draggable: false });
+    try { await picture.decode(); } catch { return toast("The picture did not load. Try again in a moment.", true); }
+    const shape = picture.naturalWidth / picture.naturalHeight;
+    let c = { ...WHOLE, ...(input.value && JSON.parse(input.value)) };
+    let ratio = 0; // the crop's width by its height, both as fractions; 0 leaves it free
+
+    const handle = (name, label) => { const b = el("button", { type: "button", className: `grab ${name}` }); b.dataset.grab = name; b.setAttribute("aria-label", label); return b; };
+    const corners = [["nw", "Top left corner"], ["ne", "Top right corner"], ["sw", "Bottom left corner"], ["se", "Bottom right corner"]];
+    const edges = [["n", "Top edge"], ["s", "Bottom edge"], ["w", "Left edge"], ["e", "Right edge"]];
+    const frame = el("div", { className: "frame" }, ...[...corners, ...edges].map(([name, label]) => handle(name, label)));
+    const focus = handle("focus", "Focus point");
+    const stage = el("div", { className: "stage" }, picture, frame, focus);
+    const shapes = el("select", {}, ...SHAPES.map(([name], i) => el("option", { value: i, textContent: name })));
+    const previews = el("div", { className: "previews" });
+    const form = el("form", { method: "dialog" },
+      el("header", { className: "head" }, el("h2", { textContent: "Crop and focus" }), el("label", {}, el("span", { textContent: "Shape" }), shapes)),
+      el("p", { className: "hint", textContent: "Drag the corners to crop. Click what must stay visible, such as a face. The file itself does not change, and other places that show it keep their own crop." }),
+      stage, previews,
+      el("div", { className: "row" }, el("button", { value: "use", className: "primary", textContent: "Use this" }), el("button", { value: "", className: "quiet", textContent: "Cancel" }),
+        el("button", { type: "button", className: "quiet", textContent: "Show the whole picture", onclick: () => { c = { ...WHOLE }; ratio = 0; shapes.value = 0; draw(); } })));
+
+    const draw = () => {
+      c.focus_x = clamp(c.focus_x, c.x, c.x + c.width);
+      c.focus_y = clamp(c.focus_y, c.y, c.y + c.height);
+      const at = (n) => `${n * 100}%`;
+      Object.assign(frame.style, { left: at(c.x), top: at(c.y), width: at(c.width), height: at(c.height) });
+      Object.assign(focus.style, { left: at(c.focus_x), top: at(c.focus_y) });
+      frame.classList.toggle("locked", ratio > 0);
+      previews.replaceChildren(...[["Wide", 5 / 2], ["Square", 1], ["Tall", 3 / 5]].map(([name, by]) => {
+        const shown = framed(src, shape, c);
+        shown.style.aspectRatio = by;
+        return el("figure", {}, shown, el("figcaption", { textContent: name }));
+      }));
+    };
+
+    /** Moves an edge or corner `grab` to the point (x, y), from the crop `from`. */
+    const resize = (grab, from, x, y) => {
+      const right = from.x + from.width, bottom = from.y + from.height;
+      let left = from.x, top = from.y, r = right, b = bottom;
+      if (grab.includes("w")) left = clamp(x, 0, right - LEAST);
+      if (grab.includes("e")) r = clamp(x, from.x + LEAST, 1);
+      if (grab.includes("n")) top = clamp(y, 0, bottom - LEAST);
+      if (grab.includes("s")) b = clamp(y, from.y + LEAST, 1);
+      let width = r - left, height = b - top;
+      if (ratio) {
+        // The corner across stays put, and the picture's edges bound both sides.
+        const roomX = grab.includes("w") ? right : 1 - from.x, roomY = grab.includes("n") ? bottom : 1 - from.y;
+        width = Math.min(Math.max(width, height * ratio), roomX, roomY * ratio);
+        height = width / ratio;
+        if (grab.includes("w")) left = right - width;
+        if (grab.includes("n")) top = bottom - height;
+      }
+      Object.assign(c, { x: left, y: top, width, height });
+    };
+    const move = (from, dx, dy) => Object.assign(c, { x: clamp(from.x + dx, 0, 1 - from.width), y: clamp(from.y + dy, 0, 1 - from.height) });
+
+    const point = (event) => { const r = stage.getBoundingClientRect(); return [(event.clientX - r.left) / r.width, (event.clientY - r.top) / r.height]; };
+    let held = null;
+    stage.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      const grab = event.target.dataset.grab ?? "";
+      (grab ? event.target : focus).focus({ preventScroll: true });
+      stage.setPointerCapture(event.pointerId);
+      const [x, y] = point(event);
+      held = { grab, x, y, from: { ...c }, inside: x >= c.x && x <= c.x + c.width && y >= c.y && y <= c.y + c.height, moved: false, at: [event.clientX, event.clientY] };
+    });
+    stage.addEventListener("pointermove", (event) => {
+      if (!held) return;
+      if (!held.moved && Math.hypot(event.clientX - held.at[0], event.clientY - held.at[1]) < 4) return;
+      held.moved = true;
+      const [x, y] = point(event);
+      // From where the handle was, so that a press beside its middle does not make it jump.
+      const dx = x - held.x, dy = y - held.y, f = held.from;
+      if (held.grab === "focus") Object.assign(c, { focus_x: f.focus_x + dx, focus_y: f.focus_y + dy });
+      else if (held.grab) resize(held.grab, f, (held.grab.includes("w") ? f.x : f.x + f.width) + dx, (held.grab.includes("n") ? f.y : f.y + f.height) + dy);
+      else if (held.inside) move(f, dx, dy);
+      draw();
+    });
+    stage.addEventListener("pointerup", () => {
+      if (held && !held.moved && !held.grab && held.inside) { Object.assign(c, { focus_x: held.x, focus_y: held.y }); draw(); }
+      held = null;
+    });
+    stage.addEventListener("pointercancel", () => { if (held) { c = held.from; held = null; draw(); } });
+    stage.addEventListener("keydown", (event) => {
+      const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+      const grab = event.target.dataset.grab;
+      if (!step || !grab) return;
+      event.preventDefault();
+      const [dx, dy] = step.map((n) => n * (event.shiftKey ? 0.05 : 0.01));
+      if (grab === "focus") Object.assign(c, { focus_x: c.focus_x + dx, focus_y: c.focus_y + dy });
+      else resize(grab, { ...c }, (grab.includes("w") ? c.x : c.x + c.width) + dx, (grab.includes("n") ? c.y : c.y + c.height) + dy);
+      draw();
+    });
+    shapes.addEventListener("change", (event) => {
+      event.stopPropagation();
+      ratio = SHAPES[shapes.value][1] / shape;
+      if (ratio) {
+        // The largest of that shape, around the focus point.
+        const width = Math.min(1, ratio), height = width / ratio;
+        Object.assign(c, { width, height, x: clamp(c.focus_x - width / 2, 0, 1 - width), y: clamp(c.focus_y - height / 2, 0, 1 - height) });
+      }
+      draw();
+    });
+    draw();
+    if ((await modal(form, "crop")) !== "use") return;
+    const kept = Object.fromEntries(Object.keys(WHOLE).map((key) => [key, Math.round(c[key] * 1e4) / 1e4]));
+    const plain = Object.keys(WHOLE).every((key) => kept[key] === WHOLE[key]);
+    input.value = plain ? "" : JSON.stringify({ media: id, ...kept });
+    $(".media-now", box).replaceChildren(framed(src.replace("1600", "480"), shape, c));
+    touched(input);
   };
 
   /** Opens the list at `url` in a dialog. Resolves to what `read` makes of the button that was pressed, or null.
@@ -1023,7 +1164,7 @@
       const isPdf = media.content_type === "application/pdf";
       if (isPdf && kind === "image") return toast("Choose an image here, not a PDF.", true);
       if (!isPdf && kind === "pdf") return toast("Choose a PDF here, not an image.", true);
-      pick({ id: media.id, filename: media.filename, thumb: isPdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}`, alt: "" }) });
+      pick({ id: media.id, filename: media.filename, thumb: isPdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}?w=480`, alt: "" }) });
     });
   });
 
@@ -1262,6 +1403,7 @@
     }
     if ((t = hit("[data-find-item]"))) { const found = await findChoice(t.dataset.findItem); return found && addItem(t.closest("[data-items]"), found.value, found.label); }
     if ((t = hit("[data-choose-media]"))) return chooseMedia(t.closest("[data-media]"));
+    if ((t = hit("[data-crop-media]"))) return cropMedia(t.closest("[data-media]"));
     if ((t = hit("[data-clear-media]"))) return setMedia(t.closest("[data-media]"), "", el("span", { className: "none", textContent: "Nothing chosen" }));
     if ((t = hit("[data-remove-item]"))) { const list = t.closest("[data-items]"); t.closest("li").remove(); return touched(list); }
     if ((t = hit("[data-width]"))) {

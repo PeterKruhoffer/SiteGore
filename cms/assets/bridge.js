@@ -6,8 +6,8 @@
 // components work the same) and each element that shows one field with data-sg-field="<name>",
 // or "<group>/<index>/<field>" inside a group. An element marked data-sg-empty shows a gap for
 // an empty field; typing replaces it. Only fields the CMS names as text, long text or rich text
-// are typed in place; a picture the CMS names as media offers its picker, and the rest open in
-// the form. An element marked data-sg-item="<id>" (and data-sg-item-name) shows a shared item:
+// are typed in place; a picture the CMS names as media offers its picker and cropping, and the rest
+// open in the form. An element marked data-sg-item="<id>" (and data-sg-item-name) shows a shared item:
 // it says so and offers to open the item.
 //
 // A component is dragged by its name in the toolbar. It can go beside any component whose region
@@ -17,7 +17,7 @@
 // Messages are {sitegore: true, type, …}, and go only to and from the CMS this script came from:
 //   to the CMS    ready | scrolled {y} | select {component, field, inPage} | editing {on}
 //                 edit {component, field, value} | paste {html, text, component, field, room, inCell} | act {action, component}
-//                 act {action: "media", component, field} | act {action: "item", item}
+//                 act {action: "media" | "crop", component, field} | act {action: "item", item}
 //                 act {action: "move", component, region, before} | wide, when pasted cells make a table too wide
 //   from the CMS  model {fields, parts, regions, formats, icons, limits} | highlight {component, scroll} | scroll {y} | insert {html}
 (() => {
@@ -309,7 +309,10 @@
       offerBar.replaceChildren(name, button(`Open ${item.dataset.sgItemName} in a new tab`, "Open item ↗", () => send({ type: "act", action: "item", item: item.dataset.sgItem })));
     } else {
       name.textContent = "Picture";
-      offerBar.replaceChildren(name, button("Choose another picture", "Change picture", () => send({ type: "act", action: "media", component: idOf(picture), field: picture.dataset.sgField })));
+      const act = (action) => () => send({ type: "act", action, component: idOf(picture), field: picture.dataset.sgField });
+      // An empty field shows a gap, which has nothing to crop.
+      const crop = picture.matches("[data-sg-empty]") ? [] : [button("Crop the picture and choose what stays visible", "Crop", act("crop"))];
+      offerBar.replaceChildren(name, button("Choose another picture", "Change picture", act("media")), ...crop);
     }
     place();
   };

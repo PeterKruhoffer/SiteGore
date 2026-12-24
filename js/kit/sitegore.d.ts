@@ -40,6 +40,24 @@ export interface Media {
   /** In bytes. */
   size: number;
   alt: string;
+  /** An image's size in pixels. Left out when the CMS does not know it, or has not measured it yet. */
+  width?: number;
+  height?: number;
+  /** The widths there are smaller versions of. Add `?w=960` to its address for one. */
+  widths?: number[];
+}
+/**
+ * How an editor framed the picture in one place, as fractions of its width and height. The field `image`
+ * keeps the picture's ID, and `image.crop` beside it this. The focus point must stay in view.
+ */
+export interface Crop {
+  media: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  focus_x: number;
+  focus_y: number;
 }
 export interface PageLink {
   id: string;
@@ -146,6 +164,12 @@ export function origin(url: string): string;
 export function previewHeaders(publicUrl: string): Record<string, string>;
 export function bridgeUrl(publicUrl: string): string;
 
+/** Style properties, named as React names them. */
+export type Style = Record<string, string>;
+export function cssText(style: Style): string;
+/** The styles of the elements around a cropped picture, the outermost first; see the kit's `Image`. */
+export function cropBox(ratio: number, size?: { width?: number | string; height?: number | string }): { box: Style; shape: Style; inside: Style };
+
 /** What fields are read from: a component, the page, a group entry or a shared item. */
 export type Source = { fields: Fields; path?: string };
 /** Attributes for the bridge; empty on live pages. */
@@ -160,7 +184,19 @@ export interface View {
   region(name: string, parent?: { id: string }): { components: Component[]; attributes: Marks };
   text(source: Source, field: string): Gap & { value: string };
   richText(source: Source, field: string): Gap & { html: string };
-  image(source: Source, field: string): Gap & { src: string; alt: string };
+  image(source: Source, field: string): Gap & {
+    src: string;
+    alt: string;
+    /** Its files by width, for `srcset` together with `sizes`; "" without smaller versions. */
+    srcset: string;
+    /** In pixels; 0 when unknown. */
+    width: number;
+    height: number;
+    /** Keeps the editor's focus point in view where your CSS has `object-fit: cover`. */
+    style: Style;
+    /** Set when the editor cut something off: the style of the `img` inside the boxes of `cropBox`. */
+    crop: { ratio: number; style: Style } | null;
+  };
   file(source: Source, field: string): Gap & { href: string; filename: string; size: number };
   link(source: Source, field: string): PageLink | null;
   entries(source: Source, field: string): (Source & { path: string })[];

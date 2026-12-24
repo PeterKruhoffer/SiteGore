@@ -1,0 +1,83 @@
+/// Cropping an image in one place, and the point that stays in view.
+namespace sitegore
+
+fn crop_type() -> ItemType {
+    ItemType { id: "t", name: "T", fields: [
+        Field { name: "photo", label: "Photo", kind: .Media }, Field { name: "title", label: "Title", kind: .Text },
+        Field { name: "rows", label: "Rows", kind: .Group, fields: [Field { name: "photo", label: "Row photo", kind: .Media }] },
+    ] }
+}
+
+fn cropped(raw: str) -> std.json.Value { convert_markup(crop_type().fields, std.json.Value.parse(raw) ?? .Null) }
+
+/// What is wrong with the photo and crop in `raw` once it is tidied.
+fn crop_faults(raw: str) -> Vec<str> {
+    let known = Known {}
+    known.media.insert("m1", "image/png")
+    [p.message.clone() for p in check_item(Item { id: "i", type_id: "t", name: "I", fields: cropped(raw), revision: 1 }, crop_type(), known)]
+}
+
+test "a crop is stored whole, and goes with the picture it was made for" {
+    assert cropped(r#"{"photo":"m1","photo.crop":{"media":"m1","x":0.123456,"width":0.5}}"#).encode()
+        == r#"{"photo":"m1","photo.crop":{"media":"m1","x":0.1235,"y":0.0,"width":0.5,"height":1.0,"focus_x":0.3735,"focus_y":0.5}}"#
+    // Another picture, none at all, or a crop that changes nothing leaves no crop; in groups too.
+    assert cropped(r#"{"photo":"m2","photo.crop":{"media":"m1","width":0.5}}"#).encode() == r#"{"photo":"m2"}"#
+    assert cropped(r#"{"title":"x","photo.crop":{"media":"m1","width":0.5}}"#).encode() == r#"{"title":"x"}"#
+    assert cropped(r#"{"photo":"m1","photo.crop":{"media":"m1","x":0,"width":1,"focus_y":0.5}}"#).encode() == r#"{"photo":"m1"}"#
+    assert cropped(r#"{"rows":[{"photo":"m1","photo.crop":{"media":"m9"}},{"photo":"m1","photo.crop":null}]}"#).encode() == r#"{"rows":[{"photo":"m1"},{"photo":"m1"}]}"#
+}
+
+test "a crop outside its picture, or a focus point outside the crop, is refused" {
+    assert crop_faults(r#"{"photo":"m1","photo.crop":{"media":"m1","x":0.25,"y":0.5,"width":0.75,"height":0.5,"focus_x":1,"focus_y":0.5}}"#).len() == 0
+    for wrong in [
+        r#"{"media":"m1","x":0.6,"width":0.5}"#, r#"{"media":"m1","y":-0.1,"height":0.5}"#, r#"{"media":"m1","width":0}"#, r#"{"media":"m1","width":1.5}"#,
+        r#"{"media":"m1","width":0.5,"focus_x":0.6}"#, r#"{"media":"m1","height":0.5,"y":0.5,"focus_y":0.4}"#,
+        r#"{"media":"m1","width":"half"}"#, r#"{"width":0.5}"#, r#""m1""#,
+    ] {
+        assert crop_faults("{\"photo\":\"m1\",\"photo.crop\":$wrong}").len() == 1
+        assert crop_faults("{\"rows\":[{\"photo\":\"m1\",\"photo.crop\":$wrong}]}").len() == 1
+    }
+}
+
+test "a translation's own picture does not take the main one's crop" {
+    let def = crop_type()
+    let item = Item {
+        id: "i", type_id: "t", name: "I", revision: 1, fields: cropped(r#"{"photo":"m1","photo.crop":{"media":"m1","width":0.5}}"#),
+        translations: .Some([
+            ItemTranslation { language: "da", fields: cropped(r#"{"photo":"m2"}"#) }, ItemTranslation { language: "de", fields: cropped(r#"{"title":"Hallo"}"#) },
+            ItemTranslation { language: "sv", fields: cropped(r#"{"photo":"m1","photo.crop":{"media":"m1","width":0.25}}"#) },
+        ]),
+    }
+    assert item_in(item, def, "da").1.encode() == r#"{"photo":"m2"}"#
+    let widths = [match kit.crop_of(item_in(item, def, l).1, "photo") { .Some(c) => c.width, .None => 0.0 } for l in ["", "de", "sv"]]
+    assert widths == [0.5, 0.5, 0.25]
+}
+
+test "one picture on two pages keeps two crops, which sites get beside its ID" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let m = add_media(boss(), "a.png", b"\x89PNG\r\n\x1a\nA")?
+            for (slug, x) in [("/one", 0.1f64), ("/two", 0.4)] {
+                let p = page_at("P", slug)?
+                p.components = [Component { id: "c", type_id: "hero", slot: "main", fields: std.json.Value.parse("{\"title\":\"T\",\"image\":\"${m.id}\",\"image.crop\":{\"media\":\"${m.id}\",\"x\":$x,\"width\":0.5}}")? }]
+                let saved = save_page(boss(), move p)?
+                publish_page(boss(), saved.id, saved.revision, .None, .None)?
+            }
+            for (slug, x) in [("/one", 0.1f64), ("/two", 0.4)] {
+                let .Some(content) = live_content(slug)? else { assert false; return }
+                let fields = content.page.components[0].fields
+                assert text_of(fields, "image") == m.id
+                let .Some(c) = kit.crop_of(fields, "image") else { assert false; return }
+                assert c.x == x && c.focus_x == x + 0.25
+            }
+            // Asking a listing for the image brings its crop along.
+            let q = Query.parse("fields=image", true)?
+            assert q.pick(cropped("{\"image\":\"a\",\"image.crop\":{\"media\":\"a\"},\"title\":\"x\"}")).encode() == r#"{"image":"a","image.crop":{"media":"a"}}"#
+        }
+    }
+}

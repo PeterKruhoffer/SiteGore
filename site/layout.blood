@@ -279,19 +279,16 @@ priv fn article(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs 
     let author = refs.item_of(sitegore.kit.text(f, "author"))
     let byline = match author {
         .Some(a) => {
-            let portrait = v.media_url(sitegore.kit.text(a.fields, "portrait"))
-            let face = sitegore.kit.html.when(portrait.len() > 0, html"<img class=\"byline__face\" src=\"$portrait\" alt=\"\" width=\"44\" height=\"44\">")
+            let face = image(v, refs, a.fields, "portrait", sitegore.kit.PictureOptions { sizes: "44px", class: "byline__face", alt: .Some(""), width: 44, height: 44 })
             html"<span class=\"byline\"${v.marks.field("author")}${v.marks.item(a)}>$face<span><span class=\"byline__name\">${a.name}</span><span class=\"byline__role\">${sitegore.kit.text(a.fields, "role")}</span></span></span>"
         },
         .None => sitegore.kit.html.none(),
     }
-    let image = v.media_url(sitegore.kit.text(f, "image"))
-    let alt = match refs.media_of(sitegore.kit.text(f, "image")) { .Some(m) => m.alt.clone(), .None => "" }
-    let picture = sitegore.kit.html.when(image.len() > 0, html"<figure class=\"article__image\"><img src=\"$image\" alt=\"$alt\" width=\"960\" height=\"600\"${v.marks.field("image")}></figure>")
+    let shown = image(v, refs, f, "image", sitegore.kit.PictureOptions { sizes: "(min-width: 1220px) 1124px, 92vw", mark: v.marks.field("image") })
+    let picture = sitegore.kit.html.when(shown.as_str().len() > 0, html"<figure class=\"article__image\">$shown</figure>")
     let bio = match author {
         .Some(a) => {
-            let portrait = v.media_url(sitegore.kit.text(a.fields, "portrait"))
-            let face = sitegore.kit.html.when(portrait.len() > 0, html"<img src=\"$portrait\" alt=\"\" width=\"96\" height=\"96\">")
+            let face = image(v, refs, a.fields, "portrait", sitegore.kit.PictureOptions { sizes: "96px", alt: .Some(""), width: 96, height: 96 })
             html"<aside class=\"author-card\"${v.marks.field("author")}${v.marks.item(a)}>$face<div><p class=\"eyebrow\">Written by</p><h2>${a.name}</h2><p>${sitegore.kit.text(a.fields, "bio")}</p></div></aside>"
         },
         .None => sitegore.kit.html.none(),

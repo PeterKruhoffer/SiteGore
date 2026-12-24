@@ -52,6 +52,10 @@ pub fn Form.values(f: Form, defs: Vec<Field>, prefix: str) -> std.json.Value fai
             },
             .Text | .Textarea | .Url | .Richtext | .Media | .File | .Date | .Select | .Page | .Item => if raw.len() > 0 {
                 out.push(def.name, std.json.Value.Str(raw))
+                let crop = f.get(kit.crop_key(name))
+                if def.kind == .Media && crop.len() > 0 {
+                    out.push(kit.crop_key(def.name), std.json.Value.parse(crop) catch { _ => fail .Bad { message: "The crop of ${def.label} is damaged. Crop the image again" } })
+                }
             },
         }
     }
@@ -119,7 +123,7 @@ fn input(def: Field, values: std.json.Value, name: str, ch: Choices) -> kit.html
         },
         .Items => items_input(def, values, name, label, ch),
         .Richtext => rich_input(name, raw, label, def, ch.site, counted, help),
-        .Media | .File => media_input(def.kind, name, raw, label, ch, help),
+        .Media | .File => media_input(def.kind, name, raw, label, ch, help, def.kind == .Media, kit.crop_of(values, def.name)),
         .Group => group_input(def, values, name, label, ch),
     }
 }
@@ -185,22 +189,29 @@ fn rich_input(name: str, raw: str, label: kit.html.Html, def: Field, site: str, 
 
 priv fn rich_tool(features: Vec<str>, feature: str, move button: kit.html.Html) -> kit.html.Html { kit.html.when(features.contains(feature), button) }
 
-fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choices, help: kit.html.Html) -> kit.html.Html {
+/// `framed` lets the editor crop an image here, as `crop` says it is now.
+fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choices, help: kit.html.Html, framed: bool = false, crop: Option<kit.Crop> = .None) -> kit.html.Html {
     let what = if kind == .File { "file" } else { "image" }
-    let shown = match ch.media.find({ m => m.id == raw }) {
-        .Some(m) => media_thumb(m),
+    let chosen = ch.media.find({ m => m.id == raw })
+    let shown = match chosen {
+        .Some(m) => media_thumb(m, crop),
         .None => if raw.len() > 0 { kit.html"<span class=\"none\">This file is gone</span>" } else { kit.html"<span class=\"none\">No $what chosen</span>" },
     }
+    let frame = kit.html.when(framed, kit.html"""
+        <input type="hidden" name="${kit.crop_key(name)}" value="${match crop { .Some(c) => std.json.encode<kit.Crop>(c), .None => "" }}" data-crop><button type="button" class="quiet" data-crop-media${flag("hidden", chosen is .None)}>Crop and focus</button>
+        """)
     kit.html"""
         <div class="field" data-field="$name"><span>$label</span><div class="media-field" data-media="$what">
         <input type="hidden" name="$name" value="$raw"><div class="media-now">$shown</div>
-        <div class="row"><button type="button" class="quiet" data-choose-media>Choose $what</button><button type="button" class="quiet" data-clear-media${flag("hidden", raw.len() == 0)}>Remove</button></div></div>$help</div>
+        <div class="row"><button type="button" class="quiet" data-choose-media>Choose $what</button>$frame<button type="button" class="quiet" data-clear-media${flag("hidden", raw.len() == 0)}>Remove</button></div></div>$help</div>
         """
 }
 
-pub fn media_thumb(m: Media) -> kit.html.Html {
+/// A file as a small picture.
+pub fn media_thumb(m: Media, crop: Option<kit.Crop> = .None) -> kit.html.Html {
     if m.content_type == "application/pdf" { return kit.html"<span class=\"pdf\">${icon("file")}<span>${m.filename}</span></span>" }
-    kit.html"<img src=\"/media/${m.id}\" alt=\"${m.alt}\" loading=\"lazy\">"
+    let shown = kit.Media { id: m.id.clone(), alt: m.alt.clone(), width: m.width ?? 0, height: m.height ?? 0, widths: m.widths.clone() }
+    kit.picture("", shown, crop, kit.PictureOptions { lazy: true, sizes: "200px" })
 }
 
 fn group_input(def: Field, values: std.json.Value, name: str, label: kit.html.Html, ch: Choices) -> kit.html.Html {

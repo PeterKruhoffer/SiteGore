@@ -23,10 +23,12 @@ pub fn content_of(snap: Snapshot, drafts: bool) -> Content needs { sql.Db } fail
     let refs = page_refs(snap.page, snap.template, snap.component_types)
     let items = resolve_items(refs.items, drafts, snap.page.language)?
     add_item_pages(items, mut refs)
+    let media = snap.media.clone()
+    add_sizes(mut media)?
     let all = languages()?
     Content {
         page: snap.page.clone(), template: snap.template.clone(), component_types: snap.component_types.clone(),
-        media: snap.media.clone(), links: live_links(refs.pages, snap.page.language)?, items,
+        media, links: live_links(refs.pages, snap.page.language)?, items,
         language: language_code(all, snap.page.language), translations: if all.len() == 0 { [] } else { live_versions(all, snap.page)? },
     }
 }
