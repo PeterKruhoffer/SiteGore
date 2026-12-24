@@ -210,7 +210,7 @@ priv fn definition_screen(ctx: Ctx, kind: str, id: str, seen: str, title: str, n
     let remove = kit.html.when(!fresh, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete $name?\">${icon("trash")}Delete</button>")
     let shown = if fresh { title } else { name }
     screen(ctx, shown, "/admin/structure", false, kit.html"""
-        <form class="definition" method="post" action="/admin/structure/$kind/$id">${token(ctx)}<input type="hidden" name="revision" value="$seen"><button name="do" value="save" hidden></button>
+        <form class="definition" data-keep method="post" action="/admin/structure/$kind/$id">${token(ctx)}<input type="hidden" name="revision" value="$seen"><button name="do" value="save" hidden></button>
         <header class="head"><a class="back" href="/admin/structure" aria-label="Structure">${icon("back")}</a><h1>$shown</h1><button name="do" value="save" class="primary">Save</button></header>
         <div class="two"><label class="field"><span>Name</span><input name="name" value="$name"></label>$id_field</div>
         <label class="field"><span>Description for editors</span><input name="description" value="$description"></label>$extra

@@ -196,7 +196,7 @@ fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -
         <div class="nav">$main</div><div class="nav system">$system</div>
         <div class="nav me">${nav_link("/admin/account", a.name, "account", section, 0)}
         <form method="post" action="/admin/logout">${token(ctx)}<button class="nav-link">${icon("out")}<span>Sign out</span></button></form></div></nav>
-        <main id="main">$notice$body</main></body></html>
+        <main id="main" tabindex="-1">$notice$body</main></body></html>
         """.page(200)
 }
 
@@ -204,6 +204,18 @@ priv fn nav_link(href: str, label: str, name: str, section: str, count: i64) -> 
     let here = if href == section { kit.html" aria-current=\"page\"" } else { kit.html.none() }
     let badge = kit.html.when(count > 0, kit.html"<b class=\"count\">$count</b>")
     kit.html"<a class=\"nav-link\" href=\"$href\"$here>${icon(name)}<span>$label</span>$badge</a>"
+}
+
+/// Who saved the page or shared item last, for the member who has it open too; "" when they did.
+fn saved_by(ctx: Ctx, table: str, id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let by = if table == "pages" { sql"SELECT updated_by FROM pages WHERE id = $id".scalar_opt<str>()? } else { sql"SELECT updated_by FROM items WHERE id = $id".scalar_opt<str>()? }
+    let who = by ?? ""
+    if who == ctx.actor.id { "" } else { member_name(who)? }
+}
+
+/// A member's name, or the ID of one who is gone.
+fn member_name(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name FROM members WHERE id = $id".scalar_opt<str>()? ?? id
 }
 
 /// The hidden field that proves a post came from this admin.

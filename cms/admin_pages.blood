@@ -475,6 +475,14 @@ priv fn region_block(o: Outline, r: Region, parent: Option<Component>, depth: u6
         """
 }
 
+/// A tab above the form. Preview shows on small screens only, where the page has no room beside the form.
+priv fn tab(name: str, label: str, mark: kit.html.Html) -> kit.html.Html {
+    let first = name == "content"
+    let small = kit.html.when(name == "preview", kit.html" class=\"only-small\"")
+    let pane = if name == "preview" { "canvas" } else { "pane-$name" }
+    kit.html"<button type=\"button\" role=\"tab\" id=\"tab-$name\"$small data-tab=\"$name\" aria-controls=\"$pane\" aria-selected=\"${if first { "true" } else { "false" }}\" tabindex=\"${if first { "0" } else { "-1" }}\">$label$mark</button>"
+}
+
 fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let k = known()?
     let page = followed_page(load_page(ctx.actor, id)?, k)?
@@ -521,17 +529,17 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
     let publisher = ctx.actor.can_publish()
     let main_action = if publisher { "Publish" } else { "Submit for review" }
     screen(ctx, page.title, "/admin", true, kit.html"""
-        <form id="editor" class="editor" method="post" action="/admin/pages/$id" data-autosave data-page="$id">${token(ctx)}
+        <form id="editor" class="editor" method="post" action="/admin/pages/$id" data-autosave data-page="$id" data-saved-by="${saved_by(ctx, "pages", id)?}">${token(ctx)}
         <button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${page.revision}">
         <header class="bar"><a class="back" href="/admin" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
-        <span class="save-state" data-save-state role="status">Saved</span>
+        <span class="save-state" data-save-state>Saved</span>
         <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}Undo</button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
         <div class="cols"><section class="panel">${version_bar(ctx, page)?}${outdated_banner(ctx, page)?}${banners(ctx, page, schedule, review, live)?}
-        <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="content" aria-selected="true">Content</button><button type="button" role="tab" data-tab="details" aria-selected="false">Page<span class="dot" data-page-dot title="Something is missing"${flag("hidden", !problems.any({ p => p.at.len() == 0 }))}></span></button><button type="button" role="tab" data-tab="search" aria-selected="false">Search</button><button type="button" role="tab" class="only-small" data-tab="preview" aria-selected="false">Preview</button><a href="/admin/pages/$id/history">History</a></div>
-        <div data-pane="content">$regions</div>
-        <div data-pane="details" hidden>${details_pane(page, template, ch, old_addresses_of(id)?)}${page_tools(ctx, page, has_live, live)}</div>
-        <div data-pane="search" hidden>${search_pane(page, ch)}</div></section>
-        <section class="canvas">$canvas</section></div>
+        <div class="tabs"><div role="tablist" aria-label="Parts of the page">${tab("content", "Content", kit.html.none())}${tab("details", "Page", kit.html"<span class=\"dot\" data-page-dot role=\"img\" aria-label=\"Something is missing\" title=\"Something is missing\"${flag("hidden", !problems.any({ p => p.at.len() == 0 }))}></span>")}${tab("search", "Search", kit.html.none())}${tab("preview", "Preview", kit.html.none())}</div><a href="/admin/pages/$id/history">History</a></div>
+        <div data-pane="content" id="pane-content" role="tabpanel" aria-labelledby="tab-content">$regions</div>
+        <div data-pane="details" id="pane-details" role="tabpanel" aria-labelledby="tab-details" hidden>${details_pane(page, template, ch, old_addresses_of(id)?)}${page_tools(ctx, page, has_live, live)}</div>
+        <div data-pane="search" id="pane-search" role="tabpanel" aria-labelledby="tab-search" hidden>${search_pane(page, ch)}</div></section>
+        <section class="canvas" id="canvas" aria-label="Preview">$canvas</section></div>
         ${publish_dialog(page, problems, publisher, main_action)}
         ${paths_list(ch)}</form>
         """)
@@ -610,7 +618,7 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
                 else {
                     kit.html"""
                         ${item_choices(publish_plan(ctx.actor, page, false)?.items, "with-item", true)}
-                        <label class="field"><span>Feedback</span><textarea name="feedback" rows="2"></textarea></label>
+                        <label class="field"><span>Feedback</span><textarea name="feedback" rows="2" data-keep></textarea></label>
                         <div class="row"><button name="do" value="approve:${r.submission_id}" class="primary">Approve and publish</button><button name="do" value="reject:${r.submission_id}">Request changes</button></div>
                         """
                 }

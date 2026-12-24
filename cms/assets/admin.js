@@ -13,25 +13,29 @@
   // ---- Messages ----
 
   let toastTimer;
-  const toast = (text, bad = false) => {
+  /** Shows `text`, with a link when there is something to do elsewhere: such a message stays. */
+  const toast = (text, bad = false, link) => {
     $(".toast")?.remove();
-    const note = el("p", { className: bad ? "toast bad" : "toast", role: bad ? "alert" : "status", textContent: text });
+    const note = el("p", { className: bad ? "toast bad" : "toast", role: bad ? "alert" : "status" }, text, ...(link ? [" ", link] : []));
     document.body.append(note);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => note.remove(), bad ? 9000 : 4000);
+    if (!link) toastTimer = setTimeout(() => note.remove(), bad ? 9000 : 4000);
   };
 
   /** Shows a dialog made of `content` and resolves with the value it closes with. */
   const modal = (content, className = "") => new Promise((resolve) => {
     const dialog = el("dialog", { className }, content);
     document.body.append(dialog);
+    const title = $("h2, p", content);
+    if (title) { title.id = "dialog-title"; dialog.setAttribute("aria-labelledby", title.id); }
     dialog.addEventListener("close", () => { dialog.remove(); resolve(dialog.returnValue); });
     dialog.showModal();
   });
 
-  const ask = async (question) => {
+  /** Asks before doing something. The button says what it does, as the one that was pressed did. */
+  const ask = async (question, action) => {
     const form = el("form", { method: "dialog" }, el("p", { textContent: question }),
-      el("div", { className: "row" }, el("button", { value: "yes", className: "primary", textContent: "Yes, continue" }), el("button", { value: "", className: "quiet", textContent: "Cancel" })));
+      el("div", { className: "row" }, el("button", { value: "yes", className: "primary", textContent: action }), el("button", { value: "", className: "quiet", textContent: "Cancel" })));
     return (await modal(form, "ask")) === "yes";
   };
 
@@ -42,7 +46,53 @@
 
   const openIds = () => new Set($$("details[id][open]").map((d) => d.id));
 
-  const swap = (doc, url) => {
+  // ---- Keeping the keyboard's place when the page is swapped ----
+
+  const FILLABLE = 'input:not([type="hidden"], [type="file"]), select:not([data-block], [data-add-item]), textarea:not([hidden]), .rich-body';
+  const fieldName = (control) => control.name || control.closest("[data-field]")?.dataset.field || "";
+  const fieldNames = () => new Set($$("#main [name], #main [data-field]").map((node) => node.name || node.dataset.field));
+  const doButton = (value) => $$('#main button[name="do"]').find((b) => b.value === value && !b.disabled);
+
+  /** The button to stand on after `button` did its work: itself, where its row went, or a neighbour. */
+  const nextStop = (button) => {
+    const row = /^([a-z-]+):(.+)\.(\d+)$/.exec(button.value);
+    if (row && /(up|down)$/.test(row[1])) {
+      const to = `${row[2]}.${Number(row[3]) + (row[1].endsWith("up") ? -1 : 1)}`;
+      return doButton(`${row[1]}:${to}`) ?? doButton(`${row[1].endsWith("up") ? row[1].replace(/up$/, "down") : row[1].replace(/down$/, "up")}:${to}`);
+    }
+    if (row && /(remove|drop)$/.test(row[1])) {
+      return doButton(button.value) ?? doButton(`${row[1]}:${row[2]}.${Number(row[3]) - 1}`) ?? doButton(`${row[1] === "drop" ? "add" : "entry-add"}:${row[2]}`);
+    }
+    const again = doButton(button.value);
+    if (again) return again;
+    // Hiding a component leaves a button that shows it, and the other way around.
+    const flip = /^(hide|show):(.+)$/.exec(button.value);
+    return flip && doButton(`${flip[1] === "hide" ? "show" : "hide"}:${flip[2]}`);
+  };
+
+  /** Puts the focus on the first field a button added, or else back where it was. */
+  const keepPlace = (button, before, beside) => {
+    if (!button) return;
+    const added = /(^|-)(add|copy)(:|-|$)/.test(button.value) && $$(FILLABLE, $("#main")).find((control) => !before.has(fieldName(control)));
+    if (added) {
+      for (let up = added; up; up = up.parentElement) if (up.matches("details")) up.open = true;
+      added.focus({ preventScroll: true });
+      return added.scrollIntoView({ block: "center" });
+    }
+    const card = beside && document.getElementById(beside);
+    (nextStop(button) ?? (card && $("summary", card)) ?? $(".region .add-menu > summary, .bar .primary, .head .primary"))?.focus({ preventScroll: true });
+  };
+
+  /** What to stand on when the component of `button` is gone: the one after it, or before it. */
+  const besideOf = (button) => {
+    const node = button?.value.startsWith("remove:") && button.closest("[data-node]");
+    const next = node && (node.nextElementSibling ?? node.previousElementSibling ?? node.parentElement.closest("[data-node]"));
+    return next ? `c-${next.dataset.node}` : "";
+  };
+
+  const swap = (doc, url, button) => {
+    const before = fieldNames();
+    const beside = besideOf(button);
     const samePage = location.pathname === new URL(url).pathname;
     const editor = $("#editor");
     const next = $("#editor", doc);
@@ -78,21 +128,49 @@
         for (const other of $$("[data-component][open]")) other.open = false;
         reveal(added);
       }
-    } else window.scrollTo(0, 0);
+      keepPlace(button, before, beside);
+    } else {
+      window.scrollTo(0, 0);
+      ($("#main [autofocus]") ?? $("#main")).focus({ preventScroll: true });
+    }
     if (note) toast(note.textContent);
   };
 
-  const send = (form, name, value, accept) => {
+  /** Takes the form token of the session this browser has now. False when that is no news. */
+  const renew = async () => {
+    const res = await fetch("/admin/account");
+    const token = $('meta[name="csrf"]', parse(await res.text()))?.content;
+    if (!token || token === csrf()) return false;
+    $('meta[name="csrf"]').content = token;
+    for (const input of $$('input[name="csrf"]')) input.value = token;
+    return true;
+  };
+
+  /** Posts, and once more when the member signed in again since the page was opened. */
+  const posted = async (post) => {
+    const res = await post();
+    return [401, 403].includes(res.status) && (await renew()) ? post() : res;
+  };
+
+  const send = (form, name, value, accept) => posted(() => {
     const body = new URLSearchParams(new FormData(form));
     if (name) body.set(name, value);
     return fetch(form.getAttribute("action") || location.pathname, { method: "POST", body, headers: { Accept: accept } });
+  });
+
+  /** Says why the CMS refused something. */
+  const refused = (status, doc) => {
+    if (status !== 401) return toast(errorIn(doc), true);
+    signedOut = true;
+    toast("You are signed out. What you typed is still here, and is saved once you", true, el("a", { href: "/admin/login", target: "_blank", textContent: "sign in again" }));
   };
 
   const submit = async (form, button) => {
-    if (button?.dataset.confirm && !(await ask(button.dataset.confirm))) return;
+    if (button?.dataset.confirm && !(await ask(button.dataset.confirm, button.textContent.trim()))) return;
     if (form.matches("[data-autosave]")) {
       if (!button || button.value === "save") { dirty = true; return save(); }
       await settle();
+      if (stuck) return;
     }
     if (button) button.disabled = true;
     try {
@@ -101,11 +179,14 @@
       if (!res.ok || !$("#main", doc) || !$('meta[name="csrf"]', doc)) {
         // Opening the dialog again reads what has changed since.
         button?.closest("dialog")?.close();
-        return toast(errorIn(doc), true);
+        return refused(res.status, doc);
       }
       dirty = false;
       stuck = false;
-      swap(doc, res.url);
+      // A form that comes back without a redirect, such as one with a row added, is not stored yet.
+      if (res.redirected) edited = false;
+      else if (form.matches("[data-keep]")) edited = true;
+      swap(doc, res.url, button);
     } catch {
       toast("No connection to the CMS. Nothing was changed.", true);
     } finally {
@@ -125,6 +206,8 @@
 
   let dirty = false;
   let stuck = false; // a save was refused; typing again tries once more
+  let signedOut = false; // coming back to the window tries again
+  let edited = false; // a form with a Save button holds something not stored
   let fromPage = false; // a change is being copied in from typing on the page
   let redraw = false; // something not typed on the page waits to be saved, so the preview must be drawn again
   let running = null;
@@ -135,6 +218,34 @@
     if (!state) return;
     state.textContent = text;
     state.classList.toggle("bad", bad);
+  };
+
+  /** Asks what to do when somebody else saved after this form was opened. False when nobody did. */
+  const settleConflict = async (form) => {
+    const res = await fetch(form.getAttribute("action"));
+    const doc = parse(await res.text());
+    const theirs = $("[data-autosave]", doc);
+    if (!theirs || theirs.elements.revision.value === form.elements.revision.value) return false;
+    const who = theirs.dataset.savedBy;
+    const there = new Set($$("[data-component]", theirs).map((c) => c.dataset.component));
+    const gone = $$("[data-component]", form).some((c) => !there.has(c.dataset.component));
+    const undoable = $("[data-undo]", form);
+    const choice = await modal(el("form", { method: "dialog" },
+      el("h2", { textContent: "Two versions" }),
+      el("p", { textContent: `${who ? `${who} saved this` : "This was saved in another tab"} while you had it open. Your last changes are not saved yet.` }),
+      el("p", { className: "hint", textContent: `Keeping yours puts it in place of the other version${undoable ? ", which Undo brings back" : ""}.${gone ? " Components removed there stay removed." : ""}` }),
+      el("div", { className: "row" }, el("button", { value: "mine", className: "primary", textContent: "Keep mine" }),
+        el("button", { value: "theirs", textContent: "Take the other version" }), el("button", { value: "", className: "quiet", textContent: "Decide later" }))), "ask");
+    if (choice === "mine") {
+      form.elements.revision.value = theirs.elements.revision.value;
+      stuck = false;
+      dirty = redraw = true;
+    }
+    if (choice === "theirs") {
+      stuck = dirty = false;
+      swap(doc, res.url);
+    }
+    return true;
   };
 
   const save = () => {
@@ -150,19 +261,20 @@
       try {
         const res = await send(form, "do", "save", "application/json");
         if (!res.ok) {
-          const why = errorIn(parse(await res.text()));
+          const why = parse(await res.text());
           stuck = true;
           redraw ||= loud;
           saveState("Not saved", true);
-          toast(why, true);
-          return;
+          if (res.status !== 409 || !(await settleConflict(form))) refused(res.status, why);
+        } else {
+          stuck = signedOut = false;
+          $(".toast.bad")?.remove();
+          const saved = await res.json();
+          const changed = form.elements.revision.value !== String(saved.revision);
+          form.elements.revision.value = saved.revision;
+          if (changed) afterSave(form, saved, loud);
+          saveState("Saved");
         }
-        stuck = false;
-        const saved = await res.json();
-        const changed = form.elements.revision.value !== String(saved.revision);
-        form.elements.revision.value = saved.revision;
-        if (changed) afterSave(form, saved, loud);
-        saveState("Saved");
       } catch {
         dirty = true;
         redraw ||= loud;
@@ -180,6 +292,7 @@
   /** Waits until everything typed is stored. */
   const settle = async () => {
     if (running) await running;
+    if (stuck) dirty = true;
     if (dirty) await save();
   };
 
@@ -211,6 +324,7 @@
 
   const isContent = (target) => target.closest("[data-autosave]") && !target.closest("dialog, .banner, fieldset.box, [data-add-item], .rich-tools") && target.type !== "file";
   const touched = (target) => {
+    if (target.closest("[data-keep]")) edited = true;
     if (!isContent(target)) return;
     dirty = true;
     if (!fromPage) redraw = true;
@@ -232,9 +346,20 @@
     touched(target);
   });
 
-  window.addEventListener("beforeunload", (event) => { if (dirty || running) event.preventDefault(); });
+  // Whoever signs in again in another tab comes back to a saved page.
+  window.addEventListener("focus", () => { if (signedOut && stuck) { dirty = true; save(); } });
+  window.addEventListener("beforeunload", (event) => { if (dirty || running || stuck || edited) event.preventDefault(); });
   document.addEventListener("keydown", (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === "s" && $("[data-autosave]")) { event.preventDefault(); dirty = true; save(); }
+    if ((event.metaKey || event.ctrlKey) && event.key === "s" && $("form[data-keep]")) { event.preventDefault(); const form = $("form[data-keep]"); form.requestSubmit($('button[value="save"]', form)); }
+    // Tabs, as the arrow keys work in them everywhere.
+    const tab = event.target.closest?.('[role="tab"]');
+    const by = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (!tab || !by) return;
+    const tabs = $$('[role="tab"]').filter((t) => t.offsetParent);
+    const next = tabs[(tabs.indexOf(tab) + by + tabs.length) % tabs.length];
+    showTab(next.dataset.tab);
+    next.focus();
   });
 
   // ---- The preview ----
@@ -413,7 +538,10 @@
   // ---- Finding the place to edit ----
 
   const showTab = (name) => {
-    for (const tab of $$('[role="tab"]')) tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+    for (const tab of $$('[role="tab"]')) {
+      tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+      tab.tabIndex = tab.dataset.tab === name ? 0 : -1;
+    }
     const editor = $("#editor");
     if (!editor) return;
     editor.dataset.view = name;
@@ -700,8 +828,8 @@
       if (file.size > 10 * 1024 * 1024) { toast(`${file.name} is larger than 10 MB.`, true); continue; }
       toast(`Uploading ${file.name}…`);
       try {
-        const res = await fetch(`/admin/media?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file, headers: { "X-CSRF": csrf(), Accept: "application/json", "Content-Type": "application/octet-stream" } });
-        if (!res.ok) { toast(errorIn(parse(await res.text())), true); continue; }
+        const res = await posted(() => fetch(`/admin/media?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file, headers: { "X-CSRF": csrf(), Accept: "application/json", "Content-Type": "application/octet-stream" } }));
+        if (!res.ok) { refused(res.status, parse(await res.text())); continue; }
         last = await res.json();
         toast(`Uploaded ${file.name}.`);
       } catch { toast(`${file.name} was not uploaded: no connection.`, true); }

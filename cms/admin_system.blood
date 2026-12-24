@@ -107,7 +107,7 @@ fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
         """ for g in groups]
     screen(ctx, "Members", "/admin/members", false, kit.html"""
         <header class="head"><h1>Members</h1></header><ul class="lines">$rows</ul>
-        <details class="box"><summary>Add a member</summary><form class="narrow" method="post" action="/admin/members">${token(ctx)}
+        <details class="box"><summary>Add a member</summary><form class="narrow" data-keep method="post" action="/admin/members">${token(ctx)}
         <div class="two"><label class="field"><span>Username</span><input name="id" autocapitalize="none" autocomplete="off" required></label><label class="field"><span>Name</span><input name="name" autocomplete="off"></label></div>
         $email_field${role_inputs("editor")}${paths_input([])}<label class="field"><span>First password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. They can change it under their name.</small></label>
         <button class="primary">Add member</button></form></details>
@@ -141,7 +141,7 @@ fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sq
     let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
     screen(ctx, m.name, "/admin/members", false, kit.html"""
         <header class="head"><a class="back" href="/admin/members" aria-label="All members">${icon("back")}</a><h1>${m.name}</h1><span class="meta">${m.id}</span></header>
-        <form class="narrow" method="post">${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, mail_setup()? is .Some(_), m.email, m.linked)}${role_inputs(m.role)}${paths_input(paths)}$group_boxes
+        <form class="narrow" method="post" data-keep>${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, mail_setup()? is .Some(_), m.email, m.linked)}${role_inputs(m.role)}${paths_input(paths)}$group_boxes
         <div class="row"><button name="do" value="save" class="primary">Save</button>$remove</div></form>
         <form class="narrow box" method="post">${token(ctx)}<h2>Set a new password</h2><label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>This signs them out everywhere.</small></label>
         <button name="do" value="password">Set password</button></form>
