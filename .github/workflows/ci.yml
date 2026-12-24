@@ -51,6 +51,10 @@ jobs:
       - run: node --test js/kit/sitegore.test.js
       - run: blood build sitegore.main -o build/sitegore
       - run: blood build site.main -o build/site
+      # Kills workers and cuts database connections while people save.
+      - run: |
+          psql "$DATABASE_URL" -c 'CREATE DATABASE process_test'
+          scripts/process-test "postgres://sitegore:sitegore@127.0.0.1:5432/process_test?sslmode=disable" || { cat /tmp/process-test.log; exit 1; }
       # Starts the CMS just built against the Postgres service and checks it from outside.
       - name: smoke test
         env:

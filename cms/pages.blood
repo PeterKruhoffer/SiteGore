@@ -31,10 +31,10 @@ pub fn list_pages(actor: Actor) -> Vec<PageRow> needs { sql.Db } fails { sql.Err
 /// Every page there is, in path order.
 fn page_rows() -> Vec<PageRow> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-        SELECT p.id, p.slug, p.title, p.template_id, p.revision, p.published_revision, p.updated_at, p.updated_by,
+        SELECT p.id, p.slug, p.title, p.template_id, p.revision, p.published_revision, p.updated_at, coalesce(m.name, p.updated_by) AS updated_by,
             s.slug AS live_slug, c.publish_at, s.unpublish_at, r.status AS review, p.language, p.translation_group
         FROM pages p LEFT JOIN snapshots s ON s.page_id = p.id LEFT JOIN schedules c ON c.page_id = p.id
-            LEFT JOIN reviews r ON r.page_id = p.id AND r.status <> 'approved'
+            LEFT JOIN reviews r ON r.page_id = p.id AND r.status <> 'approved' LEFT JOIN members m ON m.id = p.updated_by
         """.query_as<PageRow>()?
     rows.sort_by { a, b => path_order(a.slug, b.slug) }
     rows
@@ -125,8 +125,15 @@ fn draft_holding(id: str, path: str) -> Option<str> needs { sql.Db } fails { sql
 }
 
 /// Saves an edited draft. `page.revision` is the revision the edit started from. A changed path
-/// takes every page below it along.
+/// takes every page below it along. Undo brings back the draft it replaces, whoever saves.
 pub fn save_page(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let old = load_page(actor, page.id)?
+    let saved = write_draft(actor, move page)?
+    remember_draft(old)?
+    saved
+}
+
+fn write_draft(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let old = load_page(actor, page.id)?
     if old.revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
     let k = known()?

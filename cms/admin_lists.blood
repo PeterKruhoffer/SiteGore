@@ -1,0 +1,53 @@
+/// Lists that stay quick with thousands of rows: the CMS sends the first ones and finds the rest.
+///
+/// A list sits in a `data-list` element. The form above it, marked `data-live`, and links in it that
+/// are marked the same lead to the same screen with other rows; the script then swaps the list alone.
+namespace sitegore
+
+/// How many rows a list starts with, and how many pages show without folding the tree.
+const LIST_ROWS: u64 = 200
+
+/// What a list screen was asked for.
+struct ListQuery { q: str, all: bool }
+
+fn list_query(query: str) -> ListQuery {
+    ListQuery { q: (std.url.query_param(query, "q") ?? "").trim(), all: (std.url.query_param(query, "all") ?? "") == "1" }
+}
+
+/// Whether `text` holds every word that was typed, in any order.
+fn ListQuery.finds(l: ListQuery, text: str) -> bool {
+    let low = text.lower()
+    for word in std.text.split(l.q.lower(), " ") { if !low.contains(word) { return false } }
+    true
+}
+
+/// The rows to send of `rows` that match.
+fn ListQuery.cut<T>(l: ListQuery, move rows: Vec<T>) -> Vec<T> {
+    if !l.all { rows.truncate(LIST_ROWS) }
+    rows
+}
+
+/// The search field above a list. `extra` holds the list's other choices.
+fn list_form(l: ListQuery, to: str, label: str, extra: kit.html.Html = kit.html.none()) -> kit.html.Html {
+    kit.html"<form class=\"list-form\" role=\"search\" action=\"$to\" data-live>$extra<input type=\"search\" name=\"q\" value=\"${l.q}\" placeholder=\"$label\" aria-label=\"$label\" autocomplete=\"off\"></form>"
+}
+
+/// What stands below a list: how to see the rest of it, or that nothing matches. `narrowed` says that a
+/// choice other than the words leaves rows out.
+fn list_end(l: ListQuery, to: str, shown: u64, found: u64, narrowed: bool = false) -> kit.html.Html {
+    if found == 0 && (l.q.len() > 0 || narrowed) {
+        let words = if l.q.len() > 0 { "Nothing matches “${l.q}”." } else { "Nothing matches." }
+        return kit.html"<p class=\"empty\" data-status>$words</p>"
+    }
+    if shown < found {
+        let link = "$to${if to.contains("?") { "&" } else { "?" }}q=${encoded(l.q)}&all=1"
+        return kit.html"<p class=\"more\"><span data-status>The first $shown of $found.</span> <a href=\"$link\" data-live>Show all</a></p>"
+    }
+    kit.html.when(l.q.len() > 0, kit.html"<p class=\"more\" data-status>${if found == 1 { "1 match" } else { "$found matches" }}</p>")
+}
+
+fn encoded(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}

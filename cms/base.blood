@@ -3,7 +3,11 @@ namespace sitegore
 
 /// Every change to content happens in one transaction that holds the lock row, so checks made
 /// before a write still hold when it commits, also with several servers on one database.
+///
+/// Waiting ends after 15 seconds, so that one stuck change does not pile up others behind it. A server
+/// that vanishes while it holds the lock loses it after 5 minutes.
 pub fn lock() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"SELECT set_config('lock_timeout', '15s', true) || set_config('idle_in_transaction_session_timeout', '5min', true)".scalar<str>()?
     let _ = sql"UPDATE cms_lock SET id = 1".exec()?
 }
 

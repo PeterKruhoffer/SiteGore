@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Checks what only a running CMS can show: that people can read while others save, and that a
+killed worker or a lost database connection loses nothing that was saved.
+
+  scripts/process-test postgres://sitegore:sitegore@127.0.0.1:5432/process_test?sslmode=disable
+
+Runs build/sitegore, or SITEGORE_BINARY, on port 3490 (PORT changes it). A second argument runs only
+the checks whose names contain it. It EMPTIES the database it is given, whose name
+must end in _test. Needs psql and nothing outside Python's standard library.
+"""
+import http.client, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.parse
+
+DB = sys.argv[1] if len(sys.argv) > 1 else sys.exit(__doc__)
+if not urllib.parse.urlparse(DB).path.endswith("_test"):
+    sys.exit("process-test: the database's name must end in _test, because it is emptied")
+PORT = int(os.environ.get("PORT", "3490"))
+KEY = "process-test-key-process-test"
+PASSWORD = "process-test-password"
+
+
+def sql(text):
+    out = subprocess.run(["psql", DB, "-qAtX", "-v", "ON_ERROR_STOP=1", "-c", text], capture_output=True, text=True)
+    if out.returncode:
+        raise RuntimeError(out.stderr)
+    return out.stdout.strip()
+
+
+def request(method, path, body=None, headers=None, timeout=60):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+    try:
+        c.request(method, path, body, headers or {})
+        r = c.getresponse()
+        cookies = "; ".join(v.split(";")[0] for v in r.headers.get_all("Set-Cookie") or [])
+        return r.status, {**{k.lower(): v for k, v in r.getheaders()}, "set-cookie": cookies}, r.read()
+    finally:
+        c.close()
+
+
+def read_pages():
+    return request("GET", "/api/headless/pages", headers={"Authorization": "Bearer " + KEY})
+
+
+class Member:
+    def __init__(self):
+        form = urllib.parse.urlencode({"username": "admin", "password": PASSWORD})
+        status, headers, _ = request("POST", "/admin/login", form)
+        assert status == 303, f"signing in answered {status}"
+        self.cookie = headers["set-cookie"]
+        page = request("GET", "/admin/account", headers={"Cookie": self.cookie})[2].decode()
+        self.csrf = re.search(r'name="csrf" content="([^"]+)"', page).group(1)
+
+    def post(self, path, fields):
+        body = urllib.parse.urlencode({"csrf": self.csrf, **fields})
+        return request("POST", path, body, {"Cookie": self.cookie, "Content-Type": "application/x-www-form-urlencoded"})
+
+    def new_page(self, title):
+        status, headers, _ = self.post("/admin/pages/new", {"title": title, "parent": "/", "template_id": "standard"})
+        return status == 303 and "/admin/pages/" in headers.get("location", "")
+
+
+class Cms:
+    def __enter__(self):
+        env = dict(os.environ, DATABASE_URL=DB, PORT=str(PORT), SITEGORE_ADMIN_PASSWORD=PASSWORD, SITEGORE_API_KEY=KEY, SITEGORE_WORKERS="2")
+        self.log = open("/tmp/process-test.log", "a")
+        self.process = subprocess.Popen([os.environ.get("SITEGORE_BINARY", "build/sitegore")], env=env, stdout=self.log, stderr=self.log)
+        self.wait()
+        return self
+
+    def __exit__(self, *_):
+        self.process.send_signal(signal.SIGTERM)
+        self.process.wait(20)
+
+    def wait(self):
+        for _ in range(150):
+            try:
+                if request("GET", "/health", timeout=2)[0] == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.2)
+        raise AssertionError("the CMS did not answer /health within 30 seconds; see /tmp/process-test.log")
+
+    def workers(self):
+        return [int(p) for p in subprocess.run(["pgrep", "-P", str(self.process.pid)], capture_output=True, text=True).stdout.split()]
+
+
+class HeldLock:
+    """Holds the lock every change takes, as a slow change would."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    def __enter__(self):
+        text = f"BEGIN; UPDATE cms_lock SET id = 1; SELECT pg_sleep({self.seconds}); ROLLBACK"
+        self.process = subprocess.Popen(["psql", DB, "-qX", "-c", text], stdout=subprocess.DEVNULL)
+        time.sleep(0.5)
+
+    def __exit__(self, *_):
+        self.process.wait()
+
+
+def together(count, work):
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(count)]
+    for t in threads:
+        t.start()
+    return threads
+
+
+def reading_goes_on_while_saves_wait(cms):
+    me = Member()
+    saved, took = [], []
+
+    def read(_):
+        start = time.time()
+        assert read_pages()[0] == 200
+        took.append(time.time() - start)
+
+    with HeldLock(4):
+        saves = together(8, lambda i: saved.append(me.new_page(f"Waiting {i}")))
+        time.sleep(0.3)
+        for t in together(12, read):
+            t.join()
+    for t in saves:
+        t.join()
+    assert len(took) == 12 and max(took) < 1, f"reads took up to {max(took, default=0):.1f} s while saves waited"
+    assert saved == [True] * 8, f"the saves that waited ended as {saved}"
+
+
+def the_signed_out_do_not_wait_for_the_lock(cms):
+    with HeldLock(3):
+        for path in ["/admin/pages/new", "/mcp", "/api/import", "/api/structure/push"]:
+            start = time.time()
+            status = request("POST", path, "{}", {"Content-Type": "application/json"})[0]
+            assert status == 401 and time.time() - start < 1, f"{path} answered {status} after {time.time() - start:.1f} s"
+
+
+def saves_survive(cms, interrupt):
+    """Saves pages while `interrupt` happens, and checks that every one reported saved is there once."""
+    me = Member()
+    stop = time.time() + 6
+    told = []
+
+    def save(n):
+        i = 0
+        while time.time() < stop:
+            title = f"{interrupt.__name__} {n} {i}"
+            i += 1
+            try:
+                if me.new_page(title):
+                    told.append(title)
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(0.02)
+
+    savers = together(4, save)
+    while time.time() < stop - 1:
+        time.sleep(0.7)
+        interrupt(cms)
+    for t in savers:
+        t.join()
+    cms.wait()
+    stored = sql("SELECT title FROM pages").split("\n")
+    lost = [t for t in told if stored.count(t) != 1]
+    assert len(told) > 10, f"only {len(told)} saves went through"
+    assert not lost, f"reported saved but not stored once: {lost[:5]}"
+    # Whatever the interruption left behind, the next save works.
+    assert me.new_page(f"After {interrupt.__name__}")
+
+
+def a_silent_webhook_does_not_delay_a_schedule(cms):
+    me = Member()
+    silent = socket.create_server(("127.0.0.1", 0))  # Takes connections and never answers.
+    try:
+        status, _, page = me.post("/admin/connect", {"do": "create-webhook", "url": f"http://127.0.0.1:{silent.getsockname()[1]}/"})
+        assert sql("SELECT count(*) FROM webhooks") == "1", f"adding a webhook answered {status}: {page[:200]}"
+        for i in range(8):
+            assert me.new_page(f"Announced {i}")
+        for id in sql("SELECT id FROM pages WHERE title LIKE 'Announced%'").split():
+            me.post(f"/admin/pages/{id}", {"do": "publish"})
+        time.sleep(6)
+        assert me.new_page("On time")
+        id = sql("SELECT id FROM pages WHERE title = 'On time'")
+        me.post(f"/admin/pages/{id}", {"do": "publish", "when": "later", "publish_at": str(int(time.time()) + 3600)})
+        assert sql("SELECT count(*) FROM schedules") == "1", "the page was not scheduled"
+        sql(f"UPDATE schedules SET publish_at = {int(time.time())} WHERE page_id = '{id}'")
+        start = time.time()
+        while time.time() - start < 12 and sql(f"SELECT count(*) FROM snapshots WHERE page_id = '{id}'") == "0":
+            time.sleep(0.3)
+        assert time.time() - start < 10, "a page due now was not live after 12 seconds"
+    finally:
+        silent.close()
+        sql("DELETE FROM webhooks")
+
+
+def kill_a_worker(cms):
+    workers = cms.workers()
+    if workers:
+        os.kill(workers[-1], signal.SIGKILL)
+
+
+def cut_connections(cms):
+    sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()")
+
+
+CHECKS = [
+    reading_goes_on_while_saves_wait,
+    the_signed_out_do_not_wait_for_the_lock,
+    a_silent_webhook_does_not_delay_a_schedule,
+    lambda cms: saves_survive(cms, kill_a_worker),
+    lambda cms: saves_survive(cms, cut_connections),
+]
+NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "killing workers loses no save", "losing the database connection loses no save"]
+
+
+def main():
+    sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+    failed = 0
+    with Cms() as cms:
+        for name, check in zip(NAMES, CHECKS):
+            if len(sys.argv) > 2 and sys.argv[2] not in name:
+                continue
+            try:
+                check(cms)
+                print(f"ok: {name}", flush=True)
+            except AssertionError as e:
+                failed += 1
+                print(f"FAILED: {name}: {e}", flush=True)
+    sys.exit(1 if failed else 0)
+
+
+main()

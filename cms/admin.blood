@@ -2,13 +2,13 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 31] = [
+const ADMIN_PATHS: [str; 32] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
     "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/pages/{id}/together", "/admin/transfer", "/admin/find", "/admin/trash", "/admin/pages/{id}/delete",
-    "/admin/translations", "/admin/pages/{id}/translate", "/admin/pages/{id}/changes",
+    "/admin/translations", "/admin/pages/{id}/translate", "/admin/pages/{id}/changes", "/admin/pick",
 ]
 
 /// Who is asking, and what every admin page needs to know.
@@ -61,7 +61,7 @@ priv fn waiting_for(actor: Actor) -> i64 needs { sql.Db } fails { sql.Error } {
 priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str) -> http.Response
     needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
 {
-    if pattern == "/admin" { return pages_screen(ctx)? }
+    if pattern == "/admin" { return pages_screen(ctx, query)? }
     if pattern == "/admin/pages/new" { return new_page_screen(ctx, std.url.query_param(query, "below") ?? "/")? }
     if pattern == "/admin/pages/{id}" { return page_editor(ctx, id)? }
     if pattern == "/admin/pages/{id}/preview" { return open_preview(ctx, id)? }
@@ -71,14 +71,15 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/pages/{id}/history/{entry}" { return history_entry_screen(ctx, id, entry_id(req)?)? }
     if pattern == "/admin/pages/{id}/translate" { return translate_screen(ctx, id, std.url.query_param(query, "language") ?? "")? }
     if pattern == "/admin/pages/{id}/changes" { return source_changes_screen(ctx, id)? }
-    if pattern == "/admin/translations" { return translations_screen(ctx, std.url.query_param(query, "show") ?? "")? }
+    if pattern == "/admin/translations" { return translations_screen(ctx, query)? }
     if pattern == "/admin/find" { return find_screen(ctx, std.url.query_param(query, "q") ?? "", (std.url.query_param(query, "bare") ?? "") == "1")? }
+    if pattern == "/admin/pick" { return pick_screen(ctx, query)? }
     if pattern == "/admin/reviews" { return reviews_screen(ctx)? }
-    if pattern == "/admin/items" { return items_screen(ctx)? }
+    if pattern == "/admin/items" { return items_screen(ctx, query)? }
     if pattern == "/admin/items/{id}" { return item_editor(ctx, id)? }
     if pattern == "/admin/items/{id}/history/{entry}" { return item_entry_screen(ctx, id, entry_id(req)?)? }
-    if pattern == "/admin/media" { return media_screen(ctx)? }
-    if pattern == "/admin/media-picker" { return media_picker(std.url.query_param(query, "kind") ?? "image")? }
+    if pattern == "/admin/media" { return media_screen(ctx, query)? }
+    if pattern == "/admin/media-picker" { return media_picker(query)? }
     if pattern == "/admin/account" { return account_screen(ctx, origin_of(req), .None)? }
     need_admin(ctx.actor)?
     if pattern == "/admin/trash" { return trash_screen(ctx)? }
@@ -103,8 +104,6 @@ priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, 
     if pattern == "/admin/pages/new" { return create_page_action(ctx, f)? }
     if pattern == "/admin/pages/{id}" { return page_action(ctx, id, f, quick)? }
     if pattern == "/admin/pages/{id}/history/{entry}" {
-        let page = load_page(ctx.actor, id)?
-        remember_draft(page)?
         let _ = restore_page(ctx.actor, id, entry_id(req)?)?
         return redirect("/admin/pages/$id?done=restored")
     }
@@ -196,7 +195,7 @@ fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -
         <div class="nav">$main</div><div class="nav system">$system</div>
         <div class="nav me">${nav_link("/admin/account", a.name, "account", section, 0)}
         <form method="post" action="/admin/logout">${token(ctx)}<button class="nav-link">${icon("out")}<span>Sign out</span></button></form></div></nav>
-        <main id="main">$notice$body</main></body></html>
+        <main id="main" tabindex="-1">$notice$body</main></body></html>
         """.page(200)
 }
 
@@ -204,6 +203,18 @@ priv fn nav_link(href: str, label: str, name: str, section: str, count: i64) -> 
     let here = if href == section { kit.html" aria-current=\"page\"" } else { kit.html.none() }
     let badge = kit.html.when(count > 0, kit.html"<b class=\"count\">$count</b>")
     kit.html"<a class=\"nav-link\" href=\"$href\"$here>${icon(name)}<span>$label</span>$badge</a>"
+}
+
+/// Who saved the page or shared item last, for the member who has it open too; "" when they did.
+fn saved_by(ctx: Ctx, table: str, id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let by = if table == "pages" { sql"SELECT updated_by FROM pages WHERE id = $id".scalar_opt<str>()? } else { sql"SELECT updated_by FROM items WHERE id = $id".scalar_opt<str>()? }
+    let who = by ?? ""
+    if who == ctx.actor.id { "" } else { member_name(who)? }
+}
+
+/// A member's name, or the ID of one who is gone.
+fn member_name(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name FROM members WHERE id = $id".scalar_opt<str>()? ?? id
 }
 
 /// The hidden field that proves a post came from this admin.

@@ -1,0 +1,119 @@
+/// What must hold when something goes wrong: a schedule that cannot run, two people on one page, an
+/// agent that sends half of one.
+namespace sitegore
+
+fn live_item_name(id: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    match sql"SELECT doc FROM live_items WHERE item_id = $id".scalar_opt<str>()? { .Some(doc) => from_doc<ItemSnapshot>(doc)?.item.name.clone(), .None => "" }
+}
+
+test "a schedule that fails changes nothing, says why, and does not hold up the others" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let half = page_at("Half", "/half")?
+                let refused = page_at("Refused", "/refused")?
+                let stuck = page_at("Stuck", "/stuck")?
+                let good = page_at("Good", "/good")?
+                publish_page(boss(), half.id, 1, .Some(T0 + 100), .None)?
+                publish_page(boss(), refused.id, 1, .Some(T0 + 101), .None)?
+                publish_page(boss(), stuck.id, 1, .None, .Some(T0 + 102))?
+                publish_page(boss(), good.id, 1, .Some(T0 + 103), .None)?
+                // Shared content that goes live after its page, and cannot.
+                let item = Item { id: "broken", type_id: "none", name: "Broken", fields: empty_fields(), revision: 1 }
+                store_item(boss(), item)?
+                let _ = sql"INSERT INTO schedule_items(page_id, item_id, doc) VALUES(${half.id}, 'broken', 'not a document')".exec()?
+                // The database refuses to put one page live and to take another offline.
+                let _ = sql"CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''no''; END'".exec()?
+                let _ = sql"CREATE TRIGGER refuse_live BEFORE INSERT ON snapshots FOR EACH ROW WHEN (NEW.slug = '/refused') EXECUTE FUNCTION refuse()".exec()?
+                let _ = sql"CREATE TRIGGER refuse_offline BEFORE DELETE ON snapshots FOR EACH ROW WHEN (OLD.slug = '/stuck') EXECUTE FUNCTION refuse()".exec()?
+                advance(200)
+                due_in_transaction()?
+                assert live_title("/good")? == "Good"
+                assert live_content("/half")? is .None
+                assert (schedule_of(half.id)? is .Some(s)) && s.error.len() > 0
+                assert (schedule_of(refused.id)? is .Some(s)) && s.error.len() > 0
+            }
+        }
+    }
+}
+
+test "undo takes back an agent's save, and never one the person has not seen" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let v = visit("admin")?
+            assert post(v, "/admin/pages/home", [("do", "save"), ("revision", "1"), ("title", "Mine"), ("slug", "/"), ("component", "welcome-hero")]).status == 303
+            let _ = write_tool(boss(), "set_fields", std.json.Value.parse("{\"page_id\":\"home\",\"revision\":2,\"title\":\"The agent's\",\"fields\":{}}")?)?
+            assert load_page(boss(), "home")?.title == "The agent's"
+            // This editor still shows revision 2.
+            assert post(v, "/admin/pages/home", [("do", "undo"), ("revision", "2"), ("title", "Mine"), ("slug", "/")]).status == 409
+            assert load_page(boss(), "home")?.title == "The agent's"
+            assert post(v, "/admin/pages/home", [("do", "undo"), ("revision", "3")]).status == 303
+            assert load_page(boss(), "home")?.title == "Mine"
+            assert post(v, "/admin/pages/home", [("do", "undo"), ("revision", "4")]).status == 303
+            assert load_page(boss(), "home")?.title == "Home"
+        }
+    }
+}
+
+test "an agent that leaves out part of a page or item does not empty it" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let before = load_page(boss(), "home")?
+            assert before.components.len() > 0
+            let _ = write_tool(boss(), "save_page", std.json.Value.parse("{\"page\":{\"id\":\"home\",\"revision\":1,\"title\":\"New title\"}}")?)?
+            let after = load_page(boss(), "home")?
+            assert after.title == "New title" && after.slug == "/" && after.template_id == before.template_id
+            assert after.components == before.components
+            // Sent empty, they go.
+            let _ = write_tool(boss(), "save_page", std.json.Value.parse("{\"page\":{\"id\":\"home\",\"revision\":2,\"components\":[]}}")?)?
+            assert load_page(boss(), "home")?.components.len() == 0
+            // The revision is still required.
+            let refused = try {
+                let _ = write_tool(boss(), "save_page", std.json.Value.parse("{\"page\":{\"id\":\"home\",\"title\":\"Blind\"}}")?)?
+                false
+            } catch { Fault.Conflict { .. } | Fault.Bad { .. } => true, _ => ? }
+            assert refused
+        }
+    }
+}
+
+test "old webhook deliveries are forgotten, waiting ones are not" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                publish_now(page_at("One", "/one")?)?
+                publish_now(page_at("Two", "/two")?)?
+                let _ = sql"UPDATE deliveries SET next_at = NULL, delivered_at = created_at WHERE id = (SELECT min(id) FROM deliveries)".exec()?
+                advance(29 * 24 * 3600)
+                forget_deliveries()?
+                assert event_kinds()?.len() == 2
+                advance(2 * 24 * 3600)
+                forget_deliveries()?
+                assert event_kinds()?.len() == 1
+            }
+        }
+    }
+}

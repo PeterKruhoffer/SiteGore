@@ -192,3 +192,59 @@ test "structure forms add rows without storing them, and store what Save sends" 
         }
     }
 }
+
+test "a long page list folds, opens around a page and finds words in any order" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let v = visit("admin")?
+            let _ = create_page(boss(), "News", "/news", "standard")?
+            let last = create_page(boss(), "Øl på havnen", "/news/zz", "standard")?
+            assert get(v, "/admin").body_text()?.contains("/news/zz")
+            // Enough of them that the last one is not among the first that an open section shows.
+            let _ = sql"""
+                INSERT INTO pages(id, slug, title, template_id, doc, revision, updated_at, updated_by)
+                SELECT 'n' || n, '/news/n' || n, 'Note ' || n, 'standard', '{}', 1, 0, 'admin' FROM generate_series(1, $LIST_ROWS::bigint) n
+                """.exec()?
+            let folded = get(v, "/admin").body_text()?
+            assert folded.contains("/news<") && !folded.contains("/news/n1<")
+            let news = sql"SELECT id FROM pages WHERE slug = '/news'".scalar<str>()?
+            let open = get(v, "/admin?open=$news").body_text()?
+            assert open.contains("/news/n1<") && !open.contains("/news/zz<") && open.contains("Show all")
+            assert get(v, "/admin?open=$news&all=1").body_text()?.contains("/news/zz<")
+            assert get(v, "/admin?at=${last.id}").body_text()?.contains("/news/zz<")
+            let found = get(v, "/admin?q=HAVNEN%20%C3%B8l").body_text()?
+            assert found.contains("/news/zz<") && !found.contains("/news/n1<")
+            // An editor is offered only the places they may edit.
+            let eddie = visit("eddie")?
+            let places = get(eddie, "/admin/pick?kind=place&q=n").body_text()?
+            assert places.contains("data-pick=\"/news\"") && !places.contains("data-pick=\"/\"")
+        }
+    }
+}
+
+test "every screen of the admin opens on a small site" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            save_item_type(boss(), ItemType { id: "author", name: "Author", fields: [Field { name: "role", label: "Role", kind: .Text }] })?
+            let ana = create_item(boss(), "author", "Ana")?
+            publish_item(boss(), ana.id, 1)?
+            let v = visit("admin")?
+            for path in [
+                "/admin", "/admin?q=home", "/admin/pages/new", "/admin/pages/home", "/admin/pages/home/history", "/admin/pages/home/together", "/admin/pages/home/delete",
+                "/admin/items", "/admin/items/${ana.id}", "/admin/media", "/admin/media-picker?kind=file", "/admin/pick?kind=page", "/admin/pick?kind=path&q=h",
+                "/admin/reviews", "/admin/structure", "/admin/structure/template/standard", "/admin/structure/component/hero", "/admin/structure/item/author",
+                "/admin/members", "/admin/members/eddie", "/admin/connect", "/admin/account", "/admin/transfer", "/admin/find?q=ana", "/admin/trash",
+            ] { assert get(v, path).status == 200 }
+        }
+    }
+}

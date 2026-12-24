@@ -149,11 +149,11 @@ pub fn forget_file(id: str) needs { sql.Db, Files } fails { sql.Error, Fault } {
     if sql"SELECT id FROM media WHERE id = $id".scalar_opt<str>()? is .None { Files.forget(id)? }
 }
 
-/// Answers file downloads and uploads on threads of their own. A process answers every other
-/// request on one thread, so a 10 MB file read in 160 queries, or written in one, held up everything
-/// else it was answering. An upload runs the same transaction as any other change. Signing in
-/// through a provider runs here too, as it waits for the provider.
-pub layer FileRequests(pool: sql.pg.Pool, store: Option<Store>): http.WorkerHandler
+/// Answers changes, file downloads and uploads on threads of their own. A process answers every other
+/// request on one thread, so a 10 MB file read in 160 queries, or a save that waited for another one,
+/// held up everyone reading. Signing in runs here too: checking a password is slow on purpose, and a
+/// provider takes its time.
+pub layer SlowRequests(pool: sql.pg.Pool, store: Option<Store>): http.WorkerHandler
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, http.Client }
 {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -161,8 +161,8 @@ pub layer FileRequests(pool: sql.pg.Pool, store: Option<Store>): http.WorkerHand
         let res = try {
             provide { sql.pg.Pooled(pool) } {
                 match store {
-                    .Some(s) => provide { FilesInStore(s) } { file_request(req, pattern)? },
-                    .None => provide { FilesInDb } { file_request(req, pattern)? },
+                    .Some(s) => provide { FilesInStore(s) } { slow_request(req, pattern)? },
+                    .None => provide { FilesInDb } { slow_request(req, pattern)? },
                 }
             }
         } catch {
@@ -185,13 +185,15 @@ pub layer FileRequests(pool: sql.pg.Pool, store: Option<Store>): http.WorkerHand
     }
 }
 
-priv fn file_request(req: http.Request, pattern: str) -> http.Response
+priv fn slow_request(req: http.Request, pattern: str) -> http.Response
     needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } fails { sql.Error, Fault }
 {
     if pattern.starts_with(OIDC_PATH) { return oidc_route(req, pattern)? }
-    if pattern.starts_with("/api/") { return api(req, pattern)? }
+    if pattern == "/api/headless/component-types/{id}" { return register_component_type(req)?.with_header("Cache-Control", "no-store") }
+    if pattern.starts_with("/api/") || pattern == "/mcp" || pattern.starts_with("/.well-known/") { return api(req, pattern)? }
     if pattern.starts_with("/media/") { return serve_media(req.param(0) ?? "")? }
-    if req.method() != .Post { return admin(req, pattern)? }
+    // Signing in stands alone, so that a failed attempt is still counted.
+    if req.method() != .Post || pattern == "/admin/login" { return admin(req, pattern)? }
     let res = change(req, pattern)?
     if pattern == "/admin/media/{id}" {
         let id = req.param(0) ?? ""

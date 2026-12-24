@@ -12,26 +12,35 @@
 
   // ---- Messages ----
 
+  /** What only a screen reader is told, such as how many rows a search found. */
+  const said = el("p", { className: "only-read" });
+  said.setAttribute("role", "status");
+  document.body.append(said);
+
   let toastTimer;
-  const toast = (text, bad = false) => {
+  /** Shows `text`, with a link when there is something to do elsewhere: such a message stays. */
+  const toast = (text, bad = false, link) => {
     $(".toast")?.remove();
-    const note = el("p", { className: bad ? "toast bad" : "toast", role: bad ? "alert" : "status", textContent: text });
+    const note = el("p", { className: bad ? "toast bad" : "toast", role: bad ? "alert" : "status" }, text, ...(link ? [" ", link] : []));
     document.body.append(note);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => note.remove(), bad ? 9000 : 4000);
+    if (!link) toastTimer = setTimeout(() => note.remove(), bad ? 9000 : 4000);
   };
 
   /** Shows a dialog made of `content` and resolves with the value it closes with. */
   const modal = (content, className = "") => new Promise((resolve) => {
     const dialog = el("dialog", { className }, content);
     document.body.append(dialog);
+    const title = $("h2, p", content);
+    if (title) { title.id = "dialog-title"; dialog.setAttribute("aria-labelledby", title.id); }
     dialog.addEventListener("close", () => { dialog.remove(); resolve(dialog.returnValue); });
     dialog.showModal();
   });
 
-  const ask = async (question) => {
+  /** Asks before doing something. The button says what it does, as the one that was pressed did. */
+  const ask = async (question, action) => {
     const form = el("form", { method: "dialog" }, el("p", { textContent: question }),
-      el("div", { className: "row" }, el("button", { value: "yes", className: "primary", textContent: "Yes, continue" }), el("button", { value: "", className: "quiet", textContent: "Cancel" })));
+      el("div", { className: "row" }, el("button", { value: "yes", className: "primary", textContent: action }), el("button", { value: "", className: "quiet", textContent: "Cancel" })));
     return (await modal(form, "ask")) === "yes";
   };
 
@@ -42,7 +51,53 @@
 
   const openIds = () => new Set($$("details[id][open]").map((d) => d.id));
 
-  const swap = (doc, url) => {
+  // ---- Keeping the keyboard's place when the page is swapped ----
+
+  const FILLABLE = 'input:not([type="hidden"], [type="file"]), select:not([data-block], [data-add-item]), textarea:not([hidden]), .rich-body';
+  const fieldName = (control) => control.name || control.closest("[data-field]")?.dataset.field || "";
+  const fieldNames = () => new Set($$("#main [name], #main [data-field]").map((node) => node.name || node.dataset.field));
+  const doButton = (value) => $$('#main button[name="do"]').find((b) => b.value === value && !b.disabled);
+
+  /** The button to stand on after `button` did its work: itself, where its row went, or a neighbour. */
+  const nextStop = (button) => {
+    const row = /^([a-z-]+):(.+)\.(\d+)$/.exec(button.value);
+    if (row && /(up|down)$/.test(row[1])) {
+      const to = `${row[2]}.${Number(row[3]) + (row[1].endsWith("up") ? -1 : 1)}`;
+      return doButton(`${row[1]}:${to}`) ?? doButton(`${row[1].endsWith("up") ? row[1].replace(/up$/, "down") : row[1].replace(/down$/, "up")}:${to}`);
+    }
+    if (row && /(remove|drop)$/.test(row[1])) {
+      return doButton(button.value) ?? doButton(`${row[1]}:${row[2]}.${Number(row[3]) - 1}`) ?? doButton(`${row[1] === "drop" ? "add" : "entry-add"}:${row[2]}`);
+    }
+    const again = doButton(button.value);
+    if (again) return again;
+    // Hiding a component leaves a button that shows it, and the other way around.
+    const flip = /^(hide|show):(.+)$/.exec(button.value);
+    return flip && doButton(`${flip[1] === "hide" ? "show" : "hide"}:${flip[2]}`);
+  };
+
+  /** Puts the focus on the first field a button added, or else back where it was. */
+  const keepPlace = (button, before, beside) => {
+    if (!button) return;
+    const added = /(^|-)(add|copy)(:|-|$)/.test(button.value) && $$(FILLABLE, $("#main")).find((control) => !before.has(fieldName(control)));
+    if (added) {
+      for (let up = added; up; up = up.parentElement) if (up.matches("details")) up.open = true;
+      added.focus({ preventScroll: true });
+      return added.scrollIntoView({ block: "center" });
+    }
+    const card = beside && document.getElementById(beside);
+    (nextStop(button) ?? (card && $("summary", card)) ?? $(".region .add-menu > summary, .bar .primary, .head .primary"))?.focus({ preventScroll: true });
+  };
+
+  /** What to stand on when the component of `button` is gone: the one after it, or before it. */
+  const besideOf = (button) => {
+    const node = button?.value.startsWith("remove:") && button.closest("[data-node]");
+    const next = node && (node.nextElementSibling ?? node.previousElementSibling ?? node.parentElement.closest("[data-node]"));
+    return next ? `c-${next.dataset.node}` : "";
+  };
+
+  const swap = (doc, url, button) => {
+    const before = fieldNames();
+    const beside = besideOf(button);
     const samePage = location.pathname === new URL(url).pathname;
     const editor = $("#editor");
     const next = $("#editor", doc);
@@ -78,21 +133,49 @@
         for (const other of $$("[data-component][open]")) other.open = false;
         reveal(added);
       }
-    } else window.scrollTo(0, 0);
+      keepPlace(button, before, beside);
+    } else {
+      window.scrollTo(0, 0);
+      ($("#main [autofocus]") ?? $("#main")).focus({ preventScroll: true });
+    }
     if (note) toast(note.textContent);
   };
 
-  const send = (form, name, value, accept) => {
+  /** Takes the form token of the session this browser has now. False when that is no news. */
+  const renew = async () => {
+    const res = await fetch("/admin/account");
+    const token = $('meta[name="csrf"]', parse(await res.text()))?.content;
+    if (!token || token === csrf()) return false;
+    $('meta[name="csrf"]').content = token;
+    for (const input of $$('input[name="csrf"]')) input.value = token;
+    return true;
+  };
+
+  /** Posts, and once more when the member signed in again since the page was opened. */
+  const posted = async (post) => {
+    const res = await post();
+    return [401, 403].includes(res.status) && (await renew()) ? post() : res;
+  };
+
+  const send = (form, name, value, accept) => posted(() => {
     const body = new URLSearchParams(new FormData(form));
     if (name) body.set(name, value);
     return fetch(form.getAttribute("action") || location.pathname, { method: "POST", body, headers: { Accept: accept } });
+  });
+
+  /** Says why the CMS refused something. */
+  const refused = (status, doc) => {
+    if (status !== 401) return toast(errorIn(doc), true);
+    signedOut = true;
+    toast("You are signed out. What you typed is still here, and is saved once you", true, el("a", { href: "/admin/login", target: "_blank", textContent: "sign in again" }));
   };
 
   const submit = async (form, button) => {
-    if (button?.dataset.confirm && !(await ask(button.dataset.confirm))) return;
+    if (button?.dataset.confirm && !(await ask(button.dataset.confirm, button.textContent.trim()))) return;
     if (form.matches("[data-autosave]")) {
       if (!button || button.value === "save") { dirty = true; return save(); }
       await settle();
+      if (stuck) return;
     }
     if (button) button.disabled = true;
     try {
@@ -101,11 +184,14 @@
       if (!res.ok || !$("#main", doc) || !$('meta[name="csrf"]', doc)) {
         // Opening the dialog again reads what has changed since.
         button?.closest("dialog")?.close();
-        return toast(errorIn(doc), true);
+        return refused(res.status, doc);
       }
       dirty = false;
       stuck = false;
-      swap(doc, res.url);
+      // A form that comes back without a redirect, such as one with a row added, is not stored yet.
+      if (res.redirected) edited = false;
+      else if (form.matches("[data-keep]")) edited = true;
+      swap(doc, res.url, button);
     } catch {
       toast("No connection to the CMS. Nothing was changed.", true);
     } finally {
@@ -115,6 +201,7 @@
 
   document.addEventListener("submit", (event) => {
     const form = event.target;
+    if (form.matches("[data-live]")) { event.preventDefault(); clearTimeout(liveTimer); return liveForm(form); }
     if (event.defaultPrevented || form.method !== "post" || form.action.endsWith("/admin/logout")) return;
     event.preventDefault();
     submit(form, event.submitter);
@@ -125,6 +212,8 @@
 
   let dirty = false;
   let stuck = false; // a save was refused; typing again tries once more
+  let signedOut = false; // coming back to the window tries again
+  let edited = false; // a form with a Save button holds something not stored
   let fromPage = false; // a change is being copied in from typing on the page
   let redraw = false; // something not typed on the page waits to be saved, so the preview must be drawn again
   let running = null;
@@ -135,6 +224,34 @@
     if (!state) return;
     state.textContent = text;
     state.classList.toggle("bad", bad);
+  };
+
+  /** Asks what to do when somebody else saved after this form was opened. False when nobody did. */
+  const settleConflict = async (form) => {
+    const res = await fetch(form.getAttribute("action"));
+    const doc = parse(await res.text());
+    const theirs = $("[data-autosave]", doc);
+    if (!theirs || theirs.elements.revision.value === form.elements.revision.value) return false;
+    const who = theirs.dataset.savedBy;
+    const there = new Set($$("[data-component]", theirs).map((c) => c.dataset.component));
+    const gone = $$("[data-component]", form).some((c) => !there.has(c.dataset.component));
+    const undoable = $("[data-undo]", form);
+    const choice = await modal(el("form", { method: "dialog" },
+      el("h2", { textContent: "Two versions" }),
+      el("p", { textContent: `${who ? `${who} saved this` : "This was saved in another tab"} while you had it open. Your last changes are not saved yet.` }),
+      el("p", { className: "hint", textContent: `Keeping yours puts it in place of the other version${undoable ? ", which Undo brings back" : ""}.${gone ? " Components removed there stay removed." : ""}` }),
+      el("div", { className: "row" }, el("button", { value: "mine", className: "primary", textContent: "Keep mine" }),
+        el("button", { value: "theirs", textContent: "Take the other version" }), el("button", { value: "", className: "quiet", textContent: "Decide later" }))), "ask");
+    if (choice === "mine") {
+      form.elements.revision.value = theirs.elements.revision.value;
+      stuck = false;
+      dirty = redraw = true;
+    }
+    if (choice === "theirs") {
+      stuck = dirty = false;
+      swap(doc, res.url);
+    }
+    return true;
   };
 
   const save = () => {
@@ -150,19 +267,20 @@
       try {
         const res = await send(form, "do", "save", "application/json");
         if (!res.ok) {
-          const why = errorIn(parse(await res.text()));
+          const why = parse(await res.text());
           stuck = true;
           redraw ||= loud;
           saveState("Not saved", true);
-          toast(why, true);
-          return;
+          if (res.status !== 409 || !(await settleConflict(form))) refused(res.status, why);
+        } else {
+          stuck = signedOut = false;
+          $(".toast.bad")?.remove();
+          const saved = await res.json();
+          const changed = form.elements.revision.value !== String(saved.revision);
+          form.elements.revision.value = saved.revision;
+          if (changed) afterSave(form, saved, loud);
+          saveState("Saved");
         }
-        stuck = false;
-        const saved = await res.json();
-        const changed = form.elements.revision.value !== String(saved.revision);
-        form.elements.revision.value = saved.revision;
-        if (changed) afterSave(form, saved, loud);
-        saveState("Saved");
       } catch {
         dirty = true;
         redraw ||= loud;
@@ -180,6 +298,7 @@
   /** Waits until everything typed is stored. */
   const settle = async () => {
     if (running) await running;
+    if (stuck) dirty = true;
     if (dirty) await save();
   };
 
@@ -211,6 +330,7 @@
 
   const isContent = (target) => target.closest("[data-autosave]") && !target.closest("dialog, .banner, fieldset.box, [data-add-item], .rich-tools") && target.type !== "file";
   const touched = (target) => {
+    if (target.closest("[data-keep]")) edited = true;
     if (!isContent(target)) return;
     dirty = true;
     if (!fromPage) redraw = true;
@@ -223,7 +343,8 @@
     const { target } = event;
     if (target.matches("[data-title-input]")) $("[data-title]").textContent = target.value;
     if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
-    if (target.matches("[data-filter]")) filter(target);
+    if (target.closest("form[data-live]") && target.type === "search") { clearTimeout(liveTimer); liveTimer = setTimeout(liveForm, 150, target.form); }
+    if (target.matches('[list="site-paths"]')) { clearTimeout(pathTimer); pathTimer = setTimeout(suggestPaths, 150, target.value); }
     if (target.matches(".rich-body")) {
       if (event.inputType?.startsWith("history")) sitegoreTables.undone(target);
       writeRich(target);
@@ -235,9 +356,20 @@
     touched(target);
   });
 
-  window.addEventListener("beforeunload", (event) => { if (dirty || running) event.preventDefault(); });
+  // Whoever signs in again in another tab comes back to a saved page.
+  window.addEventListener("focus", () => { if (signedOut && stuck) { dirty = true; save(); } });
+  window.addEventListener("beforeunload", (event) => { if (dirty || running || stuck || edited) event.preventDefault(); });
   document.addEventListener("keydown", (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === "s" && $("[data-autosave]")) { event.preventDefault(); dirty = true; save(); }
+    if ((event.metaKey || event.ctrlKey) && event.key === "s" && $("form[data-keep]")) { event.preventDefault(); const form = $("form[data-keep]"); form.requestSubmit($('button[value="save"]', form)); }
+    // Tabs, as the arrow keys work in them everywhere.
+    const tab = event.target.closest?.('[role="tab"]');
+    const by = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (!tab || !by) return;
+    const tabs = $$('[role="tab"]').filter((t) => t.offsetParent);
+    const next = tabs[(tabs.indexOf(tab) + by + tabs.length) % tabs.length];
+    showTab(next.dataset.tab);
+    next.focus();
   });
 
   // ---- The preview ----
@@ -425,7 +557,10 @@
   // ---- Finding the place to edit ----
 
   const showTab = (name) => {
-    for (const tab of $$('[role="tab"]')) tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+    for (const tab of $$('[role="tab"]')) {
+      tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+      tab.tabIndex = tab.dataset.tab === name ? 0 : -1;
+    }
     const editor = $("#editor");
     if (!editor) return;
     editor.dataset.view = name;
@@ -798,8 +933,8 @@
       if (file.size > 10 * 1024 * 1024) { toast(`${file.name} is larger than 10 MB.`, true); continue; }
       toast(`Uploading ${file.name}…`);
       try {
-        const res = await fetch(`/admin/media?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file, headers: { "X-CSRF": csrf(), Accept: "application/json", "Content-Type": "application/octet-stream" } });
-        if (!res.ok) { toast(errorIn(parse(await res.text())), true); continue; }
+        const res = await posted(() => fetch(`/admin/media?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file, headers: { "X-CSRF": csrf(), Accept: "application/json", "Content-Type": "application/octet-stream" } }));
+        if (!res.ok) { refused(res.status, parse(await res.text())); continue; }
         last = await res.json();
         toast(`Uploaded ${file.name}.`);
       } catch { toast(`${file.name} was not uploaded: no connection.`, true); }
@@ -808,7 +943,7 @@
   };
 
   const refreshLibrary = async () => {
-    const doc = parse(await (await fetch("/admin/media")).text());
+    const doc = parse(await (await fetch(location.href)).text());
     $("#main").replaceWith($("#main", doc));
     start(document);
   };
@@ -820,18 +955,49 @@
     touched($("input", box));
   };
 
-  /** Opens the library to choose an image, a file or a PDF (`kind`); resolves to the choice or null. */
-  const pickFile = async (kind) => {
-    const res = await fetch(`/admin/media-picker?kind=${kind}`);
-    if (!res.ok) { toast(errorIn(parse(await res.text())), true); return null; }
+  /** Opens the list at `url` in a dialog. Resolves to what `read` makes of the button that was pressed, or null.
+   *  `more` gets the dialog's content and a function that chooses something else. */
+  const pickFrom = async (url, className, read, more) => {
+    const res = await fetch(url);
+    const doc = parse(await res.text());
+    if (!res.ok || !$("[data-list]", doc)) { refused(res.redirected ? 401 : res.status, doc); return null; }
     const content = el("div");
-    content.append(...parse(await res.text()).body.childNodes);
+    content.append(...doc.body.childNodes);
     let chosen = null;
     const pick = (choice) => { chosen = choice; content.closest("dialog").close(); };
     content.addEventListener("click", (event) => {
       const button = event.target.closest("[data-pick]");
-      if (button) pick({ id: button.dataset.pick, filename: $("b", button).textContent, thumb: $(".thumb", button).firstElementChild.cloneNode(true) });
+      if (button) pick(read(button));
     });
+    // Enter in the search takes the first one found, and the arrows walk the list.
+    content.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      clearTimeout(liveTimer);
+      await liveForm(event.target);
+      $("[data-pick]", content)?.click();
+    });
+    content.addEventListener("keydown", (event) => {
+      const by = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      if (!by || !event.target.matches('[type="search"], [data-pick]')) return;
+      event.preventDefault();
+      const stops = [$('[type="search"]', content), ...$$("[data-pick]", content)];
+      stops[Math.min(Math.max(stops.indexOf(event.target) + by, 0), stops.length - 1)].focus();
+    });
+    more?.(content, pick);
+    const closed = modal(content, className);
+    $('[type="search"]', content)?.focus();
+    await closed;
+    return chosen;
+  };
+
+  /** Searches for what a field has too many choices to list. */
+  const findChoice = (url) => pickFrom(url, "library", (button) => ({ value: button.dataset.pick, label: button.dataset.label, template: button.dataset.template }));
+
+  /** Opens the library to choose an image, a file or a PDF (`kind`); resolves to the choice or null. */
+  const pickFile = (kind) => pickFrom(`/admin/media-picker?kind=${kind}`, "library", (button) => (
+    { id: button.dataset.pick, filename: $("b", button).textContent, thumb: $(".thumb", button).firstElementChild.cloneNode(true) }
+  ), (content, pick) => {
     content.addEventListener("change", async (event) => {
       if (!event.target.matches("[data-upload]")) return;
       event.stopPropagation();
@@ -842,9 +1008,7 @@
       if (!isPdf && kind === "pdf") return toast("Choose a PDF here, not an image.", true);
       pick({ id: media.id, filename: media.filename, thumb: isPdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}`, alt: "" }) });
     });
-    await modal(content, "library");
-    return chosen;
-  };
+  });
 
   const chooseMedia = async (box) => {
     const chosen = await pickFile(box.dataset.media);
@@ -995,17 +1159,50 @@
     $("[data-publish]", dialog).textContent = dialog.dataset.action + (extra && `: ${pages.length > 1 ? extra : `this page and ${extra}`}`);
   };
 
+  // ---- Lists the CMS finds the rows of ----
+
+  let liveTimer, pathTimer, asked = 0;
+  /** Shows the list that `url` gives in place of the one in `root`, a dialog or the page. */
+  const live = async (root, url) => {
+    const turn = ++asked;
+    try {
+      const res = await fetch(url);
+      const doc = parse(await res.text());
+      if (turn !== asked) return; // A later keystroke has asked already.
+      if (res.redirected) return location.assign("/admin/login");
+      const list = $("[data-list]", doc);
+      if (!list) return toast(errorIn(doc), true);
+      const focus = document.activeElement?.id;
+      $("[data-list]", root).replaceWith(list);
+      start(list);
+      if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
+      // Going back to the list, or loading it again, shows the same rows.
+      if (!root.matches("dialog")) history.replaceState(null, "", url);
+      said.textContent = $("[data-status]", list)?.textContent ?? "";
+    } catch { toast("No connection to the CMS. The list is as it was.", true); }
+  };
+  const liveRoot = (node) => node.closest("dialog") ?? $("#main");
+  const liveForm = (form) => {
+    const asks = new URLSearchParams([...new FormData(form)].filter(([, value]) => value));
+    return live(liveRoot(form), `${form.getAttribute("action")}${asks.size ? `?${asks}` : ""}`);
+  };
+
   // ---- Clicks and choices ----
 
-  const filter = (input) => {
-    const root = input.closest("dialog") ?? $("#main");
-    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const folder = $("[data-folders]", root)?.value ?? "";
-    const kind = $("[data-kinds]", root)?.value ?? "";
-    for (const row of $$(input.dataset.filter, root)) {
-      const text = (row.dataset.find ?? row.textContent).toLowerCase();
-      row.hidden = !words.every((w) => text.includes(w)) || (folder !== "" && row.dataset.folder !== folder) || (kind !== "" && row.dataset.kind !== kind);
-    }
+  const addItem = (box, id, name) => {
+    const remove = el("button", { type: "button", className: "icon", textContent: "×" });
+    remove.dataset.removeItem = "";
+    remove.setAttribute("aria-label", `Remove ${name}`);
+    $(".picked", box).append(el("li", {}, el("input", { type: "hidden", name: box.dataset.items, value: id }), el("span", { textContent: name }), remove));
+    touched(box);
+  };
+
+  /** Fills the suggestions of a link field on a site with too many pages to send them all. */
+  const suggestPaths = async (typed) => {
+    const list = $("#site-paths[data-search]");
+    if (!list || !typed || /^https?:/.test(typed)) return;
+    const res = await fetch(`/admin/pick?kind=path&q=${encodeURIComponent(typed)}`).catch(() => null);
+    if (res?.ok && !res.redirected) list.replaceChildren(...$$("option", parse(await res.text())));
   };
 
   const slugify = (text) => text.toLowerCase().replace(/['’]/g, "").replace(/æ|ä/g, "ae").replace(/ø|ö/g, "oe").replace(/å/g, "aa").replace(/ü/g, "ue")
@@ -1025,6 +1222,7 @@
       if (!stuck && !dialog.open && await offerTogether(dialog)) dialog.showModal();
       return;
     }
+    if ((t = hit("a[data-live]")) && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); return live(liveRoot(t), t.getAttribute("href")); }
     if ((t = hit("[data-close]"))) return t.closest("dialog").close();
     if ((t = hit("[data-go]"))) { t.closest("dialog")?.close(); return goTo(t.dataset.go, t.dataset.goField); }
     if ((t = hit("[data-cmd]"))) return richEdit($(".rich-body", t.closest(".rich")), t.dataset.cmd);
@@ -1033,6 +1231,18 @@
     if ((t = hit("[data-table-act]"))) return sitegoreTables.act($(".rich-body", t.closest(".rich")), t.dataset.tableAct);
     if ((t = hit("[data-insert-icon]"))) return chooseIcon($(".rich-body", t.closest(".rich")));
     if ((t = hit("[data-choose-icon]"))) return chooseIconPicture(t.closest("[data-icon-row]"));
+    if ((t = hit("[data-find-choice]"))) {
+      const select = $("select", t.parentElement);
+      const found = await findChoice(t.dataset.findChoice);
+      if (!found) return;
+      const option = [...select.options].find((o) => o.value === found.value) ?? el("option", { value: found.value, textContent: found.label });
+      option.dataset.template = found.template;
+      select.append(option);
+      select.value = found.value;
+      for (const type of ["input", "change"]) select.dispatchEvent(new Event(type, { bubbles: true }));
+      return;
+    }
+    if ((t = hit("[data-find-item]"))) { const found = await findChoice(t.dataset.findItem); return found && addItem(t.closest("[data-items]"), found.value, found.label); }
     if ((t = hit("[data-choose-media]"))) return chooseMedia(t.closest("[data-media]"));
     if ((t = hit("[data-clear-media]"))) return setMedia(t.closest("[data-media]"), "", el("span", { className: "none", textContent: "Nothing chosen" }));
     if ((t = hit("[data-remove-item]"))) { const list = t.closest("[data-items]"); t.closest("li").remove(); return touched(list); }
@@ -1056,7 +1266,7 @@
       return countTogether(together.closest("dialog"));
     }
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
-    if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
+    if (target.matches("form[data-live] select")) return liveForm(target.form);
     // The template pages below the chosen one use, until somebody picks another.
     if (target.name === "template_id") target.form.dataset.picked = "";
     if (target.matches("[data-slug-parent]") && target.form.dataset.picked === undefined) {
@@ -1073,14 +1283,8 @@
       return;
     }
     if (target.matches("[data-add-item]") && target.value) {
-      const box = target.closest("[data-items]");
-      const name = target.selectedOptions[0].textContent;
-      const remove = el("button", { type: "button", className: "icon", textContent: "×" });
-      remove.dataset.removeItem = "";
-      remove.setAttribute("aria-label", `Remove ${name}`);
-      $(".picked", box).append(el("li", {}, el("input", { type: "hidden", name: box.dataset.items, value: target.value }), el("span", { textContent: name }), remove));
+      addItem(target.closest("[data-items]"), target.value, target.selectedOptions[0].textContent);
       target.value = "";
-      touched(box);
     }
   });
 
