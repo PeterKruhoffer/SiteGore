@@ -6,11 +6,16 @@ const PATHS: [str; 12] = [
     "/api/headless/items", "/api/headless/items/{id}", "/api/headless/preview", "/", "/assets/{file}",
 ]
 
+priv const MAX_BODY: u64 = MAX_UPLOAD + 1024
+
 /// Requests that change something may wait for the lock, and ones that read or write files may wait for
 /// a store elsewhere, so both run on threads of their own; see [[SlowRequests]].
+///
+/// Only an import takes more than an upload does.
 priv fn plan_of(path: str, post: bool) -> http.BodyPlan {
     let files = path.starts_with("/media/") || path == "/admin/transfer" || path == "/api/export" || path == "/api/import/media/{id}"
-    if post || files { .Worker {} } else { .Buffer {} }
+    if post && (path == "/admin/transfer" || path == "/api/import") { return .Worker { max_bytes: .Some(MAX_IMPORT) } }
+    if post || files { .Worker { max_bytes: .Some(MAX_BODY) } } else { .Buffer { max_bytes: .Some(MAX_BODY) } }
 }
 
 pub layer Cms(assets: Assets): http.App needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cache.Error } {
@@ -24,10 +29,10 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, Files, std.sys.Clock, st
             b.add_with_plan(.Post, API_PATHS[i], 40 + 2 * i.to_u32(), plan_of(API_PATHS[i], true))?
             b.add_with_plan(.Get, API_PATHS[i], 41 + 2 * i.to_u32(), plan_of(API_PATHS[i], false))?
         }
-        b.add_with_plan(.Put, "/api/headless/component-types/{id}", 30, .Worker {})?
+        b.add_with_plan(.Put, "/api/headless/component-types/{id}", 30, plan_of("/api/headless/component-types/{id}", true))?
         // Signing in through a provider waits for it.
-        b.add_with_plan(.Get, OIDC_PATH, 31, .Worker {})?
-        b.add_with_plan(.Get, "$OIDC_PATH/callback", 32, .Worker {})?
+        b.add_with_plan(.Get, OIDC_PATH, 31, plan_of(OIDC_PATH, true))?
+        b.add_with_plan(.Get, "$OIDC_PATH/callback", 32, plan_of(OIDC_PATH, true))?
         let id: u32 = 100
         for path in ADMIN_PATHS {
             b.add_with_plan(.Get, path, id, plan_of(path, false))?

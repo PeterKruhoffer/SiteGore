@@ -25,7 +25,7 @@ The defaults in `compose.yaml` suit a machine of your own. Before anyone else ca
 | `SITEGORE_MEDIA_STORE`, `AWS_*` and `AZURE_*` | Where uploaded files go. Unset keeps them in PostgreSQL. See [Media storage](#media-storage). |
 | `SITEGORE_SMTP_*` and `SITEGORE_MAIL_FROM` | The mail server for email about reviews. Unset sends none. See [Email about reviews](#email-about-reviews). |
 
-Content, including uploaded media, lives in the `postgres_data` volume. With `SITEGORE_MEDIA_STORE=file:///app/media`, uploaded media lives in the `media_data` volume instead. `docker compose down -v` deletes both. Back it up with `docker compose exec postgres pg_dump -U sitegore sitegore`.
+Content, including uploaded media, lives in the `postgres_data` volume. With `SITEGORE_MEDIA_STORE=file:///app/media`, uploaded media lives in the `media_data` volume instead. `docker compose down -v` deletes both. Back it up with `docker compose exec -T postgres pg_dump -U sitegore sitegore > sitegore.sql`. To restore, load the file into an empty database with `psql -v ON_ERROR_STOP=1 -f sitegore.sql`, then start the CMS on it. An export from the admin is no backup: it holds drafts, not what is live, history, schedules, members or settings.
 
 For an Internet-facing machine, put a TLS reverse proxy in front of ports 3000 and 3001. Allow request bodies of at least 10 MiB for media uploads; nginx defaults to 1 MB.
 

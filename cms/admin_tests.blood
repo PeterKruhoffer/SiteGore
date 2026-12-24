@@ -63,7 +63,7 @@ test "signing in with an unknown name or an absurd password is refused like any 
             defer drop_schema(schema)
             seed_members()?
             let long = std.text.repeat("x", 5000)
-            for body in ["username=nobody&password=x", "username=&password=", "", "username=%FF&password=%00", "username=admin&password=$long"] {
+            for body in ["username=nobody&password=x", "username=&password=", "", "username=%FF&password=%00", "username=admin&password=$long", "username=$long&password=x"] {
                 let res = http.call_req(http.TestReq.post("/admin/login").body_text(body))
                 assert res.status == 401
                 assert res.header("Set-Cookie") is .None

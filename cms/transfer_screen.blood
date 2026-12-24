@@ -22,7 +22,7 @@ priv fn transfer_screen(ctx: Ctx, plan: Option<Plan>) -> http.Response {
     }
     screen(ctx, "Export and import", "/admin/connect", false, kit.html"""
         <header class="head"><a class="back" href="/admin/connect" aria-label="Connected site">${icon("back")}</a><h1>Export and import</h1></header>$result
-        <section class="box"><h2>Export</h2><p class="hint">One JSON file. Structure is component types, templates and shared content types, to keep in Git. Content is page drafts and shared items. Files are the images and PDFs they use, with their bytes.</p>
+        <section class="box"><h2>Export</h2><p class="hint">One JSON file. Structure is component types, templates and shared content types, to keep in Git. Content is page drafts and shared items. Files are the images and PDFs they use, with their bytes, up to 20 MB of them. To back up a whole site, back up its database.</p>
         <form method="get" action="/admin/transfer"><input type="hidden" name="export" value="1">
         <label class="pick"><input type="checkbox" name="structure" checked><b>Structure</b></label><label class="pick"><input type="checkbox" name="content" checked><b>Content</b></label><label class="pick"><input type="checkbox" name="media"><b>Files</b></label>
         <label class="field"><span>Only pages at and below</span><input name="under" placeholder="/news"><small>Leave empty for the whole site.</small></label><button class="primary">Download</button></form></section>
@@ -73,7 +73,7 @@ fn multipart_form(req: http.Request) -> Form {
     Form { pairs }
 }
 
-/// A request body holds at most 10 MB, and the files of a whole site hold far more. So the
+/// An import holds at most [[MAX_IMPORT]], and the files of a whole site can hold far more. So the
 /// browser sends each file on its own, when importing, and then the rest of the export without
 /// the bytes, which names each file by its SHA-256. A file already sent is skipped.
 priv const IMPORT_SCRIPT: str = """

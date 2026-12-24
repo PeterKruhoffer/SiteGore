@@ -192,6 +192,24 @@ def a_silent_webhook_does_not_delay_a_schedule(cms):
         sql("DELETE FROM webhooks")
 
 
+def exports_fit_or_say_why(cms):
+    me = Member()
+    picture = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489")
+
+    def export():
+        return request("GET", "/admin/transfer?export=1&structure=on&content=on&media=on", headers={"Cookie": me.cookie})
+
+    for i in range(2):
+        body = picture + os.urandom(9 * 1024 * 1024)
+        assert request("POST", f"/admin/media?name={i}.png", body, {"Cookie": me.cookie, "X-CSRF": me.csrf})[0] == 200
+    status, _, whole = export()
+    assert status == 200 and len(json.loads(whole)["media"]) == 2, f"an export with 18 MB of files answered {status}"
+    body = picture + os.urandom(9 * 1024 * 1024)
+    request("POST", "/admin/media?name=2.png", body, {"Cookie": me.cookie, "X-CSRF": me.csrf})
+    status, _, answer = export()
+    assert status == 400 and b"back up its database" in answer, f"an export with 27 MB of files answered {status}"
+
+
 def kill_a_worker(cms):
     workers = cms.workers()
     if workers:
@@ -206,10 +224,11 @@ CHECKS = [
     reading_goes_on_while_saves_wait,
     the_signed_out_do_not_wait_for_the_lock,
     a_silent_webhook_does_not_delay_a_schedule,
+    exports_fit_or_say_why,
     lambda cms: saves_survive(cms, kill_a_worker),
     lambda cms: saves_survive(cms, cut_connections),
 ]
-NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "killing workers loses no save", "losing the database connection loses no save"]
+NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "killing workers loses no save", "losing the database connection loses no save"]
 
 
 def main():

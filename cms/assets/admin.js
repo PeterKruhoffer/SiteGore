@@ -178,6 +178,8 @@
       if (stuck) return;
     }
     if (button) button.disabled = true;
+    // The answer replaces the form, so nothing can be typed that it would throw away.
+    form.inert = form.matches("[data-autosave]");
     try {
       const res = await send(form, button?.name, button?.value, "text/html");
       const doc = parse(await res.text());
@@ -191,10 +193,12 @@
       // A form that comes back without a redirect, such as one with a row added, is not stored yet.
       if (res.redirected) edited = false;
       else if (form.matches("[data-keep]")) edited = true;
+      form.inert = false;
       swap(doc, res.url, button);
     } catch {
       toast("No connection to the CMS. Nothing was changed.", true);
     } finally {
+      form.inert = false;
       if (button) button.disabled = false;
     }
   };

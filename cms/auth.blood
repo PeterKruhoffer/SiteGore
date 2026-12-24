@@ -60,6 +60,8 @@ pub struct SignedIn { session: str, device: str }
 /// browser they already use, and a cookie from another member's sign-in counts as none.
 pub fn sign_in_on(username: str, password: str, device: str) -> SignedIn needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let id = username.trim()
+    // No member has a longer name, and the database could not count the failures of one.
+    if id.len() > 100 { fail .Bad { message: "The username or password is wrong" } }
     let t = now()
     let since = t - LOGIN_WINDOW
     let _ = sql"DELETE FROM login_failures WHERE at < $since".exec()?
@@ -187,15 +189,22 @@ priv fn keep_an_admin() -> () needs { sql.Db } fails { sql.Error, Fault } {
     if sql"SELECT count(*) FROM members WHERE role = 'admin'".scalar<i64>()? == 0 { fail .Conflict { message: "At least one administrator must remain" } }
 }
 
+/// Ends the member's sessions, disconnects their agents, also ones about to connect, and forgets the
+/// browsers they signed in from.
+priv fn end_access(id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM agent_tokens WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM agent_codes WHERE member_id = $id".exec()?
+    let _ = sql"DELETE FROM devices WHERE member_id = $id".exec()?
+}
+
 /// Sets a member's password, ends all their sessions, disconnects their agents and forgets the
 /// browsers they signed in from.
 pub fn reset_password(actor: Actor, id: str, password: str) -> () needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
     need_admin(actor)?
     let hashed = new_password(password)?
     if sql"UPDATE members SET password = $hashed WHERE id = $id".exec()? == 0 { fail .Missing }
-    let _ = sql"DELETE FROM sessions WHERE member_id = $id".exec()?
-    let _ = sql"DELETE FROM agent_tokens WHERE member_id = $id".exec()?
-    let _ = sql"DELETE FROM devices WHERE member_id = $id".exec()?
+    end_access(id)?
 }
 
 /// Changes the actor's own password, ends their other sessions, disconnects their agents, forgets
@@ -206,9 +215,7 @@ pub fn change_password(actor: Actor, current: str, password: str) -> str needs {
     if !password_matches(stored, current) { fail .Bad { message: "Your current password is wrong" } }
     let hashed = new_password(password)?
     let _ = sql"UPDATE members SET password = $hashed WHERE id = ${actor.id}".exec()?
-    let _ = sql"DELETE FROM sessions WHERE member_id = ${actor.id}".exec()?
-    let _ = sql"DELETE FROM agent_tokens WHERE member_id = ${actor.id}".exec()?
-    let _ = sql"DELETE FROM devices WHERE member_id = ${actor.id}".exec()?
+    end_access(actor.id)?
     start_session(actor.id)?
 }
 
@@ -226,8 +233,6 @@ pub fn reset_admin(username: str, password: str) -> () needs { sql.Db, std.sys.C
         INSERT INTO members(id, name, role, paths, password, created_at) VALUES($id, $id, 'admin', '[]', $hashed, $t)
         ON CONFLICT (id) DO UPDATE SET role = 'admin', password = excluded.password
         """.exec()?
-    let _ = sql"DELETE FROM sessions WHERE member_id = $id".exec()?
-    let _ = sql"DELETE FROM agent_tokens WHERE member_id = $id".exec()?
-    let _ = sql"DELETE FROM devices WHERE member_id = $id".exec()?
+    end_access(id)?
     let _ = sql"DELETE FROM login_failures WHERE username = $id".exec()?
 }

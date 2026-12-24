@@ -6,6 +6,11 @@
 /// and nothing uses it.
 namespace sitegore
 
+/// The largest export an import takes, as text. An export with files holds less than this too.
+const MAX_IMPORT: u64 = 32 * 1024 * 1024
+/// The files one export carries with their bytes, which take a third more as text.
+priv const MAX_EXPORT_FILES: i64 = 20 * 1024 * 1024
+
 pub const TRANSFER_PARTS: [str; 3] = ["structure", "content", "media"]
 
 /// A file, as an export carries it: with its bytes, or only naming them when the files travel
@@ -148,6 +153,10 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
     }
     if parts.contains("media") {
         let ids = if under.len() > 0 { refs.media } else { sql.column<str>(sql"SELECT id FROM media ORDER BY id")? }
+        let size: i64 = if file_bytes && ids.len() > 0 { sql"SELECT coalesce(sum(size), 0)::bigint FROM media WHERE id IN ${sql.list(ids)}".scalar<i64>()? } else { 0 }
+        if size > MAX_EXPORT_FILES {
+            fail .Bad { message: "The files hold ${size / (1024 * 1024)} MB, and one export carries at most ${MAX_EXPORT_FILES / (1024 * 1024)} MB of them. Export only the pages below a path, or use files=separate as described on the export screen. To back up a whole site, back up its database" }
+        }
         for m in media_by_ids_full(ids)? {
             let data = if file_bytes { std.enc.base64_str(load_file(m.id)? ?? fail Fault.Bad { message: "The bytes of ${m.filename} are missing" }, .Standard) } else { "" }
             out.media.push(MediaFile { id: m.id.clone(), filename: m.filename.clone(), alt: m.alt.clone(), folder: m.folder.clone(), content_type: m.content_type.clone(), sha256: m.sha256.clone(), data })
@@ -266,6 +275,7 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
                 changes.push(Change { kind: "page", id: page.id.clone(), name: page.slug.clone(), change: if o.slug != page.slug { "move" } else { "update" } })
                 // Somebody's draft outside the actor's paths is not theirs to replace.
                 if !actor.can_edit(o.slug) { fail .Forbidden { message: "You have no access to ${o.slug}" } }
+                remember_draft(o)?
                 befores.push(.Some(o))
             },
             .None => {
@@ -365,6 +375,11 @@ pub fn read_bundle(text: str) -> Bundle fails { Fault } {
 pub fn bundle_response(b: Bundle) -> http.Response {
     let text = std.json.encode<Bundle>(b)
     let pretty = std.json.format_pretty(text) ?? text
+    // Never more than an import takes back.
+    if pretty.len() > MAX_IMPORT { pretty = text }
+    if pretty.len() > MAX_IMPORT {
+        return error_page(400, "This export is too large", "It holds ${pretty.len() / (1024 * 1024)} MB, and an import takes at most ${MAX_IMPORT / (1024 * 1024)} MB. Export the pages below one path at a time. To back up a whole site, back up its database.")
+    }
     http.Response.text(200, pretty).with_content_type("application/json")
         .with_header("Content-Disposition", "attachment; filename=\"sitegore-export.json\"").with_header("Cache-Control", "no-store")
 }

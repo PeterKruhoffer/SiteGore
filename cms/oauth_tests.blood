@@ -190,6 +190,13 @@ test "a stolen or replayed OAuth code gets nothing" {
                     let forged_post = post_form("/api/oauth/authorize", crossed, eddie.0)?
                     assert forged_post.status == 403 && forged_post.header("location") is .None
 
+                    // A new password also ends a sign-in an app has begun.
+                    let begun = approve(app, eddie, "write")?
+                    reset_password(boss(), "eddie", "another long password")?
+                    let (ended, _) = exchange(begun, VERIFIER, app, APP_REDIRECT)?
+                    assert ended == 400
+                    eddie = browser_of("eddie", "another long password")?
+
                     // A code expires after two minutes.
                     let slow = approve(app, eddie, "read")?
                     std.sys.Clock.Test.advance(std.time.seconds(121))
