@@ -230,8 +230,8 @@ fn fault_text(f: Fault) -> str {
     }
 }
 
-priv fn note_id(mut notes: Notes, owner: str, id: str) {
-    if safe_id(id) != id { notes.add("changed", "structure", owner, "Its ID becomes ${safe_id(id)}, because SiteGore's IDs hold only letters, numbers, hyphens and underscores. A website that looks for \"$id\" needs the new one") }
+priv fn note_id(mut notes: Notes, owner: str, id: str, about: str = "structure") {
+    if safe_id(id) != id { notes.add("changed", about, owner, "Its ID becomes ${safe_id(id)}, because SiteGore's IDs hold only letters, numbers, hyphens and underscores. A website that looks for \"$id\" needs the new one") }
 }
 
 // ---- What is here already ----
@@ -308,6 +308,8 @@ priv fn hold(mut held: Map<str, Vec<str>>, path: str, id: str) {
 
 priv const KEPT: str = "It was changed here after it was brought over, so it stays as it is here"
 
+priv const NAMES_SOURCE: str = "A link or address in it leads to BaddieCore itself, and stops working when BaddieCore is turned off. Change it here"
+
 // ---- Fitting it all together ----
 
 /// Fits the haul to what is here. `k` is what is here now, files of the haul included.
@@ -332,14 +334,12 @@ fn arrange(h: Haul, k: Known, source: str, make_room: bool) -> Arrival needs { s
         let owner = "${t.name} (shared content)"
         note_id(mut a.notes, owner, t.id)
         let def = ItemType { id: safe_id(t.id), fields: fit_fields(t.fields, next, owner, source, false, mut a.notes), ..t.clone() }
-        note_replaced(k.item_type(def.id).map({ move old => std.json.encode<ItemType>(old) }), std.json.encode<ItemType>(def), before, ITEM_TYPE, def.id, owner, mut a.notes)
         a.bundle.item_types.push(def)
     }
     for t in component_types {
         let owner = "${t.name} (component)"
         note_id(mut a.notes, owner, t.id)
         let def = ComponentType { id: safe_id(t.id), regions: fit_regions(t.regions), fields: fit_fields(t.fields, next, owner, source, false, mut a.notes), ..t.clone() }
-        note_replaced(k.component_type(def.id).map({ move old => std.json.encode<ComponentType>(old) }), std.json.encode<ComponentType>(def), before, COMPONENT_TYPE, def.id, owner, mut a.notes)
         a.bundle.component_types.push(def)
     }
     for t in h.site.templates {
@@ -347,7 +347,6 @@ fn arrange(h: Haul, k: Known, source: str, make_room: bool) -> Arrival needs { s
         if stays(before, TEMPLATE, safe_id(t.id), "structure", owner, mut a.notes) { continue }
         note_id(mut a.notes, owner, t.id)
         let def = Template { id: safe_id(t.id), regions: fit_regions(t.regions), fields: fit_fields(t.fields, next, owner, source, false, mut a.notes), ..t.clone() }
-        note_replaced(k.template(def.id).map({ move old => std.json.encode<Template>(old) }), std.json.encode<Template>(def), before, TEMPLATE, def.id, owner, mut a.notes)
         a.bundle.templates.push(def)
     }
     for t in a.bundle.item_types {
@@ -375,6 +374,7 @@ fn arrange(h: Haul, k: Known, source: str, make_room: bool) -> Arrival needs { s
                 continue
             }
         }
+        note_id(mut a.notes, item.name, item.id, "item")
         next.items.insert(id.clone(), safe_id(item.type_id))
         items.push(Item { id, type_id: safe_id(item.type_id), ..item.clone() })
     }
@@ -394,6 +394,10 @@ fn arrange(h: Haul, k: Known, source: str, make_room: bool) -> Arrival needs { s
     }
     a.bundle.items = items
     for page in mut a.bundle.pages { fit_page(mut page, next, mut a.notes) }
+    for page in h.site.pages { if next.pages.contains(safe_id(page.id)) { note_id(mut a.notes, page.slug, page.id, "page") } }
+    // Such links work until BaddieCore is turned off.
+    for page in a.bundle.pages { if std.json.encode<Page>(page).contains("$source/") { a.notes.add("changed", "page", page.slug, NAMES_SOURCE.clone()) } }
+    for item in a.bundle.items { if std.json.encode<Item>(item).contains("$source/") { a.notes.add("changed", "item", item.name, NAMES_SOURCE.clone()) } }
 
     // What is live stays as it was published, definitions included.
     for snap in h.live_items {
@@ -431,11 +435,6 @@ priv fn stays(before: Earlier, kind: str, id: str, about: str, name: str, mut no
     if !before.edited.contains("$kind $id") { return false }
     notes.add("kept", about, name, KEPT.clone())
     true
-}
-
-priv fn note_replaced(old: Option<str>, new: str, before: Earlier, kind: str, id: str, owner: str, mut notes: Notes) {
-    let .Some(had) = old else { return }
-    if had != new && !before.same.contains("$kind $id") { notes.add("replaced", "structure", owner, "This site has one with the ID $id, which becomes BaddieCore's") }
 }
 
 /// A published definition's fields, whose IDs must match those of the content.

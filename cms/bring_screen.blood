@@ -74,7 +74,7 @@ priv fn bring_result(ctx: Ctx, b: BringRow, r: BringReport) -> kit.html.Html {
     kit.html"""
         $error<section class="box" role="status"><h2>$head</h2><p class="path">${b.source}</p><ul class="lines">$rows</ul><p class="hint">$same</p></section>
         <section class="box"><h2>${if done { "What did not come along" } else { "What does not come along" }}</h2>$nothing_lost${note_lines(r.notes, "lost")}
-        <p>These never do:</p><ul class="plain">$alone<li>Members, groups and what they may edit</li><li>API keys, webhooks, connected agents and the preview address</li><li>Earlier versions of pages and shared content, and who made them</li></ul></section>
+        <p>These never do:</p><ul class="bullets">$alone<li>Members, groups and what they may edit</li><li>API keys, webhooks, connected agents and the preview address</li><li>Earlier versions of pages and shared content, and who made them</li></ul></section>
         ${note_box("What becomes different", r.notes, "changed")}
         ${note_box("What this replaces here", r.notes, "replaced")}
         ${note_box("What stays as it is here", r.notes, "kept")}
@@ -111,8 +111,8 @@ priv fn note_lines(notes: Vec<BringNote>, kind: str) -> kit.html.Html {
     for key in names {
         let cut = key.find(" ") ?? 0
         let about: str = key[0..cut].clone()
-        let texts = [kit.html"<li>$t</li>" for t in of.get_cloned(key) ?? []]
-        rows.push(kit.html"<li class=\"line\"><b class=\"wrap\">${key[cut + 1..].clone()}</b><span class=\"meta\">${about_name(about)}</span><ul class=\"plain\">$texts</ul></li>")
+        let texts = [kit.html"<p>$t</p>" for t in of.get_cloned(key) ?? []]
+        rows.push(kit.html"<li class=\"line\"><b class=\"wrap\">${key[cut + 1..].clone()}</b><span class=\"meta\">${about_name(about)}</span>$texts</li>")
     }
     kit.html"<ul class=\"lines\">$rows</ul>"
 }
