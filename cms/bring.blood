@@ -290,6 +290,9 @@ priv fn earlier() -> Earlier needs { sql.Db } fails { sql.Error, Fault } {
 @derive(sql.Row)
 priv struct HeldRow { path: str, id: str }
 
+@derive(sql.Row)
+priv struct NamedRow { kind: str, id: str, name: str }
+
 /// Every address in use here, by a draft or on the live site, and by which pages.
 priv fn held_paths() -> Map<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
     let out = Map.new<str, Vec<str>>()
@@ -394,6 +397,7 @@ fn arrange(h: Haul, k: Known, source: str, make_room: bool) -> Arrival needs { s
     }
     a.bundle.items = items
     for page in mut a.bundle.pages { fit_page(mut page, next, mut a.notes) }
+    note_gone(h, before, mut a)?
     for page in h.site.pages { if next.pages.contains(safe_id(page.id)) { note_id(mut a.notes, page.slug, page.id, "page") } }
     // Such links work until BaddieCore is turned off.
     for page in a.bundle.pages { if std.json.encode<Page>(page).contains("$source/") { a.notes.add("changed", "page", page.slug, NAMES_SOURCE.clone()) } }
@@ -430,6 +434,22 @@ fn arrange(h: Haul, k: Known, source: str, make_room: bool) -> Arrival needs { s
     a
 }
 
+/// Says which pages and shared content an earlier round brought and BaddieCore no longer has. They stay.
+priv fn note_gone(h: Haul, before: Earlier, mut a: Arrival) -> () needs { sql.Db } fails { sql.Error } {
+    let there = Set.new<str>()
+    for page in h.site.pages { let _ = there.insert("page ${safe_id(page.id)}") }
+    for item in h.site.items { let _ = there.insert("item ${safe_id(item.id)}") }
+    for id in a.trash { let _ = there.insert("page $id") }
+    for row in sql"""
+        SELECT 'page' AS kind, id, slug AS name FROM pages WHERE id IN (SELECT id FROM brought WHERE kind = 'page')
+        UNION ALL SELECT 'item', id, name FROM items WHERE id IN (SELECT id FROM brought WHERE kind = 'item') ORDER BY 1, 3
+        """.query_as<NamedRow>()? {
+        let key = "${row.kind} ${row.id}"
+        if there.contains(key) || !(before.same.contains(key) || before.edited.contains(key)) { continue }
+        a.notes.add("kept", row.kind, row.name, "BaddieCore no longer has it. Delete it here too if it should go")
+    }
+}
+
 /// Whether something brought earlier stays as somebody has changed it here since.
 priv fn stays(before: Earlier, kind: str, id: str, about: str, name: str, mut notes: Notes) -> bool {
     if !before.edited.contains("$kind $id") { return false }
@@ -462,6 +482,8 @@ priv fn choose_pages(h: Haul, k: Known, before: Earlier, make_room: bool, mut a:
         pages.push(Page { id, template_id: safe_id(page.template_id), ..page.clone() })
     }
     let held = held_paths()?
+    let there = Set.new<str>()
+    for page in h.site.pages { let _ = there.insert(safe_id(page.id)) }
 
     // A page left out here keeps the address it has, which may leave out another.
     let settled = false
@@ -481,7 +503,7 @@ priv fn choose_pages(h: Haul, k: Known, before: Earlier, make_room: bool, mut a:
                     if out || holder == page.id || coming.contains(holder) || a.trash.contains(holder) || a.starters.contains(holder) { continue }
                     if holder == starter { a.starters.push(holder.clone()); continue }
                     let title = sql"SELECT title FROM pages WHERE id = $holder".scalar<str>()?
-                    if make_room && !before.edited.contains("page $holder") && !before.same.contains("page $holder") && nobody_names(holder, k)? {
+                    if make_room && !there.contains(holder) && nobody_names(holder, k)? {
                         a.trash.push(holder.clone())
                         a.notes.add("replaced", "page", path, "$title, which is here now, goes to the trash. It can be restored for $TRASH_DAYS days")
                         continue
@@ -523,7 +545,8 @@ priv fn choose_pages(h: Haul, k: Known, before: Earlier, make_room: bool, mut a:
         if owner == page.id { continue }
         let slug = "${page.slug}-2"
         loop (n: u64 = 3) {
-            if !taken.contains(slug) && !live_at.contains(slug) { break }
+            // An earlier round may have given it this very address.
+            if !(taken.get_cloned(slug) ?? []).any({ id => id != page.id }) && !live_at.contains(slug) { break }
             slug = "${page.slug}-$n"
             continue(n + 1)
         }
@@ -663,7 +686,7 @@ fn bring_in(actor: Actor, h: Haul, source: str, make_room: bool, with_bytes: boo
         let _ = sql"UPDATE snapshots SET unpublish_at = $until WHERE page_id = $id AND unpublish_at IS DISTINCT FROM $until".exec()?
     }
     for page in a.bundle.pages {
-        let _ = sql"DELETE FROM schedules WHERE page_id = ${page.id}".exec()?
+        if !a.schedules.any({ s => s.page_id == page.id }) { let _ = sql"DELETE FROM schedules WHERE page_id = ${page.id}".exec()? }
         if live.contains(page.id) { continue }
         if sql"SELECT 1::bigint FROM snapshots WHERE page_id = ${page.id}".scalar_opt<i64>()? is .Some(_) {
             unpublish_page(actor, page.id, BROUGHT)?
@@ -674,6 +697,11 @@ fn bring_in(actor: Actor, h: Haul, source: str, make_room: bool, with_bytes: boo
     note_links()?
     for s in a.schedules {
         let page = load_page(actor, s.page_id)?
+        if sql"SELECT 1::bigint FROM schedules WHERE page_id = ${page.id} AND revision = ${page.revision} AND publish_at = ${s.publish_at} AND unpublish_at IS NOT DISTINCT FROM ${s.unpublish_at} AND error = ''".scalar_opt<i64>()? is .Some(_) {
+            report.scheduled += 1
+            continue
+        }
+        let _ = sql"DELETE FROM schedules WHERE page_id = ${page.id}".exec()?
         if s.publish_at <= now() {
             a.notes.add("lost", "page", page.slug, "Its scheduled publication, whose time has passed since BaddieCore was read. Publish the page")
             continue
