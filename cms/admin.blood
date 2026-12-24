@@ -2,12 +2,12 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 29] = [
+const ADMIN_PATHS: [str; 30] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
-    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/transfer", "/admin/find", "/admin/trash",
+    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/pages/{id}/together", "/admin/transfer", "/admin/find", "/admin/trash",
     "/admin/translations", "/admin/pages/{id}/translate", "/admin/pages/{id}/changes",
 ]
 
@@ -57,6 +57,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/pages/new" { return new_page_screen(ctx, std.url.query_param(query, "below") ?? "/")? }
     if pattern == "/admin/pages/{id}" { return page_editor(ctx, id)? }
     if pattern == "/admin/pages/{id}/preview" { return open_preview(ctx, id)? }
+    if pattern == "/admin/pages/{id}/together" { return together_choices(ctx, id)? }
     if pattern == "/admin/pages/{id}/history" { return history_screen(ctx, id)? }
     if pattern == "/admin/pages/{id}/history/{entry}" { return history_entry_screen(ctx, id, entry_id(req)?)? }
     if pattern == "/admin/pages/{id}/translate" { return translate_screen(ctx, id, std.url.query_param(query, "language") ?? "")? }
@@ -136,9 +137,11 @@ priv fn entry_id(req: http.Request) -> i64 fails { Fault } {
 fn is_secure(req: http.Request) -> bool { (req.header("x-forwarded-proto") ?? "").starts_with("https") }
 
 priv fn notice_text(done: str) -> str {
-    let known: [(str, str); 24] = [
+    let known: [(str, str); 27] = [
         ("translating", "This is a copy to translate. It goes live when you publish it."), ("translated", "Marked as up to date."),
         ("linked", "Linked. Publish this page to link the two on the site."),
+        ("published-together", "Published. Everything you ticked is live now."), ("scheduled-together", "Scheduled, with everything you ticked."),
+        ("submitted-together", "Sent for review, with everything you ticked."),
         ("component-offline", "Off the live page, and hidden in the draft."),
         ("returned", "It is back as a draft. Publish it to put it live."),
         ("purged", "Deleted for good."), ("published", "Published. It is live now."), ("scheduled", "Scheduled."), ("unpublished", "Taken offline."), ("saved", "Saved."),

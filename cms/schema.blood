@@ -69,8 +69,17 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 10, name: "devices", up: DEVICES },
         sql.Migration { version: 11, name: "draft aliases", up: DRAFT_ALIASES },
         sql.Migration { version: 12, name: "groups", up: GROUPS },
-        sql.Migration { version: 13, name: "languages", up: LANGUAGES }])?
+        sql.Migration { version: 13, name: "scheduled items", up: SCHEDULE_ITEMS },
+        sql.Migration { version: 14, name: "languages", up: LANGUAGES }])?
 }
+
+/// Shared content that goes live with a scheduled page, as it was when the page was scheduled.
+const SCHEDULE_ITEMS: str = """
+    CREATE TABLE schedule_items(
+        page_id TEXT NOT NULL REFERENCES schedules(page_id) ON DELETE CASCADE, item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        doc TEXT NOT NULL, PRIMARY KEY (page_id, item_id));
+    CREATE INDEX schedule_items_item ON schedule_items(item_id);
+    """
 
 const UNDO: str = """
     CREATE TABLE undo(id BIGSERIAL PRIMARY KEY, page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE, doc TEXT NOT NULL);

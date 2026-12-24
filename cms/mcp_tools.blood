@@ -153,18 +153,22 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
     if name == "save_item" { return std.json.encode<Item>(save_item(actor, arg_as<Item>(args, "item")?)?) }
     if name == "save_component_type" {
         let def = arg_as<ComponentType>(args, "definition")?
+        def.fields = convert_starting_values(def.fields)
         check_unchanged<ComponentType>(known()?.component_type(def.id), sent_revision(args))?
         save_component_type(actor, def)?
         return with_revision<ComponentType>(def).encode()
     }
     if name == "save_template" {
         let def = arg_as<Template>(args, "definition")?
+        def.fields = convert_starting_values(def.fields)
+        convert_component_markup(mut def.starting_components, known()?)
         check_unchanged<Template>(known()?.template(def.id), sent_revision(args))?
         save_template(actor, def)?
         return with_revision<Template>(def).encode()
     }
     if name == "save_item_type" {
         let def = arg_as<ItemType>(args, "definition")?
+        def.fields = convert_starting_values(def.fields)
         check_unchanged<ItemType>(known()?.item_type(def.id), sent_revision(args))?
         save_item_type(actor, def)?
         return with_revision<ItemType>(def).encode()

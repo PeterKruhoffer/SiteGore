@@ -16,10 +16,10 @@
 //
 // Messages are {sitegore: true, type, …}, and go only to and from the CMS this script came from:
 //   to the CMS    ready | scrolled {y} | select {component, field, inPage} | editing {on}
-//                 edit {component, field, value} | paste {html, text, component, field} | act {action, component}
+//                 edit {component, field, value} | paste {html, text, component, field, room} | act {action, component}
 //                 act {action: "media", component, field} | act {action: "item", item}
 //                 act {action: "move", component, region, before}
-//   from the CMS  model {fields, parts, regions, formats, icons} | highlight {component, scroll} | scroll {y} | insert {html}
+//   from the CMS  model {fields, parts, regions, formats, icons, limits} | highlight {component, scroll} | scroll {y} | insert {html}
 (() => {
   const cms = new URL(document.currentScript.src).origin;
   if (window.parent === window) return;
@@ -37,6 +37,8 @@
   let formats = {};
   /** "<component> <field>" → the icons a rich-text field offers, as {label, html}. */
   let icons = {};
+  /** "<component> <field>" → the most characters the field holds. */
+  let limits = {};
   let active = "";
   /** The text being typed: {element, id, field, kind}. */
   let editing = null;
@@ -336,9 +338,24 @@
     return kind === "text" ? text.replace(/\s*\n\s*/g, " ") : text;
   };
 
+  const limitOf = ({ id, field }) => limits[`${id} ${field}`];
+  const lengthOf = (typing) => (typing.kind === "rich" ? typing.element.textContent : read(typing)).length;
+  /** How many characters fit in place of `range` in the text being typed; Infinity without a limit. */
+  const roomFor = (range) => (limitOf(editing) ?? Infinity) - lengthOf(editing) + range.cloneContents().textContent.length;
+
+  /** The count of a limited text, for its tools: "12 of 60". */
+  const countOf = () => {
+    const limit = limitOf(editing);
+    if (!limit) return [];
+    const count = document.createElement("b");
+    count.textContent = `${lengthOf(editing)} of ${limit}`;
+    return [count];
+  };
+
   const showTextBar = () => {
-    textBar.hidden = editing?.kind !== "rich";
+    textBar.hidden = !editing || (editing.kind !== "rich" && !limitOf(editing));
     if (textBar.hidden) return;
+    if (editing.kind !== "rich") { textBar.replaceChildren(...countOf()); return place(); }
     const command = (name, value) => () => document.execCommand(name, false, value);
     const tools = [["bold", "B", "Bold"], ["italic", "I", "Italic"], ["underline", "U", "Underline"],
       ["insertUnorderedList", "•", "Bulleted list"], ["insertOrderedList", "1.", "Numbered list"]].map(([name, text, label]) => {
@@ -351,7 +368,7 @@
     const own = `${editing.id} ${editing.field}`;
     const allowed = formats[own]?.split(" ");
     const NEEDS = { Bold: "bold", Italic: "italic", Underline: "underline", "Bulleted list": "bullet_list", "Numbered list": "ordered_list", Heading: "heading", Link: "link" };
-    textBar.replaceChildren(...tools.filter((t) => !allowed || allowed.includes(NEEDS[t.title])), ...(icons[own]?.length ? [button("Icon", "Icon", () => showIcons(icons[own]))] : []));
+    textBar.replaceChildren(...tools.filter((t) => !allowed || allowed.includes(NEEDS[t.title])), ...(icons[own]?.length ? [button("Icon", "Icon", () => showIcons(icons[own]))] : []), ...countOf());
     place();
   };
 
@@ -403,7 +420,10 @@
     }
     element.contentEditable = kind === "rich" ? "true" : "plaintext-only";
     const typing = { element, id, field: element.dataset.sgField, kind };
-    typing.onInput = () => send({ type: "edit", component: id, field: typing.field, value: read(typing) });
+    typing.onInput = () => {
+      send({ type: "edit", component: id, field: typing.field, value: read(typing) });
+      if (limitOf(typing)) showTextBar();
+    };
     element.addEventListener("input", typing.onInput);
     editing = typing;
     offer(null);
@@ -477,6 +497,15 @@
     const format = { formatBold: "bold", formatItalic: "italic", formatUnderline: "underline" }[event.inputType];
     const allowed = editing && formats[`${editing.id} ${editing.field}`]?.split(" ");
     if (format && allowed && !allowed.includes(format)) event.preventDefault();
+    // Nothing more goes into a full field. The CMS refuses what a keyboard still gets past this.
+    if (!editing || !limitOf(editing) || !event.inputType.startsWith("insert")) return;
+    // Plain-text fields name no target range; there, the selection is what the text replaces.
+    const [target] = event.getTargetRanges();
+    const range = target ? document.createRange() : getSelection().getRangeAt(0);
+    if (target) { range.setStart(target.startContainer, target.startOffset); range.setEnd(target.endContainer, target.endOffset); }
+    const newLine = editing.kind === "textarea" && /^insert(LineBreak|Paragraph)$/.test(event.inputType);
+    const text = event.data ?? event.dataTransfer?.getData("text/plain") ?? (newLine ? "\n" : "");
+    if (text.length > roomFor(range)) event.preventDefault();
   }, true);
 
   // A field takes only what it allows: plain text, or rich text the CMS has cleaned.
@@ -484,8 +513,9 @@
     if (!editing) return;
     event.preventDefault();
     const text = event.clipboardData.getData("text/plain");
-    if (editing.kind !== "rich") return document.execCommand("insertText", false, editing.kind === "text" ? text.replace(/\s*\n\s*/g, " ") : text);
-    send({ type: "paste", html: event.clipboardData.getData("text/html"), text, component: editing.id, field: editing.field });
+    const room = roomFor(getSelection().getRangeAt(0));
+    if (editing.kind !== "rich") return document.execCommand("insertText", false, (editing.kind === "text" ? text.replace(/\s*\n\s*/g, " ") : text).slice(0, Math.max(0, room)));
+    send({ type: "paste", html: event.clipboardData.getData("text/html"), text, component: editing.id, field: editing.field, room });
   }, true);
   document.addEventListener("drop", (event) => { if (editing) event.preventDefault(); }, true);
   document.addEventListener("selectionchange", () => { if (editing?.kind === "rich" && !shadow.activeElement) showTextBar(); });
@@ -495,7 +525,7 @@
     const { data } = event;
     if (data.type === "model") {
       letGo(false);
-      ({ fields, parts, regions = {}, formats = {}, icons = {} } = data);
+      ({ fields, parts, regions = {}, formats = {}, icons = {}, limits = {} } = data);
       for (const element of $$("[data-sg-field]")) element.classList.toggle("sg-text", typed(element));
       showComponentBar();
     }

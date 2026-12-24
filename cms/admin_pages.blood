@@ -64,7 +64,7 @@ fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails
         parents.push(kit.html"<option value=\"${p.slug}\" data-template=\"$template\"${flag("selected", p.slug == below)}>${p.slug} ${p.title}</option>")
     }
     for path in ctx.actor.paths { parents.push(option(path, path, path == below)) }
-    let templates = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", t.id == chosen)}><b>${t.name}</b><span>${t.description}</span></label>" for t in k.templates]
+    let templates = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", t.id == chosen)}><b>${t.name}</b><span>${t.description}</span>${starts_with(t, k)}</label>" for t in k.templates]
     screen(ctx, "New page", "/admin", false, kit.html"""
         <form class="narrow" method="post" action="/admin/pages/new">${token(ctx)}<h1>New page</h1>
         <label class="field"><span>Title</span><input name="title" required autofocus data-slug-source></label>
@@ -73,6 +73,15 @@ fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails
         <fieldset class="picks"><legend>Template</legend>$templates</fieldset>
         <div class="row"><button class="primary">Create page</button><a class="button quiet" href="/admin">Cancel</a></div></form>
         """)
+}
+
+priv fn starts_with(t: Template, k: Known) -> kit.html.Html {
+    kit.html.when(t.starting_components.len() > 0, kit.html"<span>Starts with ${starting_names(t.starting_components, k)}</span>")
+}
+
+/// The components placed on the page itself, by name: `Hero, Text, Text`.
+fn starting_names(components: Vec<Component>, k: Known) -> str {
+    std.text.join([type_name(k, c) for c in components if c.parent is .None], ", ")
 }
 
 fn create_page_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -174,17 +183,21 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     let publish_at: Option<i64> = if later { f.time("publish_at") } else { .None }
     if later && publish_at is .None { fail .Bad { message: "Choose when the page goes live" } }
     let unpublish_at: Option<i64> = if f.has("ends") { f.time("unpublish_at") } else { .None }
-    if verb == "publish" {
-        publish_page(actor, id, page.revision, publish_at, unpublish_at)?
-        return redirect("$to?done=${if later { "scheduled" } else { "published" }}")
+    if verb == "publish" || verb == "submit" {
+        let below = ticked(f, "below")?
+        let items = ticked(f, "item")?
+        let with = if below.len() + items.len() > 0 { "-together" } else { "" }
+        if verb == "publish" { publish_together(actor, id, page.revision, below, items, publish_at, unpublish_at)? }
+        else { submit_together(actor, id, page.revision, below, items, publish_at, unpublish_at)? }
+        return redirect("$to?done=${if verb == "submit" { "submitted" } else if later { "scheduled" } else { "published" }}$with")
     }
-    if verb == "submit" {
-        submit_page(actor, id, page.revision, publish_at, unpublish_at)?
-        return redirect("$to?done=submitted")
+    if verb == "approve" {
+        approve_together(actor, id, what, f.get("feedback"), ticked(f, "with-item")?)?
+        return redirect("$to?done=approved")
     }
-    if verb == "approve" || verb == "reject" {
-        decide_review(actor, id, what, verb == "approve", f.get("feedback"))?
-        return redirect("$to?done=${if verb == "approve" { "approved" } else { "rejected" }}")
+    if verb == "reject" {
+        decide_review(actor, id, what, false, f.get("feedback"))?
+        return redirect("$to?done=rejected")
     }
     if verb == "unpublish" {
         unpublish_page(actor, id, "")?
@@ -249,7 +262,8 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
         if !place.allowed_component_types.contains(parts[2]) { fail .Bad { message: "That component is not allowed in $target" } }
         let id = random_hex(6)
         let after: str = if parts.len() > 4 { parts[4].clone() } else { "" }
-        let fresh = Component { id: id.clone(), type_id: parts[2].clone(), slot: target.clone(), parent: within.clone(), fields: empty_fields() }
+        let fields = match k.component_type(parts[2]) { .Some(def) => starting_fields(def.fields, k), .None => empty_fields() }
+        let fresh = Component { id: id.clone(), type_id: parts[2].clone(), slot: target.clone(), parent: within.clone(), fields }
         let .Some(at) = page.components.find_index({ c => c.id == after && c.slot == target && c.parent == within }) else {
             page.components.push(fresh)
             return "c-$id"
@@ -267,10 +281,14 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
         // entry-add:c.<id>.<group>, and the others with .<number> after it.
         let path = std.text.split(target, ".")
         let index: Option<u64> = if verb == "entry-add" { .None } else { (try std.num.parse_u64(path[path.len() - 1])).ok() }
-        if path[0] == "f" && path.len() >= 2 { page.fields = change_entries(page.fields, verb, path[1], index) }
+        if path[0] == "f" && path.len() >= 2 {
+            if k.template(page.template_id) is .Some(t) { page.fields = change_entries(t.fields, page.fields, verb, path[1], index, k) }
+        }
         if path[0] == "c" && path.len() >= 3 {
             if page.components.find_index({ c => c.id == path[1] }) is .Some(i) {
-                page.components[i].fields = change_entries(page.components[i].fields, verb, path[2], index)
+                if k.component_type(page.components[i].type_id) is .Some(def) {
+                    page.components[i].fields = change_entries(def.fields, page.components[i].fields, verb, path[2], index, k)
+                }
                 return "c-${path[1]}"
             }
         }
@@ -506,7 +524,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         <header class="bar"><a class="back" href="/admin" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
         <span class="save-state" data-save-state role="status">Saved</span>
         <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}Undo</button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
-        <div class="cols"><section class="panel">${version_bar(ctx, page)?}${outdated_banner(ctx, page)?}${banners(ctx, page, schedule, review, live)}
+        <div class="cols"><section class="panel">${version_bar(ctx, page)?}${outdated_banner(ctx, page)?}${banners(ctx, page, schedule, review, live)?}
         <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="content" aria-selected="true">Content</button><button type="button" role="tab" data-tab="details" aria-selected="false">Page<span class="dot" data-page-dot title="Something is missing"${flag("hidden", !problems.any({ p => p.at.len() == 0 }))}></span></button><button type="button" role="tab" data-tab="search" aria-selected="false">Search</button><button type="button" role="tab" class="only-small" data-tab="preview" aria-selected="false">Preview</button><a href="/admin/pages/$id/history">History</a></div>
         <div data-pane="content">$regions</div>
         <div data-pane="details" hidden>${details_pane(page, template, ch)}${page_tools(ctx, page, has_live, live)}</div>
@@ -538,7 +556,7 @@ priv fn details_pane(page: Page, template: Template, ch: Choices) -> kit.html.Ht
 }
 
 priv fn search_pane(page: Page, ch: Choices) -> kit.html.Html {
-    let image = media_input(.Media, "seo.image", page.seo.image ?? "", kit.html"Image when shared", ch)
+    let image = media_input(.Media, "seo.image", page.seo.image ?? "", kit.html"Image when shared", ch, kit.html.none())
     kit.html"""
         <label class="field"><span>Title in search results</span><input name="seo.title" value="${page.seo.title}" placeholder="${page.title}"></label>
         <label class="field"><span>Description</span><textarea name="seo.description" rows="3">${page.seo.description}</textarea><small>About 150 characters show in search results.</small></label>$image
@@ -557,7 +575,7 @@ priv fn page_tools(ctx: Ctx, page: Page, is_live: bool, live: Option<LiveRow>) -
 }
 
 /// What a person needs to know before editing: a pending review, a request for changes, a schedule.
-priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option<Review>, live: Option<LiveRow>) -> kit.html.Html {
+priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option<Review>, live: Option<LiveRow>) -> kit.html.Html needs { sql.Db } fails { sql.Error, Fault } {
     let out: Vec<kit.html.Html> = []
     if review is .Some(r) {
         if r.status == "submitted" {
@@ -566,6 +584,7 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
                 else if stale { kit.html"<p>The page changed after it was submitted, so this submission can no longer be approved.</p>" }
                 else {
                     kit.html"""
+                        ${item_choices(publish_plan(ctx.actor, page, false)?.items, "with-item", true)}
                         <label class="field"><span>Feedback</span><textarea name="feedback" rows="2"></textarea></label>
                         <div class="row"><button name="do" value="approve:${r.submission_id}" class="primary">Approve and publish</button><button name="do" value="reject:${r.submission_id}">Request changes</button></div>
                         """
@@ -579,7 +598,7 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
     if schedule is .Some(s) {
         let cancel = kit.html.when(ctx.actor.can_publish(), kit.html"<button name=\"do\" value=\"cancel-schedule\" class=\"quiet\">Cancel</button>")
         out.push(if s.error.len() > 0 { kit.html"<div class=\"banner warn\"><p>The page did not go live as scheduled. ${s.error}</p>$cancel</div>" }
-            else { kit.html"<div class=\"banner\"><p>Revision ${s.revision} goes live ${when_html(s.publish_at)}. Later edits are not part of it.</p>$cancel</div>" })
+            else { kit.html"<div class=\"banner\"><p>Revision ${s.revision} goes live ${when_html(s.publish_at)}. Later edits are not part of it.</p>${waiting_items(page.id)?}$cancel</div>" })
     }
     if live is .Some(l) {
         if l.unpublish_at is .Some(at) { out.push(kit.html"<div class=\"banner\"><p>The live page goes offline ${when_html(at)}.</p></div>") }
@@ -591,7 +610,7 @@ priv fn publish_dialog(page: Page, problems: Vec<Problem>, publisher: bool, acti
     let issues = [kit.html"<li><button type=\"button\" class=\"link\" data-go=\"${p.at}\" data-go-field=\"${p.field}\">${p.message}</button></li>" for p in problems]
     let act = if publisher { "publish" } else { "submit" }
     kit.html"""
-        <dialog id="publish"><h2>$action</h2><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Fix these first:</p><ul>$issues</ul></div>
+        <dialog id="publish" data-action="$action"><h2>$action</h2><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Fix these first:</p><ul>$issues</ul></div><div data-together="/admin/pages/${page.id}/together"></div>
         <fieldset class="picks"><legend>When</legend><label class="pick"><input type="radio" name="when" value="now" checked><b>${if publisher { "Now" } else { "As soon as it is approved" }}</b></label>
         <label class="pick"><input type="radio" name="when" value="later"><b>Later</b><input type="datetime-local" data-time="publish_at" aria-label="Goes live at"><input type="hidden" name="publish_at"></label></fieldset>
         <label class="check"><input type="checkbox" name="ends" value="true"><span>Take it offline by itself</span><input type="datetime-local" data-time="unpublish_at" aria-label="Goes offline at"><input type="hidden" name="unpublish_at"></label>

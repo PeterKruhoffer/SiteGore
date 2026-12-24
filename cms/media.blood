@@ -99,7 +99,7 @@ pub fn media_users(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Faul
         let snap = from_doc<Snapshot>(row.doc)?
         if snap.media.any({ m => m.id == id }) && !out.contains(snap.page.slug) { out.push(snap.page.slug.clone()) }
     }
-    for row in sql"SELECT doc FROM live_items".query_as<DocRow>()? {
+    for row in sql"SELECT doc FROM live_items UNION ALL SELECT doc FROM schedule_items".query_as<DocRow>()? {
         let snap = from_doc<ItemSnapshot>(row.doc)?
         if snap.media.any({ m => m.id == id }) && !out.contains(snap.item.name) { out.push(snap.item.name.clone()) }
     }

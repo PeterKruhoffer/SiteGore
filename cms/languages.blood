@@ -256,9 +256,13 @@ fn item_in(item: Item, def: ItemType, language: str) -> (str, std.json.Value) {
 /// Everything an item refers to, in every language.
 fn item_refs(item: Item, def: ItemType) -> Refs {
     let refs = Refs {}
+    add_item_refs(item, def, mut refs)
+    refs
+}
+
+fn add_item_refs(item: Item, def: ItemType, mut refs: Refs) {
     collect_refs(def.fields, item.fields, mut refs)
     for t in item.translations ?? [] { collect_refs(def.fields, t.fields, mut refs) }
-    refs
 }
 
 /// Names what an item says in the main language, in the fields that are translated.

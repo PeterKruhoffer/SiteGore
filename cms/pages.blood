@@ -90,7 +90,9 @@ pub fn create_page(actor: Actor, title: str, slug: str, template_id: str) -> Pag
     }
     if page.title.len() == 0 { fail .Bad { message: "Give the page a title" } }
     let k = known()?
-    if k.template(template_id) is .None { fail .Bad { message: "Choose a template" } }
+    let .Some(template) = k.template(template_id) else { fail .Bad { message: "Choose a template" } }
+    page.fields = starting_fields(template.fields, k)
+    page.components = starting_components(template, k)
     claim_paths(actor, page, .None)?
     store_page(actor, page, k)?
     page
@@ -174,7 +176,7 @@ pub fn duplicate_page(actor: Actor, id: str) -> Page needs { sql.Db, std.sys.Clo
     page.translation_group = ""
     page.revision = 1
     page.published_revision = .None
-    for c in mut page.components { c.id = random_hex(6) }
+    fresh_ids(mut page.components)
     claim_paths(actor, page, .None)?
     store_page(actor, page, known()?)?
     page

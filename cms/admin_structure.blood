@@ -39,7 +39,7 @@ priv fn kind_of(raw: str) -> Kind {
 }
 
 /// The field definitions the form holds under `prefix`.
-priv fn read_fields(f: Form, prefix: str) -> Vec<Field> {
+priv fn read_fields(f: Form, prefix: str) -> Vec<Field> fails { Fault } {
     let out: Vec<Field> = []
     for n in f.all("$prefix.entry") {
         let at = "$prefix.$n"
@@ -56,7 +56,7 @@ priv fn read_fields(f: Form, prefix: str) -> Vec<Field> {
                 field.options.push(Choice { value, label: shown })
             }
         }
-        if kind == .Group { field.fields = read_fields(f, "$at.sub") }
+        if kind == .Group { field.fields = read_fields(f, "$at.sub")? }
         // The boxes are on the form only once the field was rich text; all of them means no setting.
         if kind == .Richtext && f.has("$at.formats-shown") {
             let on = [x.clone() for x in RICH_FEATURES if f.all("$at.formats").contains(x)]
@@ -64,6 +64,14 @@ priv fn read_fields(f: Form, prefix: str) -> Vec<Field> {
             if on.len() < RICH_FEATURES.len() || icons.len() > 0 { field.richtext = .Some(RichTextOptions { features: on, icons }) }
         }
         if kind == .Item || kind == .Items { field.item_types = f.all("$at.types") }
+        field.help = f.get("$at.help").trim()
+        let max = f.get("$at.max").trim()
+        if max.len() > 0 && has_length(kind) { field.max_length = .Some(std.num.parse_u64(max) ?? 0) }
+        // The form shows the input of the kind the field had; another kind starts over.
+        if f.get("$at.start-kind") == kind_id(kind) {
+            let typed = f.values([Field { name: "start", label: "The starting value of ${field.label}", kind }], "$at.")?
+            if typed.get_view("start") is .Some(v) { if v.as_bool() != .Some(false) { field.starting_value = .Some(v.to_owned()) } }
+        }
         out.push(field)
     }
     out
@@ -103,6 +111,29 @@ priv fn icon_rows(d: Field, at: str, site: str) -> kit.html.Html {
         """
 }
 
+priv fn has_length(kind: Kind) -> bool { kind == .Text || kind == .Textarea || kind == .Richtext }
+
+/// A field's help text, limit and starting value. Closed until one is set, to keep a long list of
+/// fields short.
+priv fn guide_inputs(d: Field, at: str, site: str) -> kit.html.Html {
+    let max = match d.max_length { .Some(n) => "$n", .None => "" }
+    let limit = kit.html.when(has_length(d.kind), kit.html"<label class=\"field\"><span>Most characters</span><input type=\"number\" min=\"1\" name=\"$at.max\" value=\"$max\" placeholder=\"No limit\"></label>")
+    let start = kit.html.none()
+    if can_start(d.kind) {
+        let values = std.json.object()
+        if d.starting_value is .Some(v) { values.push("start", v.clone()) }
+        let label = if d.kind == .Boolean { "Starts as yes" } else { "Starting value" }
+        let field = Field { name: "start", label, required: false, help: "", max_length: .None, ..d.clone() }
+        start = kit.html"<input type=\"hidden\" name=\"$at.start-kind\" value=\"${kind_id(d.kind)}\">${input(field, values.finish(), "$at.start", Choices { site: site.clone() })}"
+    }
+    let any = d.help.len() > 0 || d.max_length is .Some(_) || d.starting_value is .Some(_)
+    let names = if has_length(d.kind) { "Help text, limit and starting value" } else if can_start(d.kind) { "Help text and starting value" } else { "Help text" }
+    kit.html"""
+        <details class="guide" id="$at.guide"${flag("open", any)}><summary>$names</summary>
+        <div class="guide-row"><label class="field"><span>Help text</span><input name="$at.help" value="${d.help}" placeholder="What editors read below the field"></label>$limit</div>$start</details>
+        """
+}
+
 priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, site: str, in_group: bool) -> kit.html.Html {
     let rows: Vec<kit.html.Html> = []
     let last = fields.len()
@@ -133,7 +164,7 @@ priv fn field_rows(fields: Vec<Field>, prefix: str, k: Known, site: str, in_grou
             <li class="def-row"><input type="hidden" name="$prefix.entry" value="$i"><div class="def-main"><label class="field"><span>Label</span><input name="$at.label" value="${d.label}"></label>
             <label class="field"><span>Name in the API</span><input name="$at.name" value="${d.name}" placeholder="from the label" autocapitalize="none"></label>
             <label class="field"><span>Kind</span><select name="$at.kind" data-refresh>$kinds</select></label>$required
-            <span class="def-tools"><button name="do" value="up:$at" class="icon" aria-label="Move ${d.label} up"${flag("disabled", i == 0)}>${icon("up")}</button><button name="do" value="down:$at" class="icon" aria-label="Move ${d.label} down"${flag("disabled", i + 1 == last)}>${icon("down")}</button><button name="do" value="drop:$at" class="icon" aria-label="Remove ${d.label}">${icon("trash")}</button></span></div>$more</li>
+            <span class="def-tools"><button name="do" value="up:$at" class="icon" aria-label="Move ${d.label} up"${flag("disabled", i == 0)}>${icon("up")}</button><button name="do" value="down:$at" class="icon" aria-label="Move ${d.label} down"${flag("disabled", i + 1 == last)}>${icon("down")}</button><button name="do" value="drop:$at" class="icon" aria-label="Remove ${d.label}">${icon("trash")}</button></span></div>$more${guide_inputs(d, at, site)}</li>
             """)
     }
     kit.html"<ol class=\"def-rows\">$rows</ol><button name=\"do\" value=\"add:$prefix\" class=\"add\">${icon("plus")}Add field</button>"
@@ -219,7 +250,7 @@ fn component_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sq
     }
     let k = known()?
     let renderer = f.get("renderer").trim()
-    let def = ComponentType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), renderer: if renderer.len() > 0 { renderer } else { "external" }, regions: read_regions(f), fields: read_fields(f, "d") }
+    let def = ComponentType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), renderer: if renderer.len() > 0 { renderer } else { "external" }, regions: read_regions(f), fields: read_fields(f, "d")? }
     if act != "save" {
         change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)
@@ -249,7 +280,7 @@ fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db 
         return redirect("/admin/structure?done=deleted")
     }
     let k = known()?
-    let def = ItemType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), fields: read_fields(f, "d") }
+    let def = ItemType { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), fields: read_fields(f, "d")? }
     if act != "save" {
         change_fields(mut def.fields, act)
         return show_item_type(ctx, id, def, k, f.get("revision"))?
@@ -264,10 +295,10 @@ fn template_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { 
     let k = known()?
     if id == "new" {
         let all = [t.id.clone() for t in k.component_types]
-        return show_template(ctx, id, Template { id: "", name: "", regions: [Region { name: "main", allowed_component_types: all }] }, k, "")?
+        return show_template(ctx, id, Template { id: "", name: "", regions: [Region { name: "main", allowed_component_types: all }] }, k, "", "")?
     }
     let .Some(def) = k.template(id) else { fail .Missing }
-    show_template(ctx, id, def, k, definition_revision<Template>(def))?
+    show_template(ctx, id, def, k, definition_revision<Template>(def), if def.starting_components.len() > 0 { "keep" } else { "" })?
 }
 
 /// The rows that edit `regions`, shared by templates and component types.
@@ -297,8 +328,21 @@ priv fn change_regions(mut regions: Vec<Region>, act: str) {
     }
 }
 
-priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known, seen: str) -> http.Response needs { sql.Db } fails { sql.Error } {
-    let extra = kit.html"<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p>${region_rows(def.regions, k)}"
+/// Chooses what new pages start with: the components of a page on this template, which is where
+/// they are written and seen. `chosen` is the choice the form holds.
+priv fn starting_input(def: Template, k: Known, chosen: str) -> kit.html.Html needs { sql.Db } fails { sql.Error } {
+    let pages = sql"SELECT id, slug, title FROM pages WHERE template_id = ${def.id}".query_as<PageLink>()?
+    let hint = "Build a page with this template and choose it here. New pages get a copy of its components, and later edits to that page do not follow."
+    let kept = match k.template(def.id) { .Some(old) => starting_names(old.starting_components, k), .None => "" }
+    if pages.len() == 0 && kept.len() == 0 { return kit.html"<h2>New pages start with</h2><p class=\"hint\">Only the starting values of their fields. $hint</p>" }
+    pages.sort_by { a, b => path_order(a.slug, b.slug) }
+    let now_set = kit.html.when(kept.len() > 0, option("keep", "What is set now: $kept", chosen == "keep"))
+    let options = [option(p.id, "A copy of ${p.title} (${p.slug})", p.id == chosen) for p in pages]
+    kit.html"<h2>New pages start with</h2><label class=\"field\"><select name=\"start\" aria-label=\"New pages start with\"><option value=\"\">No components</option>$now_set$options</select><small>$hint</small></label>"
+}
+
+priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known, seen: str, start: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let extra = kit.html"${starting_input(def, k, start)?}<h2>Regions</h2><p class=\"hint\">The parts of the page that hold components, such as main and sidebar.</p>${region_rows(def.regions, k)}"
     definition_screen(ctx, "template", id, seen, "New template", def.name, def.description, extra, field_rows(def.fields, "d", k, site_origin()?, false))
 }
 
@@ -309,11 +353,15 @@ fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db }
         return redirect("/admin/structure?done=deleted")
     }
     let k = known()?
-    let def = Template { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), regions: read_regions(f), fields: read_fields(f, "d") }
+    let def = Template { id: id.clone(), name: f.get("name").trim(), description: f.get("description").trim(), regions: read_regions(f), fields: read_fields(f, "d")? }
+    // "keep", "" for nothing, or the page whose components new pages start with.
+    let start = f.get("start")
+    if start == "keep" { if k.template(id) is .Some(old) { def.starting_components = old.starting_components.clone() } }
+    else if start.len() > 0 { def.starting_components = load_page(ctx.actor, start)?.components }
     if act != "save" {
         change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)
-        return show_template(ctx, id, def, k, f.get("revision"))?
+        return show_template(ctx, id, def, k, f.get("revision"), start)?
     }
     def.id = definition_id(id, f, { made => k.template(made) is .Some(_) })?
     check_unchanged<Template>(k.template(def.id), f.get("revision"))?

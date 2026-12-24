@@ -98,7 +98,11 @@
     try {
       const res = await send(form, button?.name, button?.value, "text/html");
       const doc = parse(await res.text());
-      if (!res.ok || !$("#main", doc) || !$('meta[name="csrf"]', doc)) return toast(errorIn(doc), true);
+      if (!res.ok || !$("#main", doc) || !$('meta[name="csrf"]', doc)) {
+        // Opening the dialog again reads what has changed since.
+        button?.closest("dialog")?.close();
+        return toast(errorIn(doc), true);
+      }
       dirty = false;
       stuck = false;
       swap(doc, res.url);
@@ -222,6 +226,7 @@
     if (target.matches("[data-filter]")) filter(target);
     if (target.matches(".rich-body")) writeRich(target);
     if (target.matches("[data-icon-src]")) showIcon(target);
+    if (target.matches("[data-limit]")) showCount(target);
     const card = target.closest("[data-component]");
     if (card && target.name === `c.${card.dataset.component}.title`) $(".excerpt", card).textContent = target.value;
     touched(target);
@@ -283,7 +288,10 @@
     if (type === "scrolled") previewY = event.data.y;
     if (type === "select") goTo(event.data.component, event.data.field, true, event.data.inPage);
     if (type === "edit") editFromPage(event.data);
-    if (type === "paste") tell(now, { type: "insert", html: cleanHtml(event.data.html, event.data.text, rulesOf($(".rich-body", fieldBox(event.data.component, event.data.field)))) });
+    if (type === "paste") {
+      const html = cleanHtml(event.data.html, event.data.text, rulesOf($(".rich-body", fieldBox(event.data.component, event.data.field))));
+      if (hasRoom(html, event.data.room)) tell(now, { type: "insert", html });
+    }
     if (type === "act") actFromPage(event.data);
   });
 
@@ -303,17 +311,21 @@
     const fields = {};
     const formats = {};
     const icons = {};
+    const limits = {};
     for (const box of $$("#editor [data-field]")) {
       const kind = $(".rich-body", box) ? "rich" : $(":scope > textarea", box) ? "textarea" : $(":scope > input:not([type]):not([list])", box) ? "text"
         : $('[data-media="image"]', box) ? "media" : "";
       if (!kind) continue;
       const own = /^c\.([^.]+)\.(.+)$/.exec(box.dataset.field);
       const [id, path] = own ? [own[1], own[2]] : ["", box.dataset.field.replace(/^f\./, "")];
-      fields[`${id} ${path.replaceAll(".", "/")}`] = kind;
+      const key = `${id} ${path.replaceAll(".", "/")}`;
+      fields[key] = kind;
+      const limited = kind !== "media" && $("[data-limit]", box);
+      if (limited) limits[key] = Number(limited.dataset.limit);
       if (kind !== "rich") continue;
       const rules = rulesOf($(".rich-body", box));
-      formats[`${id} ${path.replaceAll(".", "/")}`] = rules.formats.join(" ");
-      icons[`${id} ${path.replaceAll(".", "/")}`] = rules.icons.map((icon) => ({ label: icon.label, html: iconHtml(icon.id, rules) }));
+      formats[key] = rules.formats.join(" ");
+      icons[key] = rules.icons.map((icon) => ({ label: icon.label, html: iconHtml(icon.id, rules) }));
     }
     const regions = {};
     for (const region of $$("#editor [data-region]")) regions[regionKey(region)] = [...$(":scope > [data-components]", region).children].map((node) => node.dataset.node);
@@ -328,7 +340,7 @@
         goes: $$("#editor [data-region]").filter((region) => fits(node, region)).map(regionKey),
       };
     }
-    return { fields, parts, regions, formats, icons };
+    return { fields, parts, regions, formats, icons, limits };
   };
 
   /** HTML from the page or the clipboard as the form's rich text keeps it, with library links made relative. */
@@ -570,6 +582,39 @@
     if (JSON.stringify(content) !== JSON.stringify(shown)) body.replaceChildren(...drawn(content, rules));
     $("textarea", body.parentElement).value = content.length ? JSON.stringify({ type: "doc", content }) : "";
   };
+
+  // ---- Fields that hold a limited number of characters ----
+
+  // Browsers keep text inputs within their maxlength. Rich text has no such thing, so this does it.
+  // The CMS refuses what still gets past, such as text from some phone keyboards.
+  const lengthOf = (control) => (control.matches(".rich-body") ? control.textContent : control.value).length;
+  const showCount = (control) => {
+    const count = $(":scope > [data-count]", control.closest("[data-field]"));
+    const [used, limit] = [lengthOf(control), Number(control.dataset.limit)];
+    if (!count) return;
+    count.textContent = `${used} of ${limit} characters`;
+    count.classList.toggle("full", used >= limit);
+  };
+  const textIn = (html) => parse(html).body.textContent;
+  /** Whether pasted `html` fits in `room` characters; says so when it does not. */
+  const hasRoom = (html, room) => {
+    const over = textIn(html).length - (room ?? Infinity);
+    if (over > 0) toast(`That is ${over} characters too long for this field.`, true);
+    return over <= 0;
+  };
+  /** How many characters fit in `body` in place of what is selected there; undefined without a limit. */
+  const roomIn = (body, range = document.getSelection().getRangeAt(0)) => body.dataset.limit && Number(body.dataset.limit) - lengthOf(body) + range.cloneContents().textContent.length;
+
+  document.addEventListener("beforeinput", (event) => {
+    const body = event.target.closest?.(".rich-body[data-limit]");
+    if (!body || !event.inputType.startsWith("insert")) return;
+    const text = event.data ?? event.dataTransfer?.getData("text/plain") ?? "";
+    const [target] = event.getTargetRanges();
+    const range = document.createRange();
+    if (target) { range.setStart(target.startContainer, target.startOffset); range.setEnd(target.endContainer, target.endOffset); }
+    if (text.length > roomIn(body, range)) event.preventDefault();
+  });
+
   const richEdit = (body, command, value) => {
     body.focus();
     document.execCommand("styleWithCSS", false, false);
@@ -583,8 +628,12 @@
     if (!body) return;
     event.preventDefault();
     const html = event.clipboardData.getData("text/html");
-    if (!html) return richEdit(body, "insertText", event.clipboardData.getData("text/plain"));
+    if (!html) {
+      const text = event.clipboardData.getData("text/plain");
+      return hasRoom(el("p", { textContent: text }).outerHTML, roomIn(body)) && richEdit(body, "insertText", text);
+    }
     const clean = cleanHtml(html, "", rulesOf(body));
+    if (!hasRoom(clean, roomIn(body))) return;
     // The browser would put pasted blocks inside an empty heading instead of in its place.
     const at = document.getSelection().anchorNode, heading = (at?.nodeType === 1 ? at : at?.parentElement)?.closest(HEADINGS);
     if (/^<(p|h\d|ul|ol|blockquote)>/.test(clean) && heading && !heading.textContent.trim()) document.execCommand("formatBlock", false, "p");
@@ -809,6 +858,45 @@
     document.addEventListener("pointercancel", end);
   });
 
+  // ---- Publishing together ----
+
+  /** Fills the publish dialog with what can go live with the page. False when the CMS did not say. */
+  const offerTogether = async (dialog) => {
+    const box = $("[data-together]", dialog);
+    if (!box) return true;
+    try {
+      const res = await fetch(box.dataset.together);
+      const doc = parse(await res.text());
+      if (!res.ok || !$("[data-page-id]", doc)) { toast(errorIn(doc), true); return false; }
+      box.replaceChildren(...doc.body.childNodes);
+    } catch {
+      toast("No connection to the CMS. Nothing was changed.", true);
+      return false;
+    }
+    start(box);
+    countTogether(dialog);
+    return true;
+  };
+
+  /** Shows the shared content of the ticked pages only, and says on the button how much goes along. */
+  const countTogether = (dialog) => {
+    const below = $$('[name="below"]', dialog);
+    const pages = [$("[data-page-id]", dialog).dataset.pageId, ...below.filter((b) => b.checked).map((b) => b.value.split(":")[0])];
+    for (const row of $$("[data-shown-on]", dialog)) {
+      row.hidden = !row.dataset.shownOn.split(" ").some((id) => pages.includes(id));
+      const tick = $("input", row);
+      if (tick) tick.disabled = row.hidden;
+    }
+    const all = $("[data-tick-all]", dialog);
+    if (all) {
+      all.checked = pages.length > below.length;
+      all.indeterminate = !all.checked && pages.length > 1;
+    }
+    const items = $$('[name="item"]:checked:enabled', dialog).length;
+    const extra = [pages.length > 1 && `${pages.length} pages`, items && `${items} shared`].filter(Boolean).join(" and ");
+    $("[data-publish]", dialog).textContent = dialog.dataset.action + (extra && `: ${pages.length > 1 ? extra : `this page and ${extra}`}`);
+  };
+
   // ---- Clicks and choices ----
 
   const filter = (input) => {
@@ -833,7 +921,12 @@
     let t;
     if (hit("[data-grip]")) return event.preventDefault();
     if ((t = hit("[data-tab]"))) return showTab(t.dataset.tab);
-    if ((t = hit("[data-open]"))) { await settle(); if (!stuck) document.getElementById(t.dataset.open).showModal(); return; }
+    if ((t = hit("[data-open]"))) {
+      await settle();
+      const dialog = document.getElementById(t.dataset.open);
+      if (!stuck && !dialog.open && await offerTogether(dialog)) dialog.showModal();
+      return;
+    }
     if ((t = hit("[data-close]"))) return t.closest("dialog").close();
     if ((t = hit("[data-go]"))) { t.closest("dialog")?.close(); return goTo(t.dataset.go, t.dataset.goField); }
     if ((t = hit("[data-cmd]"))) return richEdit($(".rich-body", t.closest(".rich")), t.dataset.cmd);
@@ -857,6 +950,11 @@
 
   document.addEventListener("change", async (event) => {
     const { target } = event;
+    const together = target.closest("[data-together]");
+    if (together) {
+      if (target.matches("[data-tick-all]")) for (const tick of $$('[name="below"]', together)) tick.checked = target.checked;
+      return countTogether(together.closest("dialog"));
+    }
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
     if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
     // The template pages below the chosen one use, until somebody picks another.
@@ -908,6 +1006,7 @@
       time.textContent = timeText(date);
       time.title = inFull.format(date);
     }
+    for (const control of $$("[data-limit]", root)) showCount(control);
     for (const input of $$("[data-time]", root)) {
       const seconds = Number(input.nextElementSibling.value);
       if (seconds) input.value = new Date(seconds * 1000 - new Date(seconds * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 16);

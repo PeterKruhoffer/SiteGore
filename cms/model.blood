@@ -36,6 +36,12 @@ pub struct Field {
     /// Which formats a rich-text field allows and which icons it offers; without it, every format
     /// and no icon.
     @std.Json(omit_empty: true) richtext: Option<RichTextOptions> = .None,
+    /// What editors read below the field.
+    @std.Json(omit_empty: true) help: str = "",
+    /// The most characters a text, long text or rich text may hold; see [[text_length]].
+    @std.Json(omit_empty: true) max_length: Option<u64> = .None,
+    /// What the field holds in a new page, component, shared item or group entry.
+    @std.Json(omit_empty: true) starting_value: Option<std.json.Value> = .None,
 }
 
 /// A rich-text field's settings, as BaddieCore writes them: `{"features": ["bold", "link"],
@@ -75,6 +81,8 @@ pub struct Template {
     description: str = "",
     regions: Vec<Region> = [],
     fields: Vec<Field> = [],
+    /// The components a new page starts with. Each page gets a copy with IDs of its own.
+    @std.Json(omit_empty: true) starting_components: Vec<Component> = [],
 }
 
 @derive(Eq, std.Json)

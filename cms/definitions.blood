@@ -101,6 +101,9 @@ pub fn save_item_type(actor: Actor, def: ItemType) -> () needs { sql.Db } fails 
 /// A value that is merely missing is fine: the editor asks for it before the next publication.
 priv fn recheck_drafts() -> () needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
+    for t in k.templates {
+        if starting_problem(t, k) is .Some(why) { fail .Conflict { message: "This would break what the template ${t.name} starts new pages with: $why" } }
+    }
     for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?
         for p in check_page(page, k) {

@@ -1,0 +1,194 @@
+/// Help texts, limits, starting values and what new pages start with.
+namespace sitegore
+
+fn limited(name: str, label: str, kind: Kind, max: u64) -> Field { Field { name: name.clone(), label: label.clone(), kind, max_length: .Some(max) } }
+
+fn too_long(def: Field, value: str) -> bool {
+    let kind = ItemType { id: "t", name: "T", fields: [def.clone()] }
+    let item = Item { id: "i", type_id: "t", name: "I", fields: values([(def.name.clone(), value.clone())]), revision: 1 }
+    check_item(item, kind, Known {}).len() > 0
+}
+
+test "a limit counts characters as browsers do, and only the words of rich text" {
+    let short = limited("a", "A", .Text, 5)
+    assert !too_long(short, "æøåéñ")
+    assert too_long(short, "æøåéñ!")
+    // An emoji counts as two, as in an input's maxlength.
+    assert !too_long(short, "abc😀")
+    assert too_long(short, "abcd😀")
+    // A form without the script sends a line end as two characters.
+    assert !too_long(limited("a", "A", .Textarea, 5), "ab\r\ncd")
+    let long = limited("a", "A", .Richtext, 5)
+    let two = r#"{"type":"doc","content":[{"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"abc"}]},{"type":"paragraph","content":[{"type":"text","marks":[{"type":"bold"}],"text":"de"}]}]}"#
+    assert !too_long(long, two)
+    assert too_long(long, two.replace("\"de\"", "\"def\""))
+}
+
+test "a definition without guidance is stored as before, so its revision and its file stay the same" {
+    assert std.json.encode<Field>(Field { name: "a", label: "A", kind: .Text }) == r#"{"name":"a","label":"A","kind":"text","required":false}"#
+    assert std.json.encode<Template>(Template { id: "t", name: "T" }) == r#"{"id":"t","name":"T","description":"","regions":[],"fields":[]}"#
+}
+
+/// Why the component type cannot be saved, or "" once it is.
+fn refusal(def: ComponentType) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    let tx = sql.Db.begin(.Immediate)?
+    let why: str = provide { sql.InTx(tx) } {
+        try { save_component_type(boss(), def)?; "" } catch { Fault.Bad { message } | Fault.Conflict { message } => message.clone(), _ => ? }
+    }
+    if why.len() == 0 { sql.Db.commit(tx)? } else { sql.Db.rollback(tx)? }
+    why
+}
+
+fn note(move fields: Vec<Field>) -> ComponentType { ComponentType { id: "note", name: "Note", fields } }
+
+test "a limit names the page it would break, also inside groups, and is kept once it is set" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let types = starter_types()
+            let p = page_at("About", "/about")?
+            let cards = std.json.Value.parse(r#"{"title":"Four","cards":[{"title":"ok"},{"title":"Seven c"}]}"#)?
+            p.components = [Component { id: "c1", type_id: "cards", slot: "main", fields: cards }]
+            let saved = save_page(boss(), move p)?
+            let .Some(def) = known()?.component_type("cards") else { assert false; return }
+            def.fields[0].max_length = .Some(3)
+            assert refusal(def)? == "This would break the page /about: Title holds at most 3 characters, and has 4"
+            def.fields[0].max_length = .Some(4)
+            def.fields[1].fields[0].max_length = .Some(6)
+            assert refusal(def)? == "This would break the page /about: Title holds at most 6 characters, and has 7"
+            let .Some(stored) = known()?.component_type("cards") else { assert false; return }
+            assert stored == types[3]
+            def.fields[1].fields[0].max_length = .Some(7)
+            assert refusal(def)? == ""
+            saved.components[0].fields = values([("title", "Fives")])
+            let why = try { let _ = save_page(boss(), move saved)?; "" } catch { Fault.Bad { message } => message, _ => ? }
+            assert why == "Title holds at most 4 characters, and has 5"
+        }
+    }
+}
+
+test "guidance that cannot work is refused when the definition is saved" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            assert refusal(note([limited("a", "A", .Number, 5)]))?.contains("have a maximum length")
+            assert refusal(note([limited("a", "A", .Text, 0)]))?.contains("at least one character")
+            let start = std.json.Value.Str("abcdef")
+            assert refusal(note([Field { starting_value: .Some(start.clone()), ..limited("a", "A", .Text, 5) }]))?.contains("holds at most 5 characters, and has 6")
+            assert refusal(note([Field { name: "a", label: "A", kind: .Number, starting_value: .Some(start.clone()) }]))?.contains("must be a number")
+            assert refusal(note([Field { name: "a", label: "A", kind: .Page, starting_value: .Some(start.clone()) }]))?.contains("cannot have a starting value")
+            assert refusal(note([Field { name: "a", label: "A", kind: .Select, options: [Choice { value: "x", label: "X" }], starting_value: .Some(start.clone()) }]))?.contains("one of its options")
+            assert refusal(note([Field { name: "a", label: "A", kind: .Richtext, starting_value: .Some(std.json.Value.Bool(true)) }]))?.contains("must be text")
+            assert refusal(note([Field { name: "a", label: "A", kind: .Text, starting_value: .Some(start) }]))? == ""
+        }
+    }
+}
+
+test "a new page starts with a copy of the template's components, without what is not here" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let body = Field { name: "body", label: "Body", kind: .Text, starting_value: .Some(std.json.Value.Str("Write here")) }
+            save_component_type(boss(), note([body]))?
+            save_component_type(boss(), ComponentType { id: "box", name: "Box", fields: [text_field("title", "Title", .Text)], regions: [Region { name: "inside", allowed_component_types: ["note"] }] })?
+            let .Some(t) = known()?.template("standard") else { assert false; return }
+            t.regions[0].allowed_component_types = ["hero", "text", "callout", "cards", "box"]
+            t.fields[2].starting_value = .Some(std.json.Value.parse("7")?)
+            t.starting_components = [
+                Component { id: "a", type_id: "box", slot: "main", fields: values([("title", "Box")]) },
+                Component { id: "b", type_id: "note", slot: "inside", parent: .Some("a"), fields: values([("body", "Mine")]) },
+                Component { id: "c", type_id: "text", slot: "main", fields: values([("title", "Kept"), ("image", "elsewhere"), ("body", text_of(link_text("/media/elsewhere/x.pdf"), "body"))]) },
+            ]
+            save_template(boss(), t)?
+            let p = page_at("News", "/news")?
+            assert p.fields.encode() == r#"{"order":7}"#
+            assert p.components.len() == 3
+            assert p.components[0].id != "a"
+            assert p.components[1].parent == .Some(p.components[0].id.clone())
+            assert text_of(p.components[1].fields, "body") == "Mine"
+            assert text_of(p.components[2].fields, "title") == "Kept"
+            assert p.components[2].fields.get_view("image") is .None
+            assert kit.rich_text_plain(text_of(p.components[2].fields, "body")) == "Prices"
+            let saved = save_page(boss(), p.clone())?
+            // A copy of the page keeps what is inside other components there, too.
+            let copy = duplicate_page(boss(), saved.id)?
+            assert copy.components[1].parent == .Some(copy.components[0].id.clone())
+
+            // Nothing about the template's start reaches the site or the page's snapshot.
+            let snap = std.json.encode<Snapshot>(snapshot_unchecked(saved, known()?)?)
+            assert !snap.contains("starting_")
+
+            // A change that the start does not fit is refused, though no page breaks.
+            delete_page(boss(), copy.id)?
+            delete_page(boss(), p.id)?
+            assert refusal(note([Field { max_length: .Some(3), ..text_field("body", "Body", .Text) }]))? == "This would break what the template Standard page starts new pages with: Body holds at most 3 characters, and has 4"
+        }
+    }
+}
+
+test "the structure form stores guidance, and what is added in the editor starts with it" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let v = visit("admin")?
+            let form: Vec<(str, str)> = [("do", "add:d"), ("name", "Teaser"), ("d.entry", "0"), ("d.0.label", "Title"), ("d.0.kind", "text"),
+                ("d.0.help", "Say <what> it is"), ("d.0.max", "12"), ("d.0.start-kind", "text"), ("d.0.start", "New teaser"),
+                ("d.entry", "1"), ("d.1.label", "Wide"), ("d.1.kind", "boolean"), ("d.1.start-kind", "boolean"), ("d.1.start", "true"),
+                // Its kind was just changed from text: what was typed for the text is not a number.
+                ("d.entry", "2"), ("d.2.label", "Rows"), ("d.2.kind", "number"), ("d.2.start-kind", "text"), ("d.2.start", "abc"), ("d.2.max", "4"),
+                ("d.entry", "3"), ("d.3.label", "Links"), ("d.3.kind", "group"), ("d.3.sub.entry", "0"), ("d.3.sub.0.label", "To"), ("d.3.sub.0.kind", "url"), ("d.3.sub.0.start-kind", "url"), ("d.3.sub.0.start", "/about")]
+            let shown = post(v, "/admin/structure/component/new", form).body_text()?
+            assert shown.contains("value=\"New teaser\"")
+            form[0] = ("do", "save")
+            assert post(v, "/admin/structure/component/new", form).status == 303
+            let .Some(def) = known()?.component_type("teaser") else { assert false; return }
+            assert def.fields[0].help == "Say <what> it is"
+            assert def.fields[0].max_length == .Some(12)
+            assert def.fields[2] == Field { name: "rows", label: "Rows", kind: .Number }
+            let .Some(t) = known()?.template("standard") else { assert false; return }
+            t.regions[0].allowed_component_types.push("teaser")
+            save_template(boss(), t)?
+
+            assert post(v, "/admin/pages/home", [("do", "add:main:teaser"), ("revision", "1"), ("title", "Home"), ("slug", "/"), ("component", "welcome-hero"), ("c.welcome-hero.title", "Hi")]).status == 303
+            let added = load_page(boss(), "home")?.components[1].clone()
+            assert added.fields.encode() == r#"{"title":"New teaser","wide":true}"#
+            let html = get(v, "/admin/pages/home").body_text()?
+            assert html.contains("Say &lt;what&gt; it is")
+            assert html.contains("maxlength=\"12\"")
+            assert post(v, "/admin/pages/home", [("do", "entry-add:c.${added.id}.links"), ("revision", "2"), ("title", "Home"), ("slug", "/"), ("component", added.id.clone()), ("c.${added.id}.title", "T"), ("component", "welcome-hero"), ("c.welcome-hero.title", "Hi")]).status == 303
+            let home = load_page(boss(), "home")?
+            assert home.components[0].fields.encode() == r#"{"title":"T","wide":false,"links":[{"to":"/about"}]}"#
+
+            // A template takes its start from a page, keeps it on later saves and can let it go.
+            let steps: Vec<(str, u64)> = [("home", 2), ("keep", 2), ("", 0)]
+            for step in steps {
+                let .Some(old) = known()?.template("standard") else { assert false; return }
+                let page: Vec<(str, str)> = [("do", "save"), ("revision", definition_revision<Template>(old)), ("name", "Standard page"), ("start", "${step.0}"),
+                    ("r.entry", "0"), ("r.0.name", "main"), ("r.0.max", "9"), ("r.0.types", "hero"), ("r.0.types", "teaser")]
+                if step.0 == "home" {
+                    page[0] = ("do", "add:d")
+                    assert post(v, "/admin/structure/template/standard", page).body_text()?.contains("value=\"home\" selected")
+                    page[0] = ("do", "save")
+                }
+                assert post(v, "/admin/structure/template/standard", page).status == 303
+                assert page_at("P", "/p-${step.0}")?.components.len() == step.1
+            }
+        }
+    }
+}
