@@ -199,6 +199,16 @@ test "deletes refuse while something still uses the page, item or definition" {
                 let p = profile("/ann", a.id)?
                 let used_item = try { delete_item(boss(), a.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert used_item
+                // The live page still shows the item after its draft lets go of it.
+                publish_now(p)?
+                let without = load_page(boss(), p.id)?
+                let had = without.fields.clone()
+                without.fields = empty_fields()
+                let _ = save_page(boss(), move without)?
+                assert try { delete_item(boss(), a.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                let again = load_page(boss(), p.id)?
+                again.fields = had
+                let _ = save_page(boss(), move again)?
                 let used_template = try { delete_template(boss(), "profile")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert used_template
                 let used_type = try { delete_item_type(boss(), "person")?; false } catch { Fault.Conflict { .. } => true, _ => ? }

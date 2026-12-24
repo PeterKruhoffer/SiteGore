@@ -30,16 +30,23 @@ pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.
     if sql"SELECT id FROM pages WHERE id = $id UNION ALL SELECT id FROM items WHERE id = $id".scalar_opt<str>()? is .Some(_) {
         fail .Conflict { message: "It is already back" }
     }
+    let k = known()?
     let to = if kind == "page" {
         let page = from_doc<Page>(doc)?
+        // The editor could not show it. It waits here until these are back.
+        if k.template(page.template_id) is .None { fail .Conflict { message: "Its template, ${page.template_id}, no longer exists. Create a template with that ID, then restore it" } }
+        for c in page.components {
+            if k.component_type(c.type_id) is .None { fail .Conflict { message: "It holds a component of the type ${c.type_id}, which no longer exists. Create a component type with that ID, then restore it" } }
+        }
         page.revision += 1
         page.published_revision = .None
         claim_paths(actor, page, .None)?
-        store_page(actor, page, known()?)?
+        store_page(actor, page, k)?
         note_imported([page.clone()])?
         "/admin/pages/$id"
     } else {
         let item = from_doc<Item>(doc)?
+        if k.item_type(item.type_id) is .None { fail .Conflict { message: "Its content type, ${item.type_id}, no longer exists. Create one with that ID, then restore it" } }
         item.revision += 1
         item.published_revision = .None
         store_item(actor, item)?

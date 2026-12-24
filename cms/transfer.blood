@@ -309,6 +309,9 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
         note_item_targets(item.id, k2)?
     }
 
+    // The saves above ran with every definition in place, so this compares with how it was before the import.
+    if b.item_types.len() + b.component_types.len() + b.templates.len() > 0 { recheck_drafts(k)? }
+
     // A complete structure list makes the file the truth: what is not in it goes, unless used.
     if prune && b.parts.contains("structure") {
         for t in k2.templates {

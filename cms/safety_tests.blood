@@ -117,3 +117,50 @@ test "old webhook deliveries are forgotten, waiting ones are not" {
         }
     }
 }
+
+test "what a restored page or a deleted type leaves broken does not block other structure changes" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let quote = ComponentType { id: "quote", name: "Quote", fields: [Field { name: "text", label: "Text", kind: .Text }] }
+            save_component_type(boss(), quote)?
+            let short = Template { id: "short", name: "Short", regions: [Region { name: "body", allowed_component_types: ["quote"] }], fields: [Field { name: "photo", label: "Photo", kind: .Media }] }
+            save_template(boss(), short)?
+
+            // A page comes back whose picture was deleted meanwhile.
+            let photo = add_media(boss(), "a.png", b"\x89PNG\r\n\x1a\n0123")?
+            let p = create_page(boss(), "Photo", "/photo", "short")?
+            p.fields = std.json.Value.parse("{\"photo\":\"${photo.id}\"}")?
+            let _ = save_page(boss(), move p)?
+            let id = sql"SELECT id FROM pages WHERE slug = '/photo'".scalar<str>()?
+            delete_page(boss(), id)?
+            delete_media(boss(), photo.id)?
+            let _ = restore_from_trash(boss(), id)?
+            quote.description = "Someone else's words"
+            save_component_type(boss(), quote)?
+            // What the change itself breaks is still refused.
+            let narrower = Template { regions: [], ..short.clone() }
+            let with_quote = load_page(boss(), id)?
+            with_quote.fields = empty_fields()
+            with_quote.components = [Component { id: "q", type_id: "quote", slot: "body", fields: empty_fields() }]
+            let _ = save_page(boss(), move with_quote)?
+            assert try { let _ = save_template(boss(), narrower)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+
+            // A page does not come back without its template, and waits in the trash until it can.
+            delete_page(boss(), id)?
+            delete_template(boss(), "short")?
+            assert try { let _ = restore_from_trash(boss(), id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+            save_template(boss(), short)?
+            assert restore_from_trash(boss(), id)? == "/admin/pages/$id"
+            delete_page(boss(), id)?
+
+            // A type that a template starts pages with is in use.
+            save_template(boss(), Template { starting_components: [Component { id: "s", type_id: "quote", slot: "body", fields: empty_fields() }], ..short.clone() })?
+            assert try { let _ = delete_component_type(boss(), "quote")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+        }
+    }
+}

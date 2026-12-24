@@ -75,7 +75,7 @@ pub fn save_component_type(actor: Actor, def: ComponentType) -> () needs { sql.D
     check_definition_fields(def.fields, k, false)?
     if regions_problem(def.regions, k, def.id) is .Some(why) { fail .Bad { message: why } }
     put_definition<ComponentType>(COMPONENT_TYPE, def.id, def)?
-    recheck_drafts()?
+    recheck_drafts(k)?
 }
 
 pub fn save_template(actor: Actor, def: Template) -> () needs { sql.Db } fails { sql.Error, Fault } {
@@ -85,36 +85,43 @@ pub fn save_template(actor: Actor, def: Template) -> () needs { sql.Db } fails {
     check_definition_fields(def.fields, k, false)?
     if regions_problem(def.regions, k, "") is .Some(why) { fail .Bad { message: why } }
     put_definition<Template>(TEMPLATE, def.id, def)?
-    recheck_drafts()?
+    recheck_drafts(k)?
 }
 
 pub fn save_item_type(actor: Actor, def: ItemType) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     // The type may accept itself, so it has to exist before its fields are checked.
     check_named(def.id, def.name)?
+    let before = known()?
     put_definition<ItemType>(ITEM_TYPE, def.id, def)?
     check_definition_fields(def.fields, known()?, false)?
-    recheck_drafts()?
+    recheck_drafts(before)?
 }
 
 /// Refuses a definition change that breaks an existing draft, naming the first draft it breaks.
-/// A value that is merely missing is fine: the editor asks for it before the next publication.
-priv fn recheck_drafts() -> () needs { sql.Db } fails { sql.Error, Fault } {
+/// A value that is merely missing is fine: the editor asks for it before the next publication. So is
+/// what was already wrong under the definitions `before`, such as in a page back from the trash.
+fn recheck_drafts(before: Known) -> () needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
     for t in k.templates {
-        if starting_problem(t, k) is .Some(why) { fail .Conflict { message: "This would break what the template ${t.name} starts new pages with: $why" } }
+        if starting_problem(t, k) is .Some(why) {
+            if before.template(t.id) is .Some(old) { if starting_problem(old, before) == .Some(why.clone()) { continue } }
+            fail .Conflict { message: "This would break what the template ${t.name} starts new pages with: $why" }
+        }
     }
     for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?
         for p in check_page(page, k) {
-            if !p.missing { fail .Conflict { message: "This would break the page ${page.slug}: ${p.message}" } }
+            if !p.missing && !check_page(page, before).contains(p) { fail .Conflict { message: "This would break the page ${page.slug}: ${p.message}" } }
         }
     }
     for row in sql"SELECT doc FROM items ORDER BY name".query_as<DocRow>()? {
         let item = from_doc<Item>(row.doc)?
         let .Some(def) = k.item_type(item.type_id) else { continue }
         for p in check_item(item, def, k) {
-            if !p.missing { fail .Conflict { message: "This would break ${item.name}: ${p.message}" } }
+            if p.missing { continue }
+            if before.item_type(item.type_id) is .Some(old) { if check_item(item, old, before).contains(p) { continue } }
+            fail .Conflict { message: "This would break ${item.name}: ${p.message}" }
         }
     }
 }
@@ -130,7 +137,7 @@ pub fn delete_component_type(actor: Actor, id: str, going: Vec<str> = []) -> () 
     need_admin(actor)?
     let users: Vec<str> = []
     for t in known()?.templates {
-        if !going.contains("template/${t.id}") && t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the template ${t.name}") }
+        if !going.contains("template/${t.id}") && (t.regions.any({ r => r.allowed_component_types.contains(id) }) || t.starting_components.any({ c => c.type_id == id })) { users.push("the template ${t.name}") }
     }
     for t in known()?.component_types {
         if t.id != id && !going.contains("component_type/${t.id}") && t.regions.any({ r => r.allowed_component_types.contains(id) }) { users.push("the component type ${t.name}") }
