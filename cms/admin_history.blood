@@ -21,12 +21,12 @@ priv fn note_html(row: HistoryRow) -> kit.html.Html {
     kit.html"<p>${row.note}</p>"
 }
 
-fn history_list(rows: Vec<HistoryRow>, base: str) -> kit.html.Html {
+fn history_list(ctx: Ctx, rows: Vec<HistoryRow>, base: str) -> kit.html.Html {
     if rows.len() == 0 { return kit.html"<p class=\"empty\">Nothing has been published yet. Every version you publish is kept here.</p>" }
     let out: Vec<kit.html.Html> = []
     for r in rows {
         let open = kit.html.when(r.has_doc, kit.html"<a class=\"button quiet\" href=\"$base/history/${r.id}\">Look at this version</a>")
-        out.push(kit.html"<li class=\"event ${r.event}\"><div><b>${event_name(r.event)}</b> <span class=\"meta\">revision ${r.revision}, by ${r.by_member}, ${when_html(r.at)}</span>${note_html(r)}</div>$open</li>")
+        out.push(kit.html"<li class=\"event ${r.event}\"><div><b>${event_name(r.event)}</b> <span class=\"meta\">revision ${r.revision}, by ${who(ctx, r.by_member)}, ${when_html(r.at)}</span>${note_html(r)}</div>$open</li>")
     }
     kit.html"<ol class=\"events\">$out</ol>"
 }
@@ -35,7 +35,7 @@ fn history_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { s
     let page = load_page(ctx.actor, id)?
     screen(ctx, "History of ${page.title}", "/admin", false, kit.html"""
         <header class="head"><a class="back" href="/admin/pages/$id" aria-label="Back to the page">${icon("back")}</a><h1>History of ${page.title}</h1></header>
-        ${history_list(page_history(ctx.actor, id)?, "/admin/pages/$id")}
+        ${history_list(ctx, page_history(ctx.actor, id)?, "/admin/pages/$id")}
         """)
 }
 
@@ -158,6 +158,27 @@ fn item_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql
     version_screen(ctx, "Earlier version of ${item.name}", "/admin/items", "/admin/items/$id", old.item.revision, [change_section(old.item_type.name, rows)])
 }
 
+/// What publishing the draft would change on the live site.
+fn live_changes_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known()?
+    let page = followed_page(load_page(ctx.actor, id)?, k)?
+    let .Some(doc) = sql"SELECT doc FROM snapshots WHERE page_id = $id".scalar_opt<str>()? else { fail .Missing }
+    let live = from_doc<Snapshot>(doc)?
+    let then: Vec<Page> = [live.page.clone()]
+    follow_pages(mut then, [live.template.clone()], live.component_types)?
+    live.page = then[0].clone()
+    let sections = page_changes(live, page, k, choices()?, "Live now", "In the draft")
+    let moved = if live.page.slug == page.slug { kit.html.none() } else { change_section("Address", [change_row("Address", live.page.slug, page.slug)], "Live now", "In the draft") }
+    let same = kit.html.when(moved.as_str().len() == 0 && !sections.any({ s => s.as_str().len() > 0 }), kit.html"<p class=\"empty\">Nothing that a reader sees has changed.</p>")
+    screen(ctx, "Changes in ${page.title}", "/admin", false, kit.html"""
+        <header class="head"><a class="back" href="/admin/pages/$id" aria-label="Back to the page">${icon("back")}</a><h1>Not live yet in ${page.title}</h1></header>
+        $same$moved$sections
+        """)
+}
+
+/// Where a reviewer goes after a decision: the queue, for the next one.
+fn decided(approved: bool) -> http.Response { redirect("/admin/reviews?done=${if approved { "approved" } else { "rejected" }}") }
+
 /// A submission of a page or, when `slug` is empty, of shared content.
 @derive(sql.Row)
 struct ReviewRow { id: str, slug: str, title: str, status: str, submitted_by: str, submitted_at: i64, feedback: str, stale: bool }
@@ -175,7 +196,7 @@ fn reviews_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
     let back: Vec<kit.html.Html> = []
     for r in rows {
         let to = if r.slug.len() == 0 { "/admin/items/${r.id}" } else { "/admin/pages/${r.id}" }
-        let line = kit.html"<a href=\"$to\"><b>${r.title}</b><span class=\"path\">${if r.slug.len() == 0 { "Shared content" } else { r.slug }}</span></a><span class=\"meta\">From ${r.submitted_by}, ${when_html(r.submitted_at)}</span>"
+        let line = kit.html"<a href=\"$to\"><b>${r.title}</b><span class=\"path\">${if r.slug.len() == 0 { "Shared content" } else { r.slug }}</span></a><span class=\"meta\">From ${who(ctx, r.submitted_by)}, ${when_html(r.submitted_at)}</span>"
         if r.status == "submitted" {
             let changed = kit.html.when(r.stale, kit.html"<span class=\"chip edited\">Changed since</span>")
             waiting.push(kit.html"<li class=\"line\">$line$changed</li>")

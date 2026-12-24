@@ -4,9 +4,9 @@ namespace sitegore
 
 fn structure_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    let components = [structure_line("component", t.id, t.name, t.description, t.fields.len(), "fields") for t in k.component_types]
-    let templates = [structure_line("template", t.id, t.name, t.description, t.regions.len(), "regions") for t in k.templates]
-    let kinds = [structure_line("item", t.id, t.name, t.description, t.fields.len(), "fields") for t in k.item_types]
+    let components = [structure_line("component", t.id, t.name, t.description, t.fields.len(), "field") for t in k.component_types]
+    let templates = [structure_line("template", t.id, t.name, t.description, t.regions.len(), "region") for t in k.templates]
+    let kinds = [structure_line("item", t.id, t.name, t.description, t.fields.len(), "field") for t in k.item_types]
     let none = kit.html.when(kinds.len() == 0, kit.html"<p class=\"empty\">None yet. Add one for things that appear on many pages, such as authors or products.</p>")
     screen(ctx, "Structure", "/admin/structure", false, kit.html"""
         <header class="head"><h1>Structure</h1></header>
@@ -17,7 +17,7 @@ fn structure_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Erro
 }
 
 priv fn structure_line(kind: str, id: str, name: str, description: str, count: u64, what: str) -> kit.html.Html {
-    kit.html"<li class=\"line\"><a href=\"/admin/structure/$kind/$id\"><b>$name</b><span class=\"path\">$id</span></a><span class=\"meta\">$description</span><span class=\"meta\">$count $what</span></li>"
+    kit.html"<li class=\"line\"><a href=\"/admin/structure/$kind/$id\"><b>$name</b><span class=\"path\">$id</span></a><span class=\"meta\">$description</span><span class=\"meta\">$count $what${if count == 1 { "" } else { "s" }}</span></li>"
 }
 
 fn kind_id(k: Kind) -> str {

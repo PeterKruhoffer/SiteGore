@@ -142,7 +142,7 @@ priv fn check_times(publish_at: Option<i64>, unpublish_at: Option<i64>) -> () ne
 }
 
 fn need_publisher(actor: Actor) -> () fails { Fault } {
-    if !actor.can_publish() { fail .Forbidden { message: "Editors submit pages for review. A reviewer or administrator publishes them" } }
+    if !actor.can_publish() { fail .Forbidden { message: "Editors send pages for review. A reviewer or administrator publishes them" } }
 }
 
 priv fn same_revision(page: Page, revision: i64) -> () fails { Fault } {

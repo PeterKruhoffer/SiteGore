@@ -107,7 +107,7 @@ priv fn page_line(ctx: Ctx, p: PageRow, names: Known, depth: u64, below: u64, fo
     let count = kit.html.when(below > 0, kit.html"<small> ${if below == 1 { "1 page" } else { "$below pages" }} below</small>")
     kit.html"""
         <li class="page-row" id="p-${p.id}" style="--depth:$depth">$fold<a class="page-name" href="/admin/pages/${p.id}"><b>${p.title}</b><span><span class="path">${p.slug}</span>$count</span></a>
-        <span class="chips">${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${p.updated_by}</span>
+        <span class="chips">${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${who(ctx, p.updated_by)}</span>
         <a class="icon" href="/admin/pages/new?below=${p.slug}" title="Add a page below ${p.slug}" aria-label="Add a page below ${p.slug}">${icon("plus")}</a></li>
         """
 }
@@ -256,11 +256,11 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     }
     if verb == "approve" {
         approve_together(actor, id, what, f.get("feedback"), ticked(f, "with-item")?)?
-        return redirect("$to?done=approved")
+        return decided(true)
     }
     if verb == "reject" {
         decide_review(actor, id, what, false, f.get("feedback"))?
-        return redirect("$to?done=rejected")
+        return decided(false)
     }
     if verb == "unpublish" {
         unpublish_page(actor, id, "")?
@@ -572,7 +572,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
     match live {
         .Some(l) => {
             state.push(kit.html"<span class=\"chip live\">Live</span>")
-            if l.revision != page.revision { state.push(kit.html"<span class=\"chip edited\" data-edited>Unpublished edits</span>") }
+            if l.revision != page.revision { state.push(kit.html"<a class=\"chip edited\" data-edited href=\"/admin/pages/$id/changes?since=live\" title=\"See what is not live yet\">Unpublished edits</a>") }
         }
         .None => state.push(kit.html"<span class=\"chip draft\">Draft</span>"),
     }
@@ -587,7 +587,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
     let live_link = match live { .Some(l) => site_url(l.slug)?, .None => "" }
     let view_live = kit.html.when(live_link.len() > 0, kit.html"<a class=\"button quiet view-live\" href=\"$live_link\" target=\"_blank\" rel=\"noopener\">${icon("open")}View live</a>")
     let publisher = ctx.actor.can_publish()
-    let main_action = if publisher { "Publish" } else { "Submit for review" }
+    let main_action = if publisher { "Publish" } else { "Send for review" }
     screen(ctx, page.title, "/admin", true, kit.html"""
         <form id="editor" class="editor" method="post" action="/admin/pages/$id" data-autosave data-page="$id" data-saved-by="${saved_by(ctx, "pages", id)?}">${token(ctx)}
         <button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${page.revision}">
@@ -615,7 +615,7 @@ priv fn details_pane(page: Page, template: Template, ch: Choices, earlier: Vec<s
     let from_moves = kit.html.when(earlier.len() > 0, kit.html"<small>From earlier moves, these lead here too: ${std.text.join(earlier, ", ")}</small>")
     kit.html"""
         <label class="field" data-field="title"><span>Title</span><input name="title" value="${page.title}" data-title-input></label>
-        <label class="field" data-field="slug"><span>Address</span><input name="slug" value="${page.slug}"${flag("readonly", page.slug == "/")}><small>Changing it also moves the pages below. The live address changes when you publish. After that the old one leads here, and links to this page follow.</small></label>
+        <label class="field" data-field="slug"><span>Address</span><input name="slug" value="${page.slug}"${flag("readonly", page.slug == "/")}><small>${if page.slug == "/" { "The start page stays here." } else { "Pages below move along. The live address changes when you publish, and the old one then leads here." }}</small></label>
         <label class="field"><span>Other addresses that lead here</span><textarea name="aliases" rows="2" placeholder="/summer-sale">${std.text.join(page.aliases, "\n")}</textarea><small>One per line. Visitors are redirected once you publish.</small>$from_moves</label>
         ${inputs(template.fields, page.fields, "f.", ch)}<p class="hint">Template: ${template.name}</p>
         """
@@ -668,19 +668,20 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
     if review is .Some(r) {
         if r.status == "submitted" {
             let stale = r.revision != page.revision
+            let wish = match r.publish_at { .Some(at) => kit.html", to go live ${when_html(at)}", .None => kit.html.none() }
             let decide = if !ctx.actor.can_publish() { kit.html.none() }
-                else if stale { kit.html"<p>The page changed after it was submitted, so this submission can no longer be approved.</p>" }
+                else if stale { kit.html"<p>The page changed after that, so there is nothing to approve any more. Publish it as it is now, or ask for a new submission.</p>" }
                 else {
                     kit.html"""
                         ${item_choices(publish_plan(ctx.actor, page, false)?.items, "with-item", true)}
                         <label class="field"><span>Feedback</span><textarea name="feedback" rows="2" data-keep></textarea></label>
-                        <div class="row"><button name="do" value="approve:${r.submission_id}" class="primary">Approve and publish</button><button name="do" value="reject:${r.submission_id}">Request changes</button></div>
+                        <div class="row"><button name="do" value="approve:${r.submission_id}" class="primary">${if r.publish_at is .Some(_) { "Approve and schedule" } else { "Approve and publish" }}</button><button name="do" value="reject:${r.submission_id}">Request changes</button></div>
                         """
                 }
-            out.push(kit.html"<div class=\"banner\"><p><b>${r.submitted_by}</b> asked for a review ${when_html(r.submitted_at)}.</p>$decide</div>")
+            out.push(kit.html"<div class=\"banner\"><p><b>${who(ctx, r.submitted_by)}</b> asked for a review ${when_html(r.submitted_at)}$wish.${kit.html.when(live is .Some(_), kit.html" <a href=\"/admin/pages/${page.id}/changes?since=live\">See what changes</a>")}</p>$decide</div>")
         }
         if r.status == "changes_requested" {
-            out.push(kit.html"<div class=\"banner warn\"><p><b>${r.reviewed_by ?? ""}</b> asked for changes: ${r.feedback}</p></div>")
+            out.push(kit.html"<div class=\"banner warn\"><p><b>${who(ctx, r.reviewed_by ?? "")}</b> asked for changes: ${r.feedback}</p></div>")
         }
     }
     if schedule is .Some(s) {
@@ -699,9 +700,9 @@ priv fn publish_dialog(page: Page, problems: Vec<Problem>, publisher: bool, acti
     let act = if publisher { "publish" } else { "submit" }
     kit.html"""
         <dialog id="publish" data-action="$action"><h2>$action</h2><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Fix these first:</p><ul>$issues</ul></div><div data-together="/admin/pages/${page.id}/together"></div>
-        <fieldset class="picks"><legend>When</legend><label class="pick"><input type="radio" name="when" value="now" checked><b>${if publisher { "Now" } else { "As soon as it is approved" }}</b></label>
+        <fieldset class="picks"><legend>Goes live</legend><label class="pick"><input type="radio" name="when" value="now" checked><b>${if publisher { "Now" } else { "As soon as it is approved" }}</b></label>
         <label class="pick"><input type="radio" name="when" value="later"><b>Later</b><input type="datetime-local" data-time="publish_at" aria-label="Goes live at"><input type="hidden" name="publish_at"></label></fieldset>
-        <label class="check"><input type="checkbox" name="ends" value="true"><span>Take it offline by itself</span><input type="datetime-local" data-time="unpublish_at" aria-label="Goes offline at"><input type="hidden" name="unpublish_at"></label>
+        <label class="check"><input type="checkbox" name="ends" value="true"><span>Take it offline later</span><input type="datetime-local" data-time="unpublish_at" aria-label="Goes offline at"><input type="hidden" name="unpublish_at"></label>
         <div class="row"><button name="do" value="$act" class="primary" autofocus data-publish${flag("disabled", problems.len() > 0)}>$action</button><button type="button" class="quiet" data-close>Cancel</button></div></dialog>
         """
 }

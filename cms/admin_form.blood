@@ -177,8 +177,8 @@ fn rich_input(name: str, raw: str, label: kit.html.Html, def: Field, site: str, 
     ]
     kit.html"""
         <div class="field" data-field="$name"><span>$label</span><div class="rich" data-rich data-features="${std.text.join(features, " ")}" data-icons="${std.json.encode<Vec<kit.RichIcon>>(icons)}">
-        <div class="rich-tools" role="toolbar">$styles$buttons</div>
-        <div class="rich-body" contenteditable="true" role="textbox" aria-multiline="true"$limit>$shown</div>
+        <div class="rich-tools" role="toolbar" aria-label="Format ${def.label}">$styles$buttons</div>
+        <div class="rich-body" contenteditable="true" role="textbox" aria-multiline="true" aria-label="${def.label}"$limit>$shown</div>
         <textarea name="$name" hidden>$raw</textarea></div>$help</div>
         """
 }

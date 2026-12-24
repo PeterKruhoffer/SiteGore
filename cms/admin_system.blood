@@ -3,7 +3,7 @@ namespace sitegore
 
 fn account_screen(ctx: Ctx, origin: str, fresh: Option<Secret>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let a = ctx.actor
-    let reach = if a.role == .Editor { if a.paths.len() == 0 { "You have no pages to edit yet." } else { "You can edit pages at and below ${std.text.join(a.paths, ", ")}, and submit them for review." } }
+    let reach = if a.role == .Editor { if a.paths.len() == 0 { "You have no pages to edit yet." } else { "You can edit pages at and below ${std.text.join(a.paths, ", ")}, and send them for review." } }
         else if a.role == .Reviewer { "You can edit, review and publish every page." } else { "You can do everything, including managing members and structure." }
     screen(ctx, "Your account", "/admin/account", false, kit.html"""
         <header class="head"><h1>${a.name}</h1><span class="meta">${a.id}</span></header><p class="lead">$reach</p>
@@ -37,12 +37,12 @@ priv fn agents_box(ctx: Ctx, origin: str, fresh: Option<Secret>) -> kit.html.Htm
     let rows: Vec<kit.html.Html> = []
     for g in list_agents(ctx.actor)? {
         let used = match g.last_used_at { .Some(at) => kit.html"last used ${when_html(at)}", .None => kit.html"never used" }
-        let who = if g.member_id == ctx.actor.id { "" } else { " for ${g.member_id}" }
+        let who = if g.member_id == ctx.actor.id { "" } else { " for ${who(ctx, g.member_id)}" }
         let can = if g.can_write { "reads and writes drafts" } else { "reads only" }
         rows.push(kit.html"<li class=\"line\"><div><b>${g.name}</b><span class=\"path\">$can$who, until ${when_html(g.expires_at)}</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/account\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${g.id}\"><button name=\"do\" value=\"revoke-agent\" class=\"quiet danger\" data-confirm=\"Disconnect ${g.name}?\">Disconnect</button></form></li>")
     }
     kit.html"""
-        <section class="box"><h2>AI agents</h2>$shown<p class="hint">An agent such as Claude or ChatGPT connects to <code>$origin/mcp</code> and acts as you: it reads and edits the drafts you may edit and submits them for review. It never publishes or deletes. Apps that sign in through the browser ask you here; for scripts and other apps, make a token and send it as <code>Authorization: Bearer</code>.</p>
+        <section class="box"><h2>AI agents</h2>$shown<p class="hint">An agent such as Claude or ChatGPT connects to <code>$origin/mcp</code> and acts as you: it reads and edits the drafts you may edit and sends them for review. It never publishes or deletes. Apps that sign in through the browser ask you here; for scripts and other apps, make a token and send it as <code>Authorization: Bearer</code>.</p>
         <ul class="lines">$rows</ul>
         <form class="inline-form" method="post" action="/admin/account">${token(ctx)}<label class="field"><span>Agent or script</span><input name="name" required maxlength="100"></label>
         <label class="field"><span>It may</span><select name="access"><option value="write">Read and edit drafts</option><option value="read">Only read</option></select></label>
@@ -70,9 +70,11 @@ fn account_action(ctx: Ctx, req: http.Request, f: Form) -> http.Response needs {
         .with_added_header("Set-Cookie", device_cookie(trust_device(ctx.actor.id)?, is_secure(req)))
 }
 
+priv fn role_name(role: str) -> str { if role == "admin" { "Administrator" } else if role == "reviewer" { "Reviewer" } else { "Editor" } }
+
 priv fn role_inputs(role: str) -> kit.html.Html {
     let roles: [(str, str, str); 3] = [
-        ("editor", "Editor", "Edits pages under chosen paths and submits them for review"),
+        ("editor", "Editor", "Edits pages under chosen paths and sends them for review"),
         ("reviewer", "Reviewer", "Edits, reviews and publishes every page"),
         ("admin", "Administrator", "Everything, including members and structure"),
     ]
@@ -96,7 +98,7 @@ fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
             std.text.join(parts, ", ")
         }
         let silent = kit.html.when(mail && m.email.len() == 0, kit.html"<span class=\"chip edited\">No email address</span>")
-        rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a>$silent<span class=\"chip\">${m.role}</span><span class=\"meta\">$reach</span></li>")
+        rows.push(kit.html"<li class=\"line\"><a href=\"/admin/members/${m.id}\"><b>${m.name}</b><span class=\"path\">${m.id}</span></a>$silent<span class=\"chip\">${role_name(m.role)}</span><span class=\"meta\">$reach</span></li>")
     }
     let email_field = member_email_input(oidc_label()?, mail, "", false)
     let groups = list_groups(ctx.actor)?

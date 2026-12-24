@@ -20,6 +20,8 @@ pub struct Ctx {
     notice: str,
     waiting: i64,
     languages: Vec<Language>,
+    /// The members' names by ID. See [[who]].
+    names: Map<str, str>,
 }
 
 fn admin(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -34,7 +36,7 @@ fn admin(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db
         actor: session.actor, csrf: session.csrf, path: std.bytes.to_str(req.path()) ?? "/admin",
         notice: notice_text(std.url.query_param(query, "done") ?? ""),
         waiting: if post { 0 } else { waiting_for(session.actor)? },
-        languages: languages()?,
+        languages: languages()?, names: member_names()?,
     }
     let id = req.param(0) ?? ""
     if post {
@@ -70,7 +72,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/pages/{id}/history" { return history_screen(ctx, id)? }
     if pattern == "/admin/pages/{id}/history/{entry}" { return history_entry_screen(ctx, id, entry_id(req)?)? }
     if pattern == "/admin/pages/{id}/translate" { return translate_screen(ctx, id, std.url.query_param(query, "language") ?? "")? }
-    if pattern == "/admin/pages/{id}/changes" { return source_changes_screen(ctx, id)? }
+    if pattern == "/admin/pages/{id}/changes" { return if (std.url.query_param(query, "since") ?? "") == "live" { live_changes_screen(ctx, id)? } else { source_changes_screen(ctx, id)? } }
     if pattern == "/admin/translations" { return translations_screen(ctx, query)? }
     if pattern == "/admin/find" { return find_screen(ctx, std.url.query_param(query, "q") ?? "", (std.url.query_param(query, "bare") ?? "") == "1")? }
     if pattern == "/admin/pick" { return pick_screen(ctx, query)? }
@@ -194,7 +196,7 @@ fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -
         <nav class="side" aria-label="Main"><a class="brand" href="/admin"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z"/></svg><span>SiteGore</span></a>
         <div class="nav">$main</div><div class="nav system">$system</div>
         <div class="nav me">${nav_link("/admin/account", a.name, "account", section, 0)}
-        <form method="post" action="/admin/logout">${token(ctx)}<button class="nav-link">${icon("out")}<span>Sign out</span></button></form></div></nav>
+        <form method="post" action="/admin/logout">${token(ctx)}<button class="nav-link" title="Sign out">${icon("out")}<span>Sign out</span></button></form></div></nav>
         <main id="main" tabindex="-1">$notice$body</main></body></html>
         """.page(200)
 }
@@ -202,20 +204,28 @@ fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -
 priv fn nav_link(href: str, label: str, name: str, section: str, count: i64) -> kit.html.Html {
     let here = if href == section { kit.html" aria-current=\"page\"" } else { kit.html.none() }
     let badge = kit.html.when(count > 0, kit.html"<b class=\"count\">$count</b>")
-    kit.html"<a class=\"nav-link\" href=\"$href\"$here>${icon(name)}<span>$label</span>$badge</a>"
+    kit.html"<a class=\"nav-link\" href=\"$href\" title=\"$label\"$here>${icon(name)}<span>$label</span>$badge</a>"
 }
 
 /// Who saved the page or shared item last, for the member who has it open too; "" when they did.
 fn saved_by(ctx: Ctx, table: str, id: str) -> str needs { sql.Db } fails { sql.Error } {
     let by = if table == "pages" { sql"SELECT updated_by FROM pages WHERE id = $id".scalar_opt<str>()? } else { sql"SELECT updated_by FROM items WHERE id = $id".scalar_opt<str>()? }
-    let who = by ?? ""
-    if who == ctx.actor.id { "" } else { member_name(who)? }
+    if by == .Some(ctx.actor.id.clone()) { "" } else { who(ctx, by ?? "") }
 }
 
-/// A member's name, or the ID of one who is gone.
-fn member_name(id: str) -> str needs { sql.Db } fails { sql.Error } {
-    sql"SELECT name FROM members WHERE id = $id".scalar_opt<str>()? ?? id
+@derive(sql.Row)
+struct NameRow { id: str, name: str }
+
+priv fn member_names() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = Map.new<str, str>()
+    // What the CMS did by itself is stored under this ID.
+    out.insert("sitegore", "SiteGore")
+    for m in sql"SELECT id, name FROM members".query_as<NameRow>()? { out.insert(m.id.clone(), m.name.clone()) }
+    out
 }
+
+/// A member's name as people know them, or the ID of one who is gone.
+fn who(ctx: Ctx, id: str) -> str { ctx.names.get_cloned(id) ?? id }
 
 /// The hidden field that proves a post came from this admin.
 fn token(ctx: Ctx) -> kit.html.Html { kit.html"<input type=\"hidden\" name=\"csrf\" value=\"${ctx.csrf}\">" }

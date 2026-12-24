@@ -6,10 +6,7 @@ namespace sitegore
 pub struct ItemRow { id: str, type_id: str, name: str, revision: i64, published_revision: Option<i64>, updated_at: i64, updated_by: str }
 
 pub fn list_items() -> Vec<ItemRow> needs { sql.Db } fails { sql.Error } {
-    sql"""
-        SELECT i.id, i.type_id, i.name, i.revision, i.published_revision, i.updated_at, coalesce(m.name, i.updated_by) AS updated_by
-        FROM items i LEFT JOIN members m ON m.id = i.updated_by ORDER BY lower(i.name), i.id
-        """.query_as<ItemRow>()?
+    sql"SELECT id, type_id, name, revision, published_revision, updated_at, updated_by FROM items ORDER BY lower(name), id".query_as<ItemRow>()?
 }
 
 pub fn load_item(id: str) -> Item needs { sql.Db } fails { sql.Error, Fault } {

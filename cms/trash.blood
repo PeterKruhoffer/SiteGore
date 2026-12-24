@@ -74,7 +74,7 @@ fn trash_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Cloc
 
 fn trash_screen(ctx: Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let rows = [kit.html"""
-        <li class="line"><div><b>${r.title}</b><span class="path">${if r.kind == "page" { r.slug } else { "Shared content" }}</span></div><span class="meta">${when_html(r.deleted_at)}, ${r.deleted_by}</span>
+        <li class="line"><div><b>${r.title}</b><span class="path">${if r.kind == "page" { r.slug } else { "Shared content" }}</span></div><span class="meta">${when_html(r.deleted_at)}, ${who(ctx, r.deleted_by)}</span>
         <form class="row" method="post" action="/admin/trash">${token(ctx)}<input type="hidden" name="id" value="${r.id}"><button name="do" value="restore">Restore</button><button name="do" value="purge" class="quiet danger" data-confirm="Delete ${r.title} for good? Nobody can restore it afterwards.">${icon("trash")}Delete for good</button></form></li>
         """ for r in list_trash(ctx.actor)?]
     let empty = kit.html.when(rows.len() == 0, kit.html"<p class=\"empty\">Nothing was deleted in the last $TRASH_DAYS days.</p>")

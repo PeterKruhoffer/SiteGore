@@ -9,7 +9,7 @@ fn items_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { 
     let found = [i.clone() for i in list_items()? if l.finds("${i.name} ${kinds.get_view(i.type_id) ?? ""}")]
     let total = found.len()
     let shown = l.cut(move found)
-    let rows = [kit.html"<li class=\"line\"><a href=\"/admin/items/${i.id}\"><b>${i.name}</b><span class=\"path\">${kinds.get_view(i.type_id) ?? "Missing type"}</span></a><span class=\"chips\">${live_chips(i.revision, i.published_revision)}</span><span class=\"meta\">${when_html(i.updated_at)}, ${i.updated_by}</span></li>" for i in shown]
+    let rows = [kit.html"<li class=\"line\"><a href=\"/admin/items/${i.id}\"><b>${i.name}</b><span class=\"path\">${kinds.get_view(i.type_id) ?? "Missing type"}</span></a><span class=\"chips\">${live_chips(i.revision, i.published_revision)}</span><span class=\"meta\">${when_html(i.updated_at)}, ${who(ctx, i.updated_by)}</span></li>" for i in shown]
     let types = [option(t.id, t.name, false) for t in k.item_types]
     let create = if k.item_types.len() == 0 {
         kit.html"<p class=\"empty\">There are no kinds of shared content yet, such as an author or a product. An administrator adds them under Structure.</p>"
@@ -60,24 +60,24 @@ fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.
         <header class="head"><a class="back" href="/admin/items" aria-label="All shared content">${icon("back")}</a><h1 data-title>${item.name}</h1><span class="chips">${live_chips(item.revision, item.published_revision)}</span><span class="save-state" data-save-state>Saved</span>$publish</header>
         ${review_banner(ctx, review, item.revision)}${waits_with(id)?}<div class="split"><div class="sheet"><label class="field"><span>Name</span><input name="name" value="${item.name}" data-title-input></label>${inputs(def.fields, item.fields, "f.", ch)}${item_translations(ctx, item, def, ch)}</div>
         <aside><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Before you can publish:</p><ul>$problems</ul></div><h2>Shown on</h2>$users<div class="row tools">$offline$remove</div></aside></div>
-        ${paths_list(ch.pages)}</form><h2>History</h2>${history_list(list_item_history(id)?, "/admin/items/$id")}
+        ${paths_list(ch.pages)}</form><h2>History</h2>${history_list(ctx, list_item_history(id)?, "/admin/items/$id")}
         """)
 }
 
 /// Where the last submission stands, with a reviewer's decision when one is due.
 priv fn review_banner(ctx: Ctx, review: Option<ItemReview>, revision: i64) -> kit.html.Html {
     let .Some(r) = review else { return kit.html.none() }
-    if r.status == "changes_requested" { return kit.html"<div class=\"banner warn\"><p><b>${r.reviewed_by ?? ""}</b> asked for changes: ${r.feedback}</p></div>" }
+    if r.status == "changes_requested" { return kit.html"<div class=\"banner warn\"><p><b>${who(ctx, r.reviewed_by ?? "")}</b> asked for changes: ${r.feedback}</p></div>" }
     if r.status != "submitted" { return kit.html.none() }
     let decide = if !ctx.actor.can_publish() { kit.html.none() }
-        else if r.revision != revision { kit.html"<p>It changed after it was submitted, so this submission can no longer be approved.</p>" }
+        else if r.revision != revision { kit.html"<p>It changed after that, so there is nothing to approve any more. Publish it as it is now, or ask for a new submission.</p>" }
         else {
             kit.html"""
                 <label class="field"><span>Feedback</span><textarea name="feedback" rows="2" data-keep></textarea></label>
                 <div class="row"><button name="do" value="approve:${r.submission_id}" class="primary">Approve and publish</button><button name="do" value="reject:${r.submission_id}">Request changes</button></div>
                 """
         }
-    kit.html"<div class=\"banner\"><p><b>${r.submitted_by}</b> asked for a review ${when_html(r.submitted_at)}.</p>$decide</div>"
+    kit.html"<div class=\"banner\"><p><b>${who(ctx, r.submitted_by)}</b> asked for a review ${when_html(r.submitted_at)}.</p>$decide</div>"
 }
 
 fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -123,7 +123,7 @@ fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     }
     if parts.len() > 1 && (parts[0] == "approve" || parts[0] == "reject") {
         decide_item_review(ctx.actor, id, parts[1], parts[0] == "approve", f.get("feedback"))?
-        return redirect("$to?done=${if parts[0] == "approve" { "approved" } else { "rejected" }}")
+        return decided(parts[0] == "approve")
     }
     if act == "unpublish" {
         unpublish_item(ctx.actor, id)?
@@ -159,10 +159,10 @@ fn media_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { 
     for m in shown {
         let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${m.filename}?\">${icon("trash")}Delete</button>")
         cards.push(kit.html"""
-            <li class="media-card"><a class="thumb" href="/media/${m.id}" target="_blank" rel="noopener">${media_thumb(m)}</a>
+            <li class="media-card"><a class="thumb" href="/media/${m.id}" target="_blank" rel="noopener" aria-label="Open ${m.filename}">${media_thumb(m)}</a>
             <details><summary><b>${m.filename}</b><span class="meta">${size_text(m.size)}${kit.html.when(m.alt.len() == 0 && m.content_type != "application/pdf", kit.html", no description")}</span></summary>
             <form method="post" action="/admin/media/${m.id}">${token(ctx)}<label class="field"><span>Description for people who cannot see it</span><textarea name="alt" rows="2">${m.alt}</textarea></label>
-            <label class="field"><span>Folder</span><input name="folder" value="${m.folder}" list="folders"></label><p class="hint">Added by ${m.uploaded_by} ${when_html(m.created_at)}</p>
+            <label class="field"><span>Folder</span><input name="folder" value="${m.folder}" list="folders"></label><p class="hint">Added by ${who(ctx, m.uploaded_by)} ${when_html(m.created_at)}</p>
             <div class="row"><button name="do" value="save">Save</button>$remove</div></form></details></li>
             """)
     }

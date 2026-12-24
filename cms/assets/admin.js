@@ -310,7 +310,10 @@
     const undo = $("[data-undo]", form);
     if (undo) undo.disabled = !saved.undo;
     const live = $(".head .chip.live, .bar .chip.live", form);
-    if (live && !$("[data-edited]", form)) live.after(el("span", { className: "chip edited", textContent: "Unpublished edits" }));
+    if (live && !$("[data-edited]", form)) live.after(form.id === "editor"
+      ? el("a", { className: "chip edited", textContent: "Unpublished edits", href: `${location.pathname}/changes?since=live`, title: "See what is not live yet" })
+      : el("span", { className: "chip edited", textContent: "Unpublished edits" }));
+    if (form.id === "editor") $(".who .path").textContent = form.elements.slug.value;
     live?.nextElementSibling?.setAttribute("data-edited", "");
     const issues = $("[data-issues]", form);
     if (issues) {
