@@ -1,6 +1,6 @@
 # SiteGore's copy of Blood's `pkg/http`
 
-This folder is `pkg/http` from Blood v0.0.19 (commit `2d107f137191b2c89b36998034017627a48fbf34`), without its tests and refusal fixtures, under Blood's MIT license in `LICENSE`. SiteGore's `cms`, `kit` and `site` use it instead of the `.Blood` package.
+This folder is `pkg/http` from Blood v0.0.22 (commit `0d07ddcf89721ce27cff19f8a346029fc0f28937`), without its tests and refusal fixtures, under Blood's MIT license in `LICENSE`. SiteGore's `cms`, `kit` and `site` use it instead of the `.Blood` package.
 
 ## The change
 
@@ -8,10 +8,10 @@ This folder is `pkg/http` from Blood v0.0.19 (commit `2d107f137191b2c89b36998034
 
 Behind Railway's edge, which adds 8 header lines and accepts up to 32 KB of headers, 32 lines left a browser 24 of its own. The admin's autosave failed with 8 extra headers and the sign-in form with 7. 32 KiB matches what the edge itself accepts.
 
-Blood has `Conn.with_limits` and `http.ConnLimits` for exactly this, but in 0.0.19 and 0.0.20 the server never calls them and `ServeOptions` has no field that reaches them. The `package.blood` here declares `schedule`, `tls` and `tls.io` as `.Blood` packages, and has no test dependencies or batches. Nothing else differs: this diff lists only those two files, the removed tests and fixtures, `LICENSE` and this file.
+Blood has `Conn.with_limits` and `http.ConnLimits` for exactly this, but in 0.0.22 the server still never calls them and `ServeOptions` has no field that reaches them. The `package.blood` here declares `schedule`, `tls` and `tls.io` as `.Blood` packages, and has no test dependencies or batches. Nothing else differs: this diff lists only those two files, the removed tests and fixtures, `LICENSE` and this file.
 
 ```sh
-git -C /path/to/blood archive v0.0.19 pkg/http | tar -x -C /tmp
+git -C /path/to/blood archive v0.0.22 pkg/http | tar -x -C /tmp
 diff -r /tmp/pkg/http vendor/http
 ```
 

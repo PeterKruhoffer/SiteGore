@@ -2,7 +2,7 @@
 
 A headless CMS written in [Blood](https://github.com/anomalyco/blood), modelled on [BaddieCore](https://github.com/PeterKruhoffer/baddiecore) and, through it, on Sitecore. Editors build pages from components, see them in the real site while they type, and publish them. Sites read the published content over JSON.
 
-Blood is in early alpha and so is this. SiteGore is pinned to **Blood 0.0.19**; a newer compiler may refuse the code.
+Blood is in early alpha and so is this. SiteGore is pinned to **Blood 0.0.22**; a newer compiler may refuse the code.
 
 | Folder | What it is |
 | --- | --- |
