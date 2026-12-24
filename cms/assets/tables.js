@@ -40,17 +40,33 @@ const sitegoreTables = (() => {
     document.getSelection().collapseToEnd();
     cell.scrollIntoView({ block: "nearest", inline: "nearest" });
   };
+  const select = (table) => {
+    const range = document.createRange();
+    range.selectNode(table);
+    document.getSelection().removeAllRanges();
+    document.getSelection().addRange(range);
+  };
   const insertHtml = (html) => document.execCommand("insertHTML", false, html);
   const changed = (body) => body.dispatchEvent(new Event("input", { bubbles: true }));
+
+  /** Where the caret was before the last change of a table. */
+  let was = [0, 0];
+  /** Undoing a change of a table selects all of it, and the next key would replace it: puts the caret back. */
+  const undone = (body) => {
+    const selection = document.getSelection();
+    if (selection.isCollapsed || cellAt(body)) return;
+    const table = [...body.querySelectorAll("table")].find((t) => selection.containsNode(t, true));
+    const cells = table?.rows[Math.min(was[0], table.rows.length - 1)]?.cells;
+    place(cells?.[Math.min(was[1], cells.length - 1)]);
+  };
 
   /** Puts `rows` of cells in place of `table`, and the caret in the cell at `row` and `column`. */
   const swap = (body, table, rows, row, column) => {
     const at = [...body.querySelectorAll("table")].indexOf(table);
+    const from = cellAt(body);
+    was = [from.parentNode.rowIndex, from.cellIndex];
     const next = box(rows).firstChild;
-    document.getSelection().removeAllRanges();
-    const range = document.createRange();
-    range.selectNode(table);
-    document.getSelection().addRange(range);
+    select(table);
     insertHtml(next.outerHTML);
     // Where the browser did it another way, the table is put in without it.
     if (table.isConnected || body.querySelectorAll("table")[at]?.rows.length !== rows.length) { if (table.isConnected) table.replaceWith(next); changed(body); }
@@ -124,20 +140,19 @@ const sitegoreTables = (() => {
     swap(body, table, rows, row, column);
   };
 
+  /** Puts an empty line in place of `table`. */
   const remove = (body, table) => {
-    const old = table.closest(BOX) ?? table;
-    const next = old.nextElementSibling ?? old.parentNode.appendChild(line());
-    const range = document.createRange();
-    range.selectNode(old);
-    document.getSelection().removeAllRanges();
-    document.getSelection().addRange(range);
-    document.execCommand("delete");
-    if (old.contains(table) && table.isConnected) { old.remove(); document.getSelection().collapse(next, 0); changed(body); }
+    was = [0, 0];
+    select(table);
+    insertHtml(line().outerHTML);
+    if (table.isConnected) { table.replaceWith(line()); changed(body); }
   };
 
   /** Puts a new table of three by three, with a header row, where the caret is or else at the end. */
   const insert = (body) => {
+    const placed = body.contains(document.getSelection()?.anchorNode);
     body.focus();
+    if (!placed) document.getSelection().collapse(body.appendChild(line()), 0);
     clearLine(body);
     const before = new Set(body.querySelectorAll(BOX));
     insertHtml(box([0, 1, 2].map((r) => [0, 1, 2].map(() => el(r ? "td" : "th", line())))).outerHTML);
@@ -188,11 +203,7 @@ const sitegoreTables = (() => {
     const { anchorNode, anchorOffset, focusNode, focusOffset } = document.getSelection();
     for (const b of boxes) {
       const table = [...b.children].find((node) => node.tagName === "TABLE" && node.rows.length);
-      const rest = [...b.childNodes].filter((node) => node !== table);
-      // Deleting around a table can pull the text beside it into its box.
-      if (rest.some((node) => node.textContent.trim())) b.after(...rest.map((node) => (node.nodeType === 1 && node.tagName !== "BR" ? node : el("p", node))));
-      else rest.forEach((node) => node.remove());
-      if (!table) { if (!b.nextElementSibling && !b.previousElementSibling) b.after(line()); b.remove(); continue; }
+      if (!table) continue; // what is left where one was deleted
       b.removeAttribute("tabindex");
       const width = Math.max(...[...table.rows].map((row) => row.cells.length));
       for (const row of table.rows) while (row.cells.length < width) row.append(el("td"));
@@ -219,5 +230,5 @@ const sitegoreTables = (() => {
     }
   };
 
-  return { MOST_COLUMNS, box, cellAt, tools, act, insert, isTable, paste, step, repair, release };
+  return { MOST_COLUMNS, box, cellAt, tools, act, insert, isTable, paste, step, undone, repair, release };
 })();

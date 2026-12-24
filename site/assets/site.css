@@ -144,6 +144,13 @@ p { margin: 0 0 1em; text-wrap: pretty; }
 .prose ul, .prose ol, .prose h2, .prose h3, .prose blockquote { clear: left; }
 .prose li p { margin: 0; }
 .prose blockquote { margin: 1.4em 0; padding-left: 1.2em; border-left: 3px solid var(--arterial); font-family: var(--display); font-style: italic; font-size: 1.3rem; }
+/* A table is as wide as its column. A wider one scrolls in its box, with a shade at the edge where more is hidden. */
+[data-site-table] { margin: 1.6em 0; clear: left; background: linear-gradient(to right, var(--paper) 30%, transparent) left / 40px 100% local no-repeat, linear-gradient(to left, var(--paper) 30%, transparent) right / 40px 100% local no-repeat, linear-gradient(to right, #1d141433, transparent) left / 14px 100% scroll no-repeat, linear-gradient(to left, #1d141433, transparent) right / 14px 100% scroll no-repeat; }
+[data-site-table] table { width: 100%; border-collapse: collapse; font-size: 0.95em; line-height: 1.45; }
+[data-site-table] :is(th, td) { min-width: 6.5em; padding: 0.7em 1em 0.7em 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+[data-site-table] th { font-weight: 650; }
+[data-site-table] th[scope="col"] { border-bottom: 2px solid var(--arterial); vertical-align: bottom; }
+[data-site-table] :is(th, td) :is(p, ul, ol):last-child { margin-bottom: 0; }
 .prose a { color: var(--claret); text-decoration-color: rgba(179, 18, 31, 0.4); }
 /* A link to a PDF in the library says so: it downloads rather than opening a page. */
 .prose a[href*="/media/"][href$=".pdf"]::after { content: "PDF"; display: inline-block; margin-left: 0.4em; padding: 0.15em 0.4em 0.1em; border: 1px solid currentColor; border-radius: 3px; font: 650 0.62em/1 var(--text); letter-spacing: 0.08em; vertical-align: 0.2em; text-decoration: none; }
@@ -157,6 +164,7 @@ p { margin: 0 0 1em; text-wrap: pretty; }
 .callout__inner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 28px 48px; padding-block: clamp(44px, 6vw, 72px) clamp(36px, 5vw, 60px); }
 .callout__text { max-width: 40em; }
 .callout h2 { color: var(--paper); margin-bottom: 0.35em; }
+.callout [data-site-table] { background: none; --line: rgba(244, 237, 225, 0.3); --arterial: currentColor; }
 .prose--light, .prose--light a { color: rgba(244, 237, 225, 0.86); }
 .prose--light p:last-child { margin-bottom: 0; }
 .prose--light em { font-family: var(--display); font-size: 1.08em; }

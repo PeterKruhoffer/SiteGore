@@ -16,9 +16,9 @@
 //
 // Messages are {sitegore: true, type, …}, and go only to and from the CMS this script came from:
 //   to the CMS    ready | scrolled {y} | select {component, field, inPage} | editing {on}
-//                 edit {component, field, value} | paste {html, text, component, field, room} | act {action, component}
+//                 edit {component, field, value} | paste {html, text, component, field, room, inCell} | act {action, component}
 //                 act {action: "media", component, field} | act {action: "item", item}
-//                 act {action: "move", component, region, before}
+//                 act {action: "move", component, region, before} | wide, when pasted cells make a table too wide
 //   from the CMS  model {fields, parts, regions, formats, icons, limits} | highlight {component, scroll} | scroll {y} | insert {html}
 (() => {
   const cms = new URL(document.currentScript.src).origin;
@@ -42,6 +42,8 @@
   let active = "";
   /** The text being typed: {element, id, field, kind}. */
   let editing = null;
+  /** Whether the text's toolbar shows the tools of the table the caret is in. */
+  let onTable = false;
 
   const style = document.createElement("style");
   style.textContent = `
@@ -356,6 +358,17 @@
     textBar.hidden = !editing || (editing.kind !== "rich" && !limitOf(editing));
     if (textBar.hidden) return;
     if (editing.kind !== "rich") { textBar.replaceChildren(...countOf()); return place(); }
+    const { element } = editing;
+    const offeredTools = sitegoreTables.tools(element);
+    if (onTable && offeredTools) {
+      textBar.replaceChildren(button("Back to the formats", "‹", () => { onTable = false; showTextBar(); }), ...offeredTools.map(({ action, label, pressed, disabled }) => {
+        const tool = button(label, label, () => { sitegoreTables.act(element, action); showTextBar(); });
+        if (pressed !== undefined) tool.setAttribute("aria-pressed", String(pressed));
+        tool.disabled = disabled;
+        return tool;
+      }));
+      return place();
+    }
     const command = (name, value) => () => document.execCommand(name, false, value);
     const tools = [["bold", "B", "Bold"], ["italic", "I", "Italic"], ["underline", "U", "Underline"],
       ["insertUnorderedList", "•", "Bulleted list"], ["insertOrderedList", "1.", "Numbered list"]].map(([name, text, label]) => {
@@ -363,11 +376,13 @@
       tool.setAttribute("aria-pressed", String(document.queryCommandState(name)));
       return tool;
     });
-    tools.push(button("Heading", "H", () => { document.execCommand("formatBlock", false, document.queryCommandValue("formatBlock") === "h2" ? "p" : "h2"); showTextBar(); }));
+    // A cell of a table holds no headings.
+    if (!offeredTools) tools.push(button("Heading", "H", () => { document.execCommand("formatBlock", false, document.queryCommandValue("formatBlock") === "h2" ? "p" : "h2"); showTextBar(); }));
     tools.push(button("Link", "Link", showLinkInput));
+    tools.push(button("Table", "Table", () => { if (!sitegoreTables.cellAt(element)) sitegoreTables.insert(element); onTable = true; showTextBar(); }));
     const own = `${editing.id} ${editing.field}`;
     const allowed = formats[own]?.split(" ");
-    const NEEDS = { Bold: "bold", Italic: "italic", Underline: "underline", "Bulleted list": "bullet_list", "Numbered list": "ordered_list", Heading: "heading", Link: "link" };
+    const NEEDS = { Bold: "bold", Italic: "italic", Underline: "underline", "Bulleted list": "bullet_list", "Numbered list": "ordered_list", Heading: "heading", Link: "link", Table: "table" };
     textBar.replaceChildren(...tools.filter((t) => !allowed || allowed.includes(NEEDS[t.title])), ...(icons[own]?.length ? [button("Icon", "Icon", () => showIcons(icons[own]))] : []), ...countOf());
     place();
   };
@@ -420,7 +435,13 @@
     }
     element.contentEditable = kind === "rich" ? "true" : "plaintext-only";
     const typing = { element, id, field: element.dataset.sgField, kind };
-    typing.onInput = () => {
+    if (kind === "rich") sitegoreTables.repair(element);
+    onTable = false;
+    typing.onInput = (event) => {
+      if (kind === "rich") {
+        if (event.inputType?.startsWith("history")) sitegoreTables.undone(element);
+        sitegoreTables.repair(element);
+      }
       send({ type: "edit", component: id, field: typing.field, value: read(typing) });
       if (limitOf(typing)) showTextBar();
     };
@@ -436,10 +457,11 @@
 
   const stopText = () => {
     if (!editing) return;
-    const { element, onInput } = editing;
+    const { element, onInput, kind } = editing;
     editing = null;
     element.removeEventListener("input", onInput);
     element.removeAttribute("contenteditable");
+    if (kind === "rich") sitegoreTables.release(element);
     showTextBar();
     showComponentBar();
     send({ type: "editing", on: false });
@@ -479,6 +501,7 @@
     if (event.composedPath().includes(host)) return;
     if (editing) {
       // Space in a summary would open or close its details instead of typing.
+      if (event.key === "Tab" && editing.kind === "rich" && !event.ctrlKey && !event.altKey && !event.metaKey && sitegoreTables.step(editing.element, event.shiftKey)) event.preventDefault();
       if (event.key === " " && editing.element.closest("summary")) { event.preventDefault(); document.execCommand("insertText", false, " "); }
       if (event.key === "Escape" || (event.key === "Enter" && editing.kind === "text")) {
         event.preventDefault();
@@ -515,7 +538,7 @@
     const text = event.clipboardData.getData("text/plain");
     const room = roomFor(getSelection().getRangeAt(0));
     if (editing.kind !== "rich") return document.execCommand("insertText", false, (editing.kind === "text" ? text.replace(/\s*\n\s*/g, " ") : text).slice(0, Math.max(0, room)));
-    send({ type: "paste", html: event.clipboardData.getData("text/html"), text, component: editing.id, field: editing.field, room });
+    send({ type: "paste", html: event.clipboardData.getData("text/html"), text, component: editing.id, field: editing.field, room, inCell: !!sitegoreTables.cellAt(editing.element) });
   }, true);
   document.addEventListener("drop", (event) => { if (editing) event.preventDefault(); }, true);
   document.addEventListener("selectionchange", () => { if (editing?.kind === "rich" && !shadow.activeElement) showTextBar(); });
@@ -537,7 +560,7 @@
       // As in the form: pasted blocks take the place of an empty heading.
       const at = document.getSelection().anchorNode, heading = (at?.nodeType === 1 ? at : at?.parentElement)?.closest("h1, h2, h3, h4, h5, h6");
       if (/^<(p|h\d|ul|ol|blockquote)>/.test(data.html) && heading && !heading.textContent.trim()) document.execCommand("formatBlock", false, "p");
-      document.execCommand("insertHTML", false, data.html);
+      if (!sitegoreTables.paste(editing.element, data.html)) send({ type: "wide" });
     }
   });
   addEventListener("resize", place);

@@ -224,7 +224,10 @@
     if (target.matches("[data-title-input]")) $("[data-title]").textContent = target.value;
     if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
     if (target.matches("[data-filter]")) filter(target);
-    if (target.matches(".rich-body")) writeRich(target);
+    if (target.matches(".rich-body")) {
+      if (event.inputType?.startsWith("history")) sitegoreTables.undone(target);
+      writeRich(target);
+    }
     if (target.matches("[data-icon-src]")) showIcon(target);
     if (target.matches("[data-limit]")) showCount(target);
     const card = target.closest("[data-component]");
@@ -292,6 +295,7 @@
       const html = cleanPasted(event.data.html, event.data.text, rulesOf($(".rich-body", fieldBox(event.data.component, event.data.field))), event.data.inCell);
       if (hasRoom(html, event.data.room)) tell(now, { type: "insert", html });
     }
+    if (type === "wide") tooWide();
     if (type === "act") actFromPage(event.data);
   });
 
@@ -695,11 +699,11 @@
     // The browser would put pasted blocks inside an empty heading instead of in its place.
     const at = document.getSelection().anchorNode, heading = (at?.nodeType === 1 ? at : at?.parentElement)?.closest(HEADINGS);
     if (/^<(p|h\d|ul|ol|blockquote)>/.test(clean) && heading && !heading.textContent.trim()) document.execCommand("formatBlock", false, "p");
-    pasteInto(body, clean);
+    if (!sitegoreTables.paste(body, clean)) return tooWide();
     writeRich(body);
     touched(body);
   });
-  const pasteInto = (body, html) => { if (!sitegoreTables.paste(body, html)) toast(`A table has at most ${sitegoreTables.MOST_COLUMNS} columns.`, true); };
+  const tooWide = () => toast(`A table has at most ${sitegoreTables.MOST_COLUMNS} columns.`, true);
 
   // Tab goes from cell to cell, and out of the text after the last.
   document.addEventListener("keydown", (event) => {
