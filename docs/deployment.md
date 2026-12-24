@@ -78,6 +78,8 @@ On start the CMS logs where it keeps files and tries the store: it writes and de
 
 The CMS signs in with the account key only. Managed identities and SAS tokens, which BaddieCore also takes, do not work, so the account must allow storage account key access.
 
+This has been tested against Azurite, Microsoft's emulator, but not yet with a real storage account. Upload one file and open it before you rely on it.
+
 **An S3-compatible bucket.**
 
 | Setting | What it is |
