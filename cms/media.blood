@@ -177,11 +177,13 @@ pub fn forget_file(id: str) needs { sql.Db, Files } fails { sql.Error, Fault } {
 /// request on one thread, so a 10 MB file read in 160 queries, or a save that waited for another one,
 /// held up everyone reading. Signing in runs here too: checking a password is slow on purpose, and a
 /// provider takes its time.
-pub layer SlowRequests(pool: sql.pg.Pool, store: Option<Store>): http.WorkerHandler
+pub layer SlowRequests(pool: sql.pg.Pool, store: Option<Store>, watch: Watch): http.WorkerHandler
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, http.Client }
 {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let pattern: str = (req.route_pattern() ?? "").to_owned()
+        let at = watch.start(CHANGE_SECONDS)
+        defer watch.end(at)
         let res = try {
             provide { sql.pg.Pooled(pool) } {
                 match store {

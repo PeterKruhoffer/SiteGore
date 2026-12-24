@@ -1,0 +1,66 @@
+/// Notices work that never ends. The database driver waits for an answer without a limit, so when a
+/// database host vanishes without closing its connections, every thread that asked it something
+/// hangs for good. A worker with such work stops, and the supervisor starts it again with new connections.
+namespace sitegore
+
+/// What a worker is doing, by a number of its own, and until when that may take.
+priv struct Running { next: u64, until: Map<u64, u64> }
+
+/// The threads of a worker share one.
+pub struct Watch { priv running: std.sync.Mutex<Running> }
+
+/// Reading takes milliseconds.
+pub const READ_SECONDS: u64 = 60
+/// A large import, or a media store that is slow.
+pub const CHANGE_SECONDS: u64 = 5 * 60
+/// Webhooks, email and moving files, a round at a time.
+pub const ROUND_SECONDS: u64 = 15 * 60
+
+pub fn Watch.new() -> Watch {
+    Watch { running: std.sync.Mutex.new<Running>(Running { next: 0, until: Map.new<u64, u64>() }) }
+}
+
+pub fn Watch.close(move w: Watch) {
+    let Watch { running } = move w
+    let _ = std.sync.Mutex.into_inner<Running>(move running)
+}
+
+/// Notes work that ends within `seconds`; give the number to [[Watch.end]].
+pub fn Watch.start(w: Watch, seconds: u64) -> u64 needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    w.running.with({ mut r =>
+        r.next += 1
+        r.until.insert(r.next, until)
+        r.next
+    })
+}
+
+pub fn Watch.end(w: Watch, id: u64) { w.running.with({ mut r => { let _ = r.until.remove(id) } }) }
+
+/// Whether something has run longer than it may.
+pub fn Watch.is_stuck(w: Watch) -> bool needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    w.running.with({ mut r => r.until.values().any({ until => until < t }) })
+}
+
+/// Ends this process when something is stuck. Runs beside everything else until cancelled.
+fn watch_over(watch: Watch) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while true {
+        std.tasks.sleep(std.time.seconds(5)) catch { std.tasks.Cancelled => return }
+        if watch.is_stuck() {
+            std.sys.Stdio.eprintln("error: a request or background job never ended, most likely because the database or a store stopped answering. This worker stops to start afresh")
+            assert !watch.is_stuck()
+        }
+    }
+}
+
+/// Notes each request the app answers.
+pub layer WatchedApp(watch: Watch): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let at = watch.start(READ_SECONDS)
+        defer watch.end(at)
+        http.App.handle(mut req)
+    }
+}
