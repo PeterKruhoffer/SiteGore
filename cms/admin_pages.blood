@@ -15,60 +15,121 @@ fn state_chips(p: PageRow) -> kit.html.Html {
     kit.html"$out"
 }
 
-priv fn depth_of(slug: str) -> u64 {
-    if slug == "/" { return 0 }
-    std.text.split(slug, "/").len() - 1
+/// Where a page stands in the tree. `above` is the row of the nearest page above it, itself for a
+/// page with none.
+priv struct Place { depth: u64, above: u64, below: u64 }
+
+/// The place of each of `pages`, which come in path order, language by language.
+priv fn places(pages: Vec<PageRow>) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let chain: Vec<u64> = []
+    for i in 0..pages.len() {
+        while chain.len() > 0 {
+            let last = pages[chain[chain.len() - 1]]
+            if last.language == pages[i].language && last.slug != pages[i].slug && is_within(pages[i].slug, last.slug) { break }
+            chain.truncate(chain.len() - 1)
+        }
+        for above in chain { out[above].below += 1 }
+        out.push(Place { depth: chain.len(), above: if chain.len() > 0 { chain[chain.len() - 1] } else { i }, below: 0 })
+        chain.push(i)
+    }
+    out
 }
 
-fn pages_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+/// The page tree. With more pages than [[LIST_ROWS]], the pages below a page show once it is opened:
+/// `open` in the query names those, and `at` a page to have in view.
+fn pages_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let pages = list_pages(ctx.actor)?
-    let names = known()?
-    // Each language has a tree of its own, below its own pages.
     let many = ctx.languages.len() > 1
+    // Each language has a tree of its own, below its own pages.
     if many { pages = by_language(ctx, pages) }
+    let l = list_query(query)
+    let names = known()?
     let rows: Vec<kit.html.Html> = []
-    for i in 0..pages.len() {
-        let p = pages[i].clone()
-        if many && (i == 0 || pages[i - 1].language != p.language) { rows.push(kit.html"<li class=\"group-name\">${language_name(ctx, p.language)}</li>") }
-        let depth: u64 = if many { [o.id.clone() for o in pages if o.language == p.language && o.slug != p.slug && is_within(p.slug, o.slug)].len() } else { depth_of(p.slug) }
-        let template = match names.template(p.template_id) { .Some(t) => t.name, .None => "Missing template" }
-        rows.push(kit.html"""
-            <li class="page-row" data-find="${p.title} ${p.slug}" style="--depth:$depth"><a href="/admin/pages/${p.id}"><b>${p.title}</b><span class="path">${p.slug}</span></a>
-            <span class="chips">${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${p.updated_by}</span>
-            <a class="icon" href="/admin/pages/new?below=${p.slug}" title="Add a page below ${p.slug}" aria-label="Add a page below ${p.slug}">${icon("plus")}</a></li>
-            """)
+    let end = kit.html.none()
+    if l.q.len() > 0 {
+        let found = [p.clone() for p in pages if l.finds("${p.title} ${p.slug}")]
+        let total = found.len()
+        let shown = l.cut(move found)
+        for p in shown { rows.push(page_line(ctx, p, names, 0, 0, kit.html.none())) }
+        end = list_end(l, "/admin", shown.len(), total)
+    } else {
+        let tree = places(pages)
+        let folds = pages.len() > LIST_ROWS
+        let open = std.text.split(std.url.query_param(query, "open") ?? "", ",")
+        let at = std.url.query_param(query, "at") ?? ""
+        let is_open: Vec<bool> = []
+        for i in 0..pages.len() { is_open.push(!folds || open.contains(pages[i].id)) }
+        // A tree with a single top, such as a start page, starts one level open.
+        let tops = [i for i in 0..pages.len() if tree[i].above == i]
+        for i in tops {
+            if [t for t in tops if pages[t].language == pages[i].language].len() == 1 && !open.contains("-${pages[i].id}") { is_open[i] = true }
+        }
+        let all = l.all
+        if pages.find_index({ p => p.id == at }) is .Some(start) {
+            let i = start
+            while tree[i].above != i {
+                i = tree[i].above
+                is_open[i] = true
+            }
+            all = true
+        }
+        let shows: Vec<bool> = []
+        let listed: Vec<u64> = [0 for _ in 0..pages.len() + 1]
+        for i in 0..pages.len() {
+            let p = pages[i].clone()
+            if many && (i == 0 || pages[i - 1].language != p.language) { rows.push(kit.html"<li class=\"group-name\">${language_name(ctx, p.language)}</li>") }
+            let above = tree[i].above
+            if above != i && !(shows[above] && is_open[above]) { shows.push(false); continue }
+            let family = if above == i { pages.len() } else { above }
+            listed[family] += 1
+            shows.push(all || !folds || listed[family] <= LIST_ROWS)
+            if !shows[i] {
+                if listed[family] == LIST_ROWS + 1 {
+                    rows.push(kit.html"<li class=\"more\" style=\"--depth:${tree[i].depth}\">The first $LIST_ROWS. <a href=\"/admin?open=${std.text.join(open, ",")}&amp;all=1\" data-live>Show all</a></li>")
+                }
+                continue
+            }
+            let fold = kit.html.when(folds && tree[i].below > 0, fold_link(p, is_open[i], open))
+            rows.push(page_line(ctx, p, names, tree[i].depth, if folds { tree[i].below } else { 0 }, fold))
+        }
+        if folds { end = kit.html"<p class=\"more\">${pages.len()} pages in all.</p>" }
     }
     let empty = kit.html.when(pages.len() == 0, kit.html"<p class=\"empty\">You have no pages yet. An administrator decides which paths you can edit.</p>")
     screen(ctx, "Pages", "/admin", false, kit.html"""
-        <header class="head"><h1>Pages</h1><input type="search" placeholder="Find a page" aria-label="Find a page" data-filter=".page-row">${kit.html.when(ctx.actor.is_admin(), kit.html"<a class=\"button quiet\" href=\"/admin/trash\">Deleted</a>")}<a class="button primary" href="/admin/pages/new">New page</a></header>
-        <ul class="pages">$rows</ul>$empty
+        <header class="head"><h1>Pages</h1>${list_form(l, "/admin", "Find a page")}${kit.html.when(ctx.actor.is_admin(), kit.html"<a class=\"button quiet\" href=\"/admin/trash\">Deleted</a>")}<a class="button primary" href="/admin/pages/new">New page</a></header>
+        <div data-list><ul class="pages">$rows</ul>$end$empty</div>
         """)
+}
+
+priv fn page_line(ctx: Ctx, p: PageRow, names: Known, depth: u64, below: u64, fold: kit.html.Html) -> kit.html.Html {
+    let template = match names.template(p.template_id) { .Some(t) => t.name, .None => "Missing template" }
+    let count = kit.html.when(below > 0, kit.html"<small> ${if below == 1 { "1 page" } else { "$below pages" }} below</small>")
+    kit.html"""
+        <li class="page-row" id="p-${p.id}" style="--depth:$depth">$fold<a class="page-name" href="/admin/pages/${p.id}"><b>${p.title}</b><span><span class="path">${p.slug}</span>$count</span></a>
+        <span class="chips">${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${p.updated_by}</span>
+        <a class="icon" href="/admin/pages/new?below=${p.slug}" title="Add a page below ${p.slug}" aria-label="Add a page below ${p.slug}">${icon("plus")}</a></li>
+        """
+}
+
+/// Shows or hides the pages below `p`. A lone top page starts open, so closing it is noted as `-<id>`.
+priv fn fold_link(p: PageRow, is_open: bool, open: Vec<str>) -> kit.html.Html {
+    let next = [id.clone() for id in open if id.len() > 0 && id != p.id && id != "-${p.id}"]
+    next.push(if is_open { "-${p.id}" } else { p.id.clone() })
+    kit.html"<a class=\"fold\" id=\"fold-${p.id}\" href=\"/admin?open=${std.text.join(next, ",")}\" data-live aria-expanded=\"${if is_open { "true" } else { "false" }}\" aria-label=\"Pages below ${p.title}\">${icon("right")}</a>"
 }
 
 fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    let pages = list_pages(ctx.actor)?
-    // A new page most likely resembles the page beside it that was edited last, or else the one above it.
-    let usual = Map.new<str, PageRow>()
-    for p in pages {
-        if p.slug == "/" { continue }
-        let above = parent_path(p.slug)
-        let newer = match usual.get_view(above) { .Some(other) => p.updated_at > other.updated_at, .None => true }
-        if newer { usual.insert(above, p.clone()) }
-    }
+    let places = places_to_pick(ctx)?
     let chosen = if k.templates.len() > 0 { k.templates[0].id.clone() } else { "" }
-    let parents: Vec<kit.html.Html> = []
-    for p in pages {
-        let template = match usual.get_view(p.slug) { .Some(beside) => beside.template_id.clone(), .None => p.template_id.clone() }
-        if p.slug == below || (below.len() == 0 && parents.len() == 0) { chosen = template.clone() }
-        parents.push(kit.html"<option value=\"${p.slug}\" data-template=\"$template\"${flag("selected", p.slug == below)}>${p.slug} ${p.title}</option>")
-    }
-    for path in ctx.actor.paths { parents.push(option(path, path, path == below)) }
+    let at = if places.any({ p => p.value == below }) || places.len() == 0 { below.clone() } else { places[0].value.clone() }
+    if places.find({ p => p.value == at }) is .Some(place) { if place.template.len() > 0 { chosen = place.template } }
     let templates = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", t.id == chosen)}><b>${t.name}</b><span>${t.description}</span>${starts_with(t, k)}</label>" for t in k.templates]
     screen(ctx, "New page", "/admin", false, kit.html"""
         <form class="narrow" method="post" action="/admin/pages/new">${token(ctx)}<h1>New page</h1>
         <label class="field"><span>Title</span><input name="title" required autofocus data-slug-source></label>
-        <div class="two"><label class="field"><span>Below</span><select name="parent" data-slug-parent>$parents</select></label>
+        <div class="two">${select_or_find("parent", kit.html"Below", places, at, "", "kind=place", kit.html.none(), kit.html" data-slug-parent")}
         <label class="field"><span>Last part of the address</span><input name="segment" data-slug placeholder="from the title"></label></div>
         <fieldset class="picks"><legend>Template</legend>$templates</fieldset>
         <div class="row"><button class="primary">Create page</button><a class="button quiet" href="/admin">Cancel</a></div></form>
@@ -530,7 +591,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
     screen(ctx, page.title, "/admin", true, kit.html"""
         <form id="editor" class="editor" method="post" action="/admin/pages/$id" data-autosave data-page="$id" data-saved-by="${saved_by(ctx, "pages", id)?}">${token(ctx)}
         <button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${page.revision}">
-        <header class="bar"><a class="back" href="/admin" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
+        <header class="bar"><a class="back" href="/admin?at=$id#p-$id" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
         <span class="save-state" data-save-state>Saved</span>
         <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}Undo</button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
         <div class="cols"><section class="panel">${version_bar(ctx, page)?}${outdated_banner(ctx, page)?}${banners(ctx, page, schedule, review, live)?}
@@ -540,7 +601,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         <div data-pane="search" id="pane-search" role="tabpanel" aria-labelledby="tab-search" hidden>${search_pane(page, ch)}</div></section>
         <section class="canvas" id="canvas" aria-label="Preview">$canvas</section></div>
         ${publish_dialog(page, problems, publisher, main_action)}
-        ${paths_list(ch)}</form>
+        ${paths_list(ch.pages)}</form>
         """)
 }
 
@@ -548,11 +609,6 @@ fn site_url(slug: str) -> str needs { sql.Db } fails { sql.Error } {
     let base = setting("preview_url")?
     let u = std.url.parse(base) catch { std.Malformed { .. } => return "" }
     "${u.origin()}$slug"
-}
-
-fn paths_list(ch: Choices) -> kit.html.Html {
-    let paths = [kit.html"<option value=\"${p.slug}\">${p.title}</option>" for p in ch.pages]
-    kit.html"<datalist id=\"site-paths\">$paths</datalist>"
 }
 
 priv fn details_pane(page: Page, template: Template, ch: Choices, earlier: Vec<str>) -> kit.html.Html {
@@ -646,6 +702,6 @@ priv fn publish_dialog(page: Page, problems: Vec<Problem>, publisher: bool, acti
         <fieldset class="picks"><legend>When</legend><label class="pick"><input type="radio" name="when" value="now" checked><b>${if publisher { "Now" } else { "As soon as it is approved" }}</b></label>
         <label class="pick"><input type="radio" name="when" value="later"><b>Later</b><input type="datetime-local" data-time="publish_at" aria-label="Goes live at"><input type="hidden" name="publish_at"></label></fieldset>
         <label class="check"><input type="checkbox" name="ends" value="true"><span>Take it offline by itself</span><input type="datetime-local" data-time="unpublish_at" aria-label="Goes offline at"><input type="hidden" name="unpublish_at"></label>
-        <div class="row"><button name="do" value="$act" class="primary" data-publish${flag("disabled", problems.len() > 0)}>$action</button><button type="button" class="quiet" data-close>Cancel</button></div></dialog>
+        <div class="row"><button name="do" value="$act" class="primary" autofocus data-publish${flag("disabled", problems.len() > 0)}>$action</button><button type="button" class="quiet" data-close>Cancel</button></div></dialog>
         """
 }

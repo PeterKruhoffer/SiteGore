@@ -75,12 +75,10 @@ fn translate_screen(ctx: Ctx, id: str, code: str) -> http.Response needs { sql.D
         kit.html"<label class=\"field\"><span>Address</span><input name=\"slug\" placeholder=\"$path\"><small>Leave it empty to make one from the title.</small></label>"
     }
     // Pages that could be this version already: those with no other versions.
-    let rows = page_rows()?
-    let free = [option(r.id, "${r.title} (${r.slug})", false) for r in rows
-        if ctx.actor.can_edit(r.slug) && r.translation_group != source.group() && !rows.any({ o => o.id != r.id && o.translation_group == r.translation_group })]
+    let free = [r.clone() for r in pages_alone(ctx)? if r.value != id]
     let existing = kit.html.when(free.len() > 0, kit.html"""
         <details class="narrow box existing"><summary>The $name page already exists</summary><form method="post" action="/admin/pages/$id/translate">${token(ctx)}<input type="hidden" name="language" value="$code">
-        <label class="field"><span>The page in $name</span><select name="page" required><option value="">Choose a page</option>$free</select><small>It keeps its content and address. Publish it afterwards to link the two on the site.</small></label>
+        ${select_or_find("page", kit.html"The page in $name", free, "", "Choose a page", "kind=alone", kit.html"<small>It keeps its content and address. Publish it afterwards to link the two on the site.</small>", kit.html" required")}
         <button>Link the pages</button></form></details>
         """)
     screen(ctx, "Translate ${source.title}", "/admin/translations", false, kit.html"""
@@ -91,75 +89,85 @@ fn translate_screen(ctx: Ctx, id: str, code: str) -> http.Response needs { sql.D
         """)
 }
 
-/// Every page and shared item by language, or with `show` only those that miss a translation or
-/// have an outdated one.
-fn translations_screen(ctx: Ctx, show: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+/// Every page and shared item by language, or with `show` in the query only those that miss a
+/// translation or have an outdated one.
+fn translations_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let all = ctx.languages
     if all.len() < 2 { fail .Missing }
+    let show = std.url.query_param(query, "show") ?? ""
+    let l = list_query(query)
     let rows = page_rows()?
     let old = outdated_translations()?
+    // The versions of each page, by the group they share, in the order of the first one's path.
+    let groups: Vec<Vec<u64>> = []
+    let place = Map.new<str, u64>()
+    for i in 0..rows.len() {
+        if place.get_cloned(rows[i].translation_group) is .Some(at) { groups[at].push(i); continue }
+        place.insert(rows[i].translation_group.clone(), groups.len())
+        groups.push([i])
+    }
     let missing: u64 = 0
     let outdated: u64 = 0
+    let found: u64 = 0
     let lines: Vec<kit.html.Html> = []
-    let seen: Set<str> = Set.new<str>()
-    for first in rows {
-        if !seen.insert(first.translation_group.clone()) { continue }
-        let versions = [r.clone() for r in rows if r.translation_group == first.translation_group]
+    for group in groups {
         // What a member can translate from: a page they may edit, or one that is live.
-        let sources = [r.clone() for r in versions if ctx.actor.can_edit(r.slug) || r.live_slug is .Some(_)]
+        let sources = [i for i in group if ctx.actor.can_edit(rows[i].slug) || rows[i].live_slug is .Some(_)]
         if sources.len() == 0 { continue }
-        let source = sources.find({ r => r.id == first.translation_group }) ?? sources[0].clone()
+        let source = rows[sources.find({ i => rows[i].id == rows[i].translation_group }) ?? sources[0]].id.clone()
+        let misses = !all.all({ x => group.any({ i => language_code(all, rows[i].language) == x.code }) })
+        let stale = group.any({ i => old.contains(rows[i].id) })
+        if misses { missing += 1 }
+        if stale { outdated += 1 }
+        if (show == "missing" && !misses) || (show == "outdated" && !stale) || !l.finds(std.text.join(["${rows[i].title} ${rows[i].slug}" for i in group], " ")) { continue }
+        found += 1
+        if !l.all && lines.len() >= LIST_ROWS { continue }
         let cells: Vec<kit.html.Html> = []
-        let misses = false
-        let stale = false
-        for l in all {
-            let .Some(r) = versions.find({ r => language_code(all, r.language) == l.code }) else {
-                misses = true
-                cells.push(kit.html"<td><a class=\"button\" href=\"/admin/pages/${source.id}/translate?language=${l.code}\">${icon("plus")}Translate</a></td>")
+        for x in all {
+            let .Some(i) = group.find({ i => language_code(all, rows[i].language) == x.code }) else {
+                cells.push(kit.html"<td><a class=\"button\" href=\"/admin/pages/$source/translate?language=${x.code}\" aria-label=\"Translate ${rows[group[0]].title} into ${x.name}\">${icon("plus")}Translate</a></td>")
                 continue
             }
+            let r = rows[i].clone()
             let late = old.contains(r.id)
-            if late { stale = true }
             let label = kit.html"<b>${r.title}</b><span class=\"path\">${r.slug}</span>"
             let link = if ctx.actor.can_edit(r.slug) { kit.html"<a href=\"/admin/pages/${r.id}\">$label</a>" } else { kit.html"<div class=\"line-text\">$label</div>" }
             cells.push(kit.html"<td>$link<span class=\"chips\">${kit.html.when(late, kit.html"<span class=\"chip edited\">Outdated</span>")}${state_chips(r)}</span></td>")
         }
-        if misses { missing += 1 }
-        if stale { outdated += 1 }
-        if (show == "missing" && !misses) || (show == "outdated" && !stale) { continue }
-        lines.push(kit.html"<tr data-find=\"${std.text.join([r.title.clone() for r in versions], " ")}\">$cells</tr>")
+        lines.push(kit.html"<tr>$cells</tr>")
     }
     let k = known()?
     for row in sql"SELECT doc FROM items ORDER BY lower(name), id".query_as<DocRow>()? {
         let item = from_doc<Item>(row.doc)?
         let .Some(def) = k.item_type(item.type_id) else { continue }
         let digest = item_digest(item, def)
-        let cells: Vec<kit.html.Html> = [kit.html"<td><a href=\"/admin/items/${item.id}\"><b>${item.name}</b><span class=\"path\">Shared content, ${def.name}</span></a></td>"]
-        let misses = false
-        let stale = false
-        for l in all.slice(1, all.len()) {
-            let to = "/admin/items/${item.id}#t-${l.code}"
-            let .Some(t) = (item.translations ?? []).find({ t => t.language == l.code }) else {
-                misses = true
-                cells.push(kit.html"<td><a class=\"button\" href=\"$to\">${icon("plus")}Translate</a></td>")
-                continue
-            }
-            let late = t.source != digest
-            if late { stale = true }
-            cells.push(kit.html"<td><a href=\"$to\"><b>${if t.name.len() > 0 { t.name } else { item.name }}</b></a>${kit.html.when(late, kit.html"<span class=\"chips\"><span class=\"chip edited\">Outdated</span></span>")}</td>")
-        }
+        let others = all.slice(1, all.len())
+        let done = item.translations ?? []
+        let misses = !others.all({ x => done.any({ t => t.language == x.code }) })
+        let stale = done.any({ t => t.source != digest && others.any({ x => x.code == t.language }) })
         if misses { missing += 1 }
         if stale { outdated += 1 }
-        if (show == "missing" && !misses) || (show == "outdated" && !stale) { continue }
-        lines.push(kit.html"<tr data-find=\"${item.name}\">$cells</tr>")
+        if (show == "missing" && !misses) || (show == "outdated" && !stale) || !l.finds("${item.name} ${def.name}") { continue }
+        found += 1
+        if !l.all && lines.len() >= LIST_ROWS { continue }
+        let cells: Vec<kit.html.Html> = [kit.html"<td><a href=\"/admin/items/${item.id}\"><b>${item.name}</b><span class=\"path\">Shared content, ${def.name}</span></a></td>"]
+        for x in others {
+            let to = "/admin/items/${item.id}#t-${x.code}"
+            let .Some(t) = done.find({ t => t.language == x.code }) else {
+                cells.push(kit.html"<td><a class=\"button\" href=\"$to\" aria-label=\"Translate ${item.name} into ${x.name}\">${icon("plus")}Translate</a></td>")
+                continue
+            }
+            cells.push(kit.html"<td><a href=\"$to\"><b>${if t.name.len() > 0 { t.name } else { item.name }}</b></a>${kit.html.when(t.source != digest, kit.html"<span class=\"chips\"><span class=\"chip edited\">Outdated</span></span>")}</td>")
+        }
+        lines.push(kit.html"<tr>$cells</tr>")
     }
     let tabs: [(str, str); 3] = [("", "All"), ("missing", "Missing $missing"), ("outdated", "Outdated $outdated")]
     let views = [kit.html"<a href=\"/admin/translations${if t.0.len() > 0 { "?show=${t.0}" } else { "" }}\"${kit.html.when(t.0 == show, kit.html" aria-current=\"true\"")}>${t.1}</a>" for t in tabs]
-    let names = [kit.html"<th scope=\"col\">${l.name}</th>" for l in all]
-    let empty = kit.html.when(lines.len() == 0, kit.html"<p class=\"empty\">${if show == "missing" { "Everything is translated." } else if show == "outdated" { "No translation is outdated." } else { "There is nothing to translate yet." }}</p>")
+    let names = [kit.html"<th scope=\"col\">${x.name}</th>" for x in all]
+    let empty = kit.html.when(found == 0 && l.q.len() == 0, kit.html"<p class=\"empty\">${if show == "missing" { "Everything is translated." } else if show == "outdated" { "No translation is outdated." } else { "There is nothing to translate yet." }}</p>")
     screen(ctx, "Translations", "/admin/translations", false, kit.html"""
-        <header class="head"><h1>Translations</h1><nav class="seg" aria-label="Show">$views</nav><input type="search" placeholder="Find a title" aria-label="Find a title" data-filter=".matrix tbody tr"></header>
-        <div class="wide-table"><table class="matrix"><thead><tr>$names</tr></thead><tbody>$lines</tbody></table></div>$empty
+        <header class="head"><h1>Translations</h1><nav class="seg" aria-label="Show">$views</nav>${list_form(l, "/admin/translations", "Find a title", kit.html"<input type=\"hidden\" name=\"show\" value=\"$show\">")}</header>
+        <div data-list><div class="wide-table"><table class="matrix"><thead><tr>$names</tr></thead><tbody>$lines</tbody></table></div>$empty${list_end(l, "/admin/translations?show=$show", lines.len(), found)}</div>
         """)
 }
 

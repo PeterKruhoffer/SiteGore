@@ -12,6 +12,11 @@
 
   // ---- Messages ----
 
+  /** What only a screen reader is told, such as how many rows a search found. */
+  const said = el("p", { className: "only-read" });
+  said.setAttribute("role", "status");
+  document.body.append(said);
+
   let toastTimer;
   /** Shows `text`, with a link when there is something to do elsewhere: such a message stays. */
   const toast = (text, bad = false, link) => {
@@ -196,6 +201,7 @@
 
   document.addEventListener("submit", (event) => {
     const form = event.target;
+    if (form.matches("[data-live]")) { event.preventDefault(); clearTimeout(liveTimer); return liveForm(form); }
     if (event.defaultPrevented || form.method !== "post" || form.action.endsWith("/admin/logout")) return;
     event.preventDefault();
     submit(form, event.submitter);
@@ -337,7 +343,8 @@
     const { target } = event;
     if (target.matches("[data-title-input]")) $("[data-title]").textContent = target.value;
     if (target.matches("[data-slug-source]")) $("[data-slug]").placeholder = slugify(target.value) || "from the title";
-    if (target.matches("[data-filter]")) filter(target);
+    if (target.closest("form[data-live]") && target.type === "search") { clearTimeout(liveTimer); liveTimer = setTimeout(liveForm, 150, target.form); }
+    if (target.matches('[list="site-paths"]')) { clearTimeout(pathTimer); pathTimer = setTimeout(suggestPaths, 150, target.value); }
     if (target.matches(".rich-body")) writeRich(target);
     if (target.matches("[data-icon-src]")) showIcon(target);
     if (target.matches("[data-limit]")) showCount(target);
@@ -838,7 +845,7 @@
   };
 
   const refreshLibrary = async () => {
-    const doc = parse(await (await fetch("/admin/media")).text());
+    const doc = parse(await (await fetch(location.href)).text());
     $("#main").replaceWith($("#main", doc));
     start(document);
   };
@@ -850,18 +857,49 @@
     touched($("input", box));
   };
 
-  /** Opens the library to choose an image, a file or a PDF (`kind`); resolves to the choice or null. */
-  const pickFile = async (kind) => {
-    const res = await fetch(`/admin/media-picker?kind=${kind}`);
-    if (!res.ok) { toast(errorIn(parse(await res.text())), true); return null; }
+  /** Opens the list at `url` in a dialog. Resolves to what `read` makes of the button that was pressed, or null.
+   *  `more` gets the dialog's content and a function that chooses something else. */
+  const pickFrom = async (url, className, read, more) => {
+    const res = await fetch(url);
+    const doc = parse(await res.text());
+    if (!res.ok || !$("[data-list]", doc)) { refused(res.redirected ? 401 : res.status, doc); return null; }
     const content = el("div");
-    content.append(...parse(await res.text()).body.childNodes);
+    content.append(...doc.body.childNodes);
     let chosen = null;
     const pick = (choice) => { chosen = choice; content.closest("dialog").close(); };
     content.addEventListener("click", (event) => {
       const button = event.target.closest("[data-pick]");
-      if (button) pick({ id: button.dataset.pick, filename: $("b", button).textContent, thumb: $(".thumb", button).firstElementChild.cloneNode(true) });
+      if (button) pick(read(button));
     });
+    // Enter in the search takes the first one found, and the arrows walk the list.
+    content.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      clearTimeout(liveTimer);
+      await liveForm(event.target);
+      $("[data-pick]", content)?.click();
+    });
+    content.addEventListener("keydown", (event) => {
+      const by = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      if (!by || !event.target.matches('[type="search"], [data-pick]')) return;
+      event.preventDefault();
+      const stops = [$('[type="search"]', content), ...$$("[data-pick]", content)];
+      stops[Math.min(Math.max(stops.indexOf(event.target) + by, 0), stops.length - 1)].focus();
+    });
+    more?.(content, pick);
+    const closed = modal(content, className);
+    $('[type="search"]', content)?.focus();
+    await closed;
+    return chosen;
+  };
+
+  /** Searches for what a field has too many choices to list. */
+  const findChoice = (url) => pickFrom(url, "library", (button) => ({ value: button.dataset.pick, label: button.dataset.label, template: button.dataset.template }));
+
+  /** Opens the library to choose an image, a file or a PDF (`kind`); resolves to the choice or null. */
+  const pickFile = (kind) => pickFrom(`/admin/media-picker?kind=${kind}`, "library", (button) => (
+    { id: button.dataset.pick, filename: $("b", button).textContent, thumb: $(".thumb", button).firstElementChild.cloneNode(true) }
+  ), (content, pick) => {
     content.addEventListener("change", async (event) => {
       if (!event.target.matches("[data-upload]")) return;
       event.stopPropagation();
@@ -872,9 +910,7 @@
       if (!isPdf && kind === "pdf") return toast("Choose a PDF here, not an image.", true);
       pick({ id: media.id, filename: media.filename, thumb: isPdf ? el("span", { className: "pdf", textContent: media.filename }) : el("img", { src: `/media/${media.id}`, alt: "" }) });
     });
-    await modal(content, "library");
-    return chosen;
-  };
+  });
 
   const chooseMedia = async (box) => {
     const chosen = await pickFile(box.dataset.media);
@@ -1025,17 +1061,50 @@
     $("[data-publish]", dialog).textContent = dialog.dataset.action + (extra && `: ${pages.length > 1 ? extra : `this page and ${extra}`}`);
   };
 
+  // ---- Lists the CMS finds the rows of ----
+
+  let liveTimer, pathTimer, asked = 0;
+  /** Shows the list that `url` gives in place of the one in `root`, a dialog or the page. */
+  const live = async (root, url) => {
+    const turn = ++asked;
+    try {
+      const res = await fetch(url);
+      const doc = parse(await res.text());
+      if (turn !== asked) return; // A later keystroke has asked already.
+      if (res.redirected) return location.assign("/admin/login");
+      const list = $("[data-list]", doc);
+      if (!list) return toast(errorIn(doc), true);
+      const focus = document.activeElement?.id;
+      $("[data-list]", root).replaceWith(list);
+      start(list);
+      if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
+      // Going back to the list, or loading it again, shows the same rows.
+      if (!root.matches("dialog")) history.replaceState(null, "", url);
+      said.textContent = $("[data-status]", list)?.textContent ?? "";
+    } catch { toast("No connection to the CMS. The list is as it was.", true); }
+  };
+  const liveRoot = (node) => node.closest("dialog") ?? $("#main");
+  const liveForm = (form) => {
+    const asks = new URLSearchParams([...new FormData(form)].filter(([, value]) => value));
+    return live(liveRoot(form), `${form.getAttribute("action")}${asks.size ? `?${asks}` : ""}`);
+  };
+
   // ---- Clicks and choices ----
 
-  const filter = (input) => {
-    const root = input.closest("dialog") ?? $("#main");
-    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const folder = $("[data-folders]", root)?.value ?? "";
-    const kind = $("[data-kinds]", root)?.value ?? "";
-    for (const row of $$(input.dataset.filter, root)) {
-      const text = (row.dataset.find ?? row.textContent).toLowerCase();
-      row.hidden = !words.every((w) => text.includes(w)) || (folder !== "" && row.dataset.folder !== folder) || (kind !== "" && row.dataset.kind !== kind);
-    }
+  const addItem = (box, id, name) => {
+    const remove = el("button", { type: "button", className: "icon", textContent: "×" });
+    remove.dataset.removeItem = "";
+    remove.setAttribute("aria-label", `Remove ${name}`);
+    $(".picked", box).append(el("li", {}, el("input", { type: "hidden", name: box.dataset.items, value: id }), el("span", { textContent: name }), remove));
+    touched(box);
+  };
+
+  /** Fills the suggestions of a link field on a site with too many pages to send them all. */
+  const suggestPaths = async (typed) => {
+    const list = $("#site-paths[data-search]");
+    if (!list || !typed || /^https?:/.test(typed)) return;
+    const res = await fetch(`/admin/pick?kind=path&q=${encodeURIComponent(typed)}`).catch(() => null);
+    if (res?.ok && !res.redirected) list.replaceChildren(...$$("option", parse(await res.text())));
   };
 
   const slugify = (text) => text.toLowerCase().replace(/['’]/g, "").replace(/æ|ä/g, "ae").replace(/ø|ö/g, "oe").replace(/å/g, "aa").replace(/ü/g, "ue")
@@ -1055,12 +1124,25 @@
       if (!stuck && !dialog.open && await offerTogether(dialog)) dialog.showModal();
       return;
     }
+    if ((t = hit("a[data-live]")) && !event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); return live(liveRoot(t), t.getAttribute("href")); }
     if ((t = hit("[data-close]"))) return t.closest("dialog").close();
     if ((t = hit("[data-go]"))) { t.closest("dialog")?.close(); return goTo(t.dataset.go, t.dataset.goField); }
     if ((t = hit("[data-cmd]"))) return richEdit($(".rich-body", t.closest(".rich")), t.dataset.cmd);
     if ((t = hit("[data-link]"))) return chooseLink($(".rich-body", t.closest(".rich")));
     if ((t = hit("[data-insert-icon]"))) return chooseIcon($(".rich-body", t.closest(".rich")));
     if ((t = hit("[data-choose-icon]"))) return chooseIconPicture(t.closest("[data-icon-row]"));
+    if ((t = hit("[data-find-choice]"))) {
+      const select = $("select", t.parentElement);
+      const found = await findChoice(t.dataset.findChoice);
+      if (!found) return;
+      const option = [...select.options].find((o) => o.value === found.value) ?? el("option", { value: found.value, textContent: found.label });
+      option.dataset.template = found.template;
+      select.append(option);
+      select.value = found.value;
+      for (const type of ["input", "change"]) select.dispatchEvent(new Event(type, { bubbles: true }));
+      return;
+    }
+    if ((t = hit("[data-find-item]"))) { const found = await findChoice(t.dataset.findItem); return found && addItem(t.closest("[data-items]"), found.value, found.label); }
     if ((t = hit("[data-choose-media]"))) return chooseMedia(t.closest("[data-media]"));
     if ((t = hit("[data-clear-media]"))) return setMedia(t.closest("[data-media]"), "", el("span", { className: "none", textContent: "Nothing chosen" }));
     if ((t = hit("[data-remove-item]"))) { const list = t.closest("[data-items]"); t.closest("li").remove(); return touched(list); }
@@ -1084,7 +1166,7 @@
       return countTogether(together.closest("dialog"));
     }
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
-    if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
+    if (target.matches("form[data-live] select")) return liveForm(target.form);
     // The template pages below the chosen one use, until somebody picks another.
     if (target.name === "template_id") target.form.dataset.picked = "";
     if (target.matches("[data-slug-parent]") && target.form.dataset.picked === undefined) {
@@ -1101,14 +1183,8 @@
       return;
     }
     if (target.matches("[data-add-item]") && target.value) {
-      const box = target.closest("[data-items]");
-      const name = target.selectedOptions[0].textContent;
-      const remove = el("button", { type: "button", className: "icon", textContent: "×" });
-      remove.dataset.removeItem = "";
-      remove.setAttribute("aria-label", `Remove ${name}`);
-      $(".picked", box).append(el("li", {}, el("input", { type: "hidden", name: box.dataset.items, value: target.value }), el("span", { textContent: name }), remove));
+      addItem(target.closest("[data-items]"), target.value, target.selectedOptions[0].textContent);
       target.value = "";
-      touched(box);
     }
   });
 

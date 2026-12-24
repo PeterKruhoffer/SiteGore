@@ -61,8 +61,8 @@ priv fn page_choices(plan: Together, publisher: bool) -> kit.html.Html {
     let later = if publisher { kit.html"<p class=\"hint only-later\">If a page cannot go live when the time comes, the others still do. Reviews shows the reason.</p>" }
         else { kit.html"<p class=\"hint only-later\">Shared content has no time of its own: it goes live as soon as it is approved.</p>" }
     kit.html"""
-        <div class="along"><p>${if publisher { "Publish pages below too" } else { "Send pages below for review too" }}</p>$all<ul class="many">$rows</ul>
-        <p class="hint">$rule The time and end date below count for every page you tick.$current</p>$later</div>
+        <details class="along below"${flag("open", rows.len() <= 5)}><summary>${if publisher { "Publish pages below too" } else { "Send pages below for review too" }}<span class="meta">${if rows.len() == 1 { "1 has changes" } else { "${rows.len()} have changes" }}</span></summary>$all<ul class="many">$rows</ul>
+        <p class="hint">$rule The time and end date below count for every page you tick.$current</p>$later</details>
         """
 }
 

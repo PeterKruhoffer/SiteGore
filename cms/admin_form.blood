@@ -68,9 +68,7 @@ pub struct Choices {
 }
 
 pub fn choices() -> Choices needs { sql.Db } fails { sql.Error } {
-    let pages = sql"SELECT id, slug, title FROM pages".query_as<PageLink>()?
-    pages.sort_by { a, b => path_order(a.slug, b.slug) }
-    Choices { pages, items: list_items()?, media: list_media()?, site: site_origin()? }
+    Choices { pages: all_pages()?, items: list_items()?, media: list_media()?, site: site_origin()? }
 }
 
 /// The scheme and host of the connected site, or "" when none is.
@@ -114,12 +112,10 @@ fn input(def: Field, values: std.json.Value, name: str, ch: Choices) -> kit.html
             kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Not set</option>$options</select>$help</label>"
         },
         .Page => {
-            let options = [option(p.id, "${p.title} (${p.slug})", p.id == raw) for p in ch.pages]
-            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">No page</option>$options</select>$help</label>"
+            select_or_find(name, label, pages_to_pick(ch.pages), raw, "No page", "kind=page", help)
         },
         .Item => {
-            let options = [option(i.id, i.name, i.id == raw) for i in ch.items if def.item_types.contains(i.type_id)]
-            kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"><option value=\"\">Nothing chosen</option>$options</select>$help</label>"
+            select_or_find(name, label, items_to_pick(ch.items, def.item_types), raw, "Nothing chosen", "kind=item&types=${std.text.join(def.item_types, ",")}", help)
         },
         .Items => items_input(def, values, name, label, ch),
         .Richtext => rich_input(name, raw, label, def, ch.site, counted, help),
@@ -149,11 +145,13 @@ fn items_input(def: Field, values: std.json.Value, name: str, label: kit.html.Ht
         let shown = match ch.items.find({ i => i.id == id }) { .Some(i) => i.name, .None => "Deleted item" }
         chosen.push(kit.html"<li><input type=\"hidden\" name=\"$name\" value=\"$id\"><span>$shown</span><button type=\"button\" class=\"icon\" data-remove-item aria-label=\"Remove $shown\">${icon("close")}</button></li>")
     }
-    let options = [option(i.id, i.name, false) for i in ch.items if def.item_types.contains(i.type_id)]
+    let options = items_to_pick(ch.items, def.item_types)
+    let add = if options.len() > LIST_ROWS { kit.html"<button type=\"button\" class=\"add\" data-find-item=\"/admin/pick?kind=item&types=${std.text.join(def.item_types, ",")}\">${icon("plus")}Add to ${def.label}</button>" }
+        else { kit.html"<select aria-label=\"Add to ${def.label}\" data-add-item><option value=\"\">Add…</option>${[option(o.value, o.title, false) for o in options]}</select>" }
     kit.html"""
         <div class="field" data-field="$name" data-items="$name"><span>$label</span>
         <ol class="picked">$chosen</ol>
-        <select aria-label="Add to ${def.label}" data-add-item><option value="">Add…</option>$options</select>${help_of(def)}</div>
+        $add${help_of(def)}</div>
         """
 }
 

@@ -31,10 +31,10 @@ pub fn list_pages(actor: Actor) -> Vec<PageRow> needs { sql.Db } fails { sql.Err
 /// Every page there is, in path order.
 fn page_rows() -> Vec<PageRow> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-        SELECT p.id, p.slug, p.title, p.template_id, p.revision, p.published_revision, p.updated_at, p.updated_by,
+        SELECT p.id, p.slug, p.title, p.template_id, p.revision, p.published_revision, p.updated_at, coalesce(m.name, p.updated_by) AS updated_by,
             s.slug AS live_slug, c.publish_at, s.unpublish_at, r.status AS review, p.language, p.translation_group
         FROM pages p LEFT JOIN snapshots s ON s.page_id = p.id LEFT JOIN schedules c ON c.page_id = p.id
-            LEFT JOIN reviews r ON r.page_id = p.id AND r.status <> 'approved'
+            LEFT JOIN reviews r ON r.page_id = p.id AND r.status <> 'approved' LEFT JOIN members m ON m.id = p.updated_by
         """.query_as<PageRow>()?
     rows.sort_by { a, b => path_order(a.slug, b.slug) }
     rows

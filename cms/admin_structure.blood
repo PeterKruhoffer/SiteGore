@@ -328,17 +328,22 @@ priv fn change_regions(mut regions: Vec<Region>, act: str) {
     }
 }
 
+/// The pages on a template, whose components new ones can start with a copy of.
+fn pages_built_with(template: str) -> Vec<PickRow> needs { sql.Db } fails { sql.Error } {
+    let pages = sql"SELECT id, slug, title FROM pages WHERE template_id = $template".query_as<PageLink>()?
+    pages.sort_by { a, b => path_order(a.slug, b.slug) }
+    pages_to_pick(pages)
+}
+
 /// Chooses what new pages start with: the components of a page on this template, which is where
 /// they are written and seen. `chosen` is the choice the form holds.
 priv fn starting_input(def: Template, k: Known, chosen: str) -> kit.html.Html needs { sql.Db } fails { sql.Error } {
-    let pages = sql"SELECT id, slug, title FROM pages WHERE template_id = ${def.id}".query_as<PageLink>()?
+    let pages = pages_built_with(def.id)?
     let hint = "Build a page with this template and choose it here. New pages get a copy of its components, and later edits to that page do not follow."
     let kept = match k.template(def.id) { .Some(old) => starting_names(old.starting_components, k), .None => "" }
     if pages.len() == 0 && kept.len() == 0 { return kit.html"<h2>New pages start with</h2><p class=\"hint\">Only the starting values of their fields. $hint</p>" }
-    pages.sort_by { a, b => path_order(a.slug, b.slug) }
-    let now_set = kit.html.when(kept.len() > 0, option("keep", "What is set now: $kept", chosen == "keep"))
-    let options = [option(p.id, "A copy of ${p.title} (${p.slug})", p.id == chosen) for p in pages]
-    kit.html"<h2>New pages start with</h2><label class=\"field\"><select name=\"start\" aria-label=\"New pages start with\"><option value=\"\">No components</option>$now_set$options</select><small>$hint</small></label>"
+    if kept.len() > 0 { let _ = try pages.insert(0, PickRow { value: "keep", title: "What is set now: $kept", path: "", template: "" }) }
+    kit.html"<h2>New pages start with</h2>${select_or_find("start", kit.html"A copy of", pages, chosen, "No components", "kind=built&template=${def.id}", kit.html"<small>$hint</small>")}"
 }
 
 priv fn show_template(ctx: Ctx, id: str, def: Template, k: Known, seen: str, start: str) -> http.Response needs { sql.Db } fails { sql.Error } {

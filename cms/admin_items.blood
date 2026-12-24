@@ -1,13 +1,15 @@
 /// Shared content and the media library.
 namespace sitegore
 
-fn items_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+fn items_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    let rows: Vec<kit.html.Html> = []
-    for i in list_items()? {
-        let kind = if k.item_type(i.type_id) is .Some(t) { t.name } else { "Missing type" }
-        rows.push(kit.html"<li class=\"line\" data-find=\"${i.name} $kind\"><a href=\"/admin/items/${i.id}\"><b>${i.name}</b><span class=\"path\">$kind</span></a><span class=\"chips\">${live_chips(i.revision, i.published_revision)}</span><span class=\"meta\">${when_html(i.updated_at)}, ${i.updated_by}</span></li>")
-    }
+    let l = list_query(query)
+    let kinds = Map.new<str, str>()
+    for t in k.item_types { kinds.insert(t.id.clone(), t.name.clone()) }
+    let found = [i.clone() for i in list_items()? if l.finds("${i.name} ${kinds.get_view(i.type_id) ?? ""}")]
+    let total = found.len()
+    let shown = l.cut(move found)
+    let rows = [kit.html"<li class=\"line\"><a href=\"/admin/items/${i.id}\"><b>${i.name}</b><span class=\"path\">${kinds.get_view(i.type_id) ?? "Missing type"}</span></a><span class=\"chips\">${live_chips(i.revision, i.published_revision)}</span><span class=\"meta\">${when_html(i.updated_at)}, ${i.updated_by}</span></li>" for i in shown]
     let types = [option(t.id, t.name, false) for t in k.item_types]
     let create = if k.item_types.len() == 0 {
         kit.html"<p class=\"empty\">There are no kinds of shared content yet, such as an author or a product. An administrator adds them under Structure.</p>"
@@ -18,8 +20,8 @@ fn items_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, F
             """
     }
     screen(ctx, "Shared content", "/admin/items", false, kit.html"""
-        <header class="head"><h1>Shared content</h1><input type="search" placeholder="Find shared content" aria-label="Find shared content" data-filter=".line"></header>
-        <p class="lead">Write something once and show it on many pages. Publishing it updates every page that shows it.</p>$create<ul class="lines">$rows</ul>
+        <header class="head"><h1>Shared content</h1>${list_form(l, "/admin/items", "Find shared content")}</header>
+        <p class="lead">Write something once and show it on many pages. Publishing it updates every page that shows it.</p>$create<div data-list><ul class="lines">$rows</ul>${list_end(l, "/admin/items", shown.len(), total)}</div>
         """)
 }
 
@@ -33,14 +35,19 @@ fn create_item_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sy
     redirect("/admin/items/${item.id}")
 }
 
+/// How many of the pages that show an item its screen names.
+priv const SHOWN_ON: u64 = 20
+
 fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
     let item = followed_item(load_item(id)?, k.item_types)?
     let ch = choices()?
     let def = k.item_type(item.type_id) ?? ItemType { id: "", name: "Missing type" }
     let problems = [kit.html"<li>${p.message}</li>" for p in check_item(item, def, k)]
-    let shown = [kit.html"<li><a href=\"/admin/pages/${p.id}\">${p.title}</a> <span class=\"path\">${p.slug}</span></li>" for p in pages_showing(id)?]
-    let users = if shown.len() == 0 { kit.html"<p class=\"hint\">No live page shows it.</p>" } else { kit.html"<ul>$shown</ul>" }
+    let on = pages_showing(id)?
+    let shown = [kit.html"<li><a href=\"/admin/pages/${p.id}\">${p.title}</a> <span class=\"path\">${p.slug}</span></li>" for p in on.slice(0, std.num.min(on.len(), SHOWN_ON))]
+    let users = if on.len() == 0 { kit.html"<p class=\"hint\">No live page shows it.</p>" }
+        else { kit.html"<ul>$shown</ul>${kit.html.when(on.len() > SHOWN_ON, kit.html"<p class=\"hint\">and ${on.len() - SHOWN_ON} more live pages.</p>")}" }
     let publish = if ctx.actor.can_publish() { kit.html"<button name=\"do\" value=\"publish\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Publish</button>" }
         else { kit.html"<button name=\"do\" value=\"submit\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Send for review</button>" }
     let review = item_review_of(id)?
@@ -51,7 +58,7 @@ fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.
         <header class="head"><a class="back" href="/admin/items" aria-label="All shared content">${icon("back")}</a><h1 data-title>${item.name}</h1><span class="chips">${live_chips(item.revision, item.published_revision)}</span><span class="save-state" data-save-state>Saved</span>$publish</header>
         ${review_banner(ctx, review, item.revision)}${waits_with(id)?}<div class="split"><div class="sheet"><label class="field"><span>Name</span><input name="name" value="${item.name}" data-title-input></label>${inputs(def.fields, item.fields, "f.", ch)}${item_translations(ctx, item, def, ch)}</div>
         <aside><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Before you can publish:</p><ul>$problems</ul></div><h2>Shown on</h2>$users<div class="row tools">$offline$remove</div></aside></div>
-        ${paths_list(ch)}</form><h2>History</h2>${history_list(list_item_history(id)?, "/admin/items/$id")}
+        ${paths_list(ch.pages)}</form><h2>History</h2>${history_list(list_item_history(id)?, "/admin/items/$id")}
         """)
 }
 
@@ -128,28 +135,42 @@ priv fn size_text(bytes: i64) -> str {
     if bytes < 1024 { "$bytes B" } else if bytes < 1024 * 1024 { "${bytes / 1024} KB" } else { "${bytes / (1024 * 1024)}.${bytes % (1024 * 1024) * 10 / (1024 * 1024)} MB" }
 }
 
-fn media_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+/// Which files a media list shows, besides those with the words: `kind` is "image", "pdf" or "" for
+/// all, and `folder` one folder or "" for all.
+priv fn media_found(all: Vec<Media>, l: ListQuery, kind: str, folder: str) -> Vec<Media> {
+    [m.clone() for m in all if (kind.len() == 0 || (kind == "pdf") == (m.content_type == "application/pdf"))
+        && (folder.len() == 0 || m.folder == folder) && l.finds("${m.filename} ${m.alt} ${m.folder}")]
+}
+
+fn media_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let all = list_media()?
     let folders: Vec<str> = []
     for m in all { if m.folder.len() > 0 && !folders.contains(m.folder) { folders.push(m.folder.clone()) } }
     folders.sort()
+    let l = list_query(query)
+    let kind = std.url.query_param(query, "kind") ?? ""
+    let folder = std.url.query_param(query, "folder") ?? ""
+    let found = media_found(all, l, kind, folder)
+    let total = found.len()
+    let shown = l.cut(move found)
     let cards: Vec<kit.html.Html> = []
-    for m in all {
+    for m in shown {
         let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${m.filename}?\">${icon("trash")}Delete</button>")
         cards.push(kit.html"""
-            <li class="media-card" data-find="${m.filename} ${m.alt} ${m.folder}" data-folder="${m.folder}" data-kind="${if m.content_type == "application/pdf" { "pdf" } else { "image" }}"><a class="thumb" href="/media/${m.id}" target="_blank" rel="noopener">${media_thumb(m)}</a>
+            <li class="media-card"><a class="thumb" href="/media/${m.id}" target="_blank" rel="noopener">${media_thumb(m)}</a>
             <details><summary><b>${m.filename}</b><span class="meta">${size_text(m.size)}${kit.html.when(m.alt.len() == 0 && m.content_type != "application/pdf", kit.html", no description")}</span></summary>
             <form method="post" action="/admin/media/${m.id}">${token(ctx)}<label class="field"><span>Description for people who cannot see it</span><textarea name="alt" rows="2">${m.alt}</textarea></label>
             <label class="field"><span>Folder</span><input name="folder" value="${m.folder}" list="folders"></label><p class="hint">Added by ${m.uploaded_by} ${when_html(m.created_at)}</p>
             <div class="row"><button name="do" value="save">Save</button>$remove</div></form></details></li>
             """)
     }
-    let names = [option(name, name, false) for name in folders]
-    let pick = kit.html.when(folders.len() > 0, kit.html"<select aria-label=\"Folder\" data-folders><option value=\"\">All folders</option>$names</select>")
-    let kinds = kit.html"<select aria-label=\"Type\" data-kinds><option value=\"\">All files</option><option value=\"image\">Images</option><option value=\"pdf\">PDFs</option></select>"
+    let names = [option(name, name, name == folder) for name in folders]
+    let pick = kit.html.when(folders.len() > 0, kit.html"<select name=\"folder\" aria-label=\"Folder\"><option value=\"\">All folders</option>$names</select>")
+    let kinds = kit.html"<select name=\"kind\" aria-label=\"Type\">${option("", "All files", kind.len() == 0)}${option("image", "Images", kind == "image")}${option("pdf", "PDFs", kind == "pdf")}</select>"
+    let here = "/admin/media?kind=${encoded(kind)}&folder=${encoded(folder)}"
     screen(ctx, "Media", "/admin/media", false, kit.html"""
-        <header class="head"><h1>Media</h1>$kinds$pick<input type="search" placeholder="Find a file" aria-label="Find a file" data-filter=".media-card"><label class="button primary">Upload files<input type="file" multiple accept="$ACCEPT" data-upload></label></header>
-        <div class="drop-zone" data-drop><p class="empty"${flag("hidden", all.len() > 0)}>Drop images and PDFs here, or choose Upload files. Each can be up to 10 MB.</p><ul class="media-grid">$cards</ul></div>
+        <header class="head"><h1>Media</h1>${list_form(l, "/admin/media", "Find a file", kit.html"$kinds$pick")}<label class="button primary">Upload files<input type="file" multiple accept="$ACCEPT" data-upload></label></header>
+        <div class="drop-zone" data-drop><p class="empty"${flag("hidden", all.len() > 0)}>Drop images and PDFs here, or choose Upload files. Each can be up to 10 MB.</p><div data-list><ul class="media-grid">$cards</ul>${list_end(l, here, shown.len(), total, kind.len() + folder.len() > 0)}</div></div>
         <datalist id="folders">$names</datalist>
         """)
 }
@@ -158,17 +179,17 @@ const ACCEPT: str = "image/png,image/jpeg,image/gif,image/webp,image/avif,applic
 
 /// The files a field can hold, as a fragment the script shows in a dialog: images, files (any),
 /// or `pdf` for a link in rich text.
-fn media_picker(kind: str) -> http.Response needs { sql.Db } fails { sql.Error } {
-    let cards: Vec<kit.html.Html> = []
-    for m in list_media()? {
-        let pdf = m.content_type == "application/pdf"
-        if (kind == "pdf" && !pdf) || (kind != "file" && kind != "pdf" && pdf) { continue }
-        cards.push(kit.html"<li class=\"media-card\" data-find=\"${m.filename} ${m.alt} ${m.folder}\"><button type=\"button\" data-pick=\"${m.id}\"><span class=\"thumb\">${media_thumb(m)}</span><b>${m.filename}</b></button></li>")
-    }
-    let empty = kit.html.when(cards.len() == 0, kit.html"<p class=\"empty\">Nothing here yet. Upload the first file.</p>")
+fn media_picker(query: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let kind = std.url.query_param(query, "kind") ?? "image"
+    let l = list_query(query)
+    let found = media_found(list_media()?, l, if kind == "file" { "" } else { kind }, "")
+    let total = found.len()
+    let shown = l.cut(move found)
+    let cards = [kit.html"<li class=\"media-card\"><button type=\"button\" data-pick=\"${m.id}\"><span class=\"thumb\">${media_thumb(m)}</span><b>${m.filename}</b></button></li>" for m in shown]
+    let empty = kit.html.when(cards.len() == 0 && l.q.len() == 0, kit.html"<p class=\"empty\">Nothing here yet. Upload the first file.</p>")
     kit.html"""
-        <header class="head"><h2>Choose ${if kind == "file" { "a file" } else if kind == "pdf" { "a PDF" } else { "an image" }}</h2><input type="search" placeholder="Find a file" aria-label="Find a file" data-filter=".media-card"><label class="button">Upload<input type="file" accept="$ACCEPT" data-upload></label><button type="button" class="icon" data-close aria-label="Close">${icon("close")}</button></header>
-        $empty<ul class="media-grid">$cards</ul>
+        <header class="head"><h2>Choose ${if kind == "file" { "a file" } else if kind == "pdf" { "a PDF" } else { "an image" }}</h2>${list_form(l, "/admin/media-picker", "Find a file", kit.html"<input type=\"hidden\" name=\"kind\" value=\"$kind\">")}<label class="button">Upload<input type="file" accept="$ACCEPT" data-upload></label><button type="button" class="icon" data-close aria-label="Close">${icon("close")}</button></header>
+        <div data-list>$empty<ul class="media-grid">$cards</ul>${list_end(l, "/admin/media-picker?kind=$kind", shown.len(), total)}</div>
         """.page(200)
 }
 

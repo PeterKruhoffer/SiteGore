@@ -1,0 +1,101 @@
+/// Choosing a page or shared item among thousands. A field lists its choices while they are few. With
+/// more it holds only what is chosen, and a button beside it opens the search here.
+namespace sitegore
+
+/// A select for `options`, or when there are too many for one, for the chosen of them and a search in
+/// the list `/admin/pick?<kind>`. `none` stands for no choice.
+fn select_or_find(name: str, label: kit.html.Html, options: Vec<PickRow>, chosen: str, none: str, kind: str, help: kit.html.Html = kit.html.none(), attrs: kit.html.Html = kit.html.none()) -> kit.html.Html {
+    let many = options.len() > LIST_ROWS
+    let shown = [kit.html"<option value=\"${o.value}\"${kit.html.when(o.template.len() > 0, kit.html" data-template=\"${o.template}\"")}${flag("selected", o.value == chosen)}>${o.text()}</option>" for o in options if !many || o.value == chosen]
+    let empty = kit.html.when(none.len() > 0, kit.html"<option value=\"\">$none</option>")
+    let field = kit.html"<label class=\"field\" data-field=\"$name\"><span>$label</span><select name=\"$name\"$attrs>$empty$shown</select>$help</label>"
+    if !many { return field }
+    kit.html"<div class=\"with-find\">$field<button type=\"button\" data-find-choice=\"/admin/pick?$kind\">Find…</button></div>"
+}
+
+/// Something to choose: the value a field stores and what people read.
+@derive(sql.Row)
+struct PickRow { value: str, title: str, path: str, template: str }
+
+/// One line, as a select shows it.
+fn PickRow.text(r: PickRow) -> str { if r.path.len() > 0 { "${r.title} (${r.path})" } else { r.title.clone() } }
+
+fn pages_to_pick(pages: Vec<PageLink>) -> Vec<PickRow> {
+    [PickRow { value: p.id.clone(), title: p.title.clone(), path: p.slug.clone(), template: "" } for p in pages]
+}
+
+fn items_to_pick(items: Vec<ItemRow>, types: Vec<str>) -> Vec<PickRow> {
+    [PickRow { value: i.id.clone(), title: i.name.clone(), path: "", template: "" } for i in items if types.contains(i.type_id)]
+}
+
+/// Where a new page can go: below a page the member may edit, or at a path of theirs that has none yet.
+/// Each comes with the template pages there use, since a new page most likely resembles the one beside
+/// it that was edited last, or else the one above it.
+fn places_to_pick(ctx: Ctx) -> Vec<PickRow> needs { sql.Db } fails { sql.Error } {
+    let pages = list_pages(ctx.actor)?
+    let usual = Map.new<str, PageRow>()
+    for p in pages {
+        if p.slug == "/" { continue }
+        let above = parent_path(p.slug)
+        let newer = match usual.get_view(above) { .Some(other) => p.updated_at > other.updated_at, .None => true }
+        if newer { usual.insert(above, p.clone()) }
+    }
+    let out: Vec<PickRow> = []
+    for p in pages {
+        let template = match usual.get_view(p.slug) { .Some(beside) => beside.template_id.clone(), .None => p.template_id.clone() }
+        out.push(PickRow { value: p.slug.clone(), title: p.title.clone(), path: p.slug.clone(), template })
+    }
+    for path in ctx.actor.paths {
+        if !pages.any({ p => p.slug == path }) { out.push(PickRow { value: path.clone(), title: path.clone(), path: "", template: "" }) }
+    }
+    out
+}
+
+/// Pages that are in one language only, which another page can be linked to as its translation.
+fn pages_alone(ctx: Ctx) -> Vec<PickRow> needs { sql.Db } fails { sql.Error } {
+    let rows = page_rows()?
+    let versions = Map.new<str, u64>()
+    for r in rows { versions.insert(r.translation_group.clone(), (versions.get_cloned(r.translation_group) ?? 0) + 1) }
+    [PickRow { value: r.id.clone(), title: r.title.clone(), path: r.slug.clone(), template: "" } for r in rows
+        if ctx.actor.can_edit(r.slug) && versions.get_cloned(r.translation_group) == .Some(1)]
+}
+
+/// Every page as the fields that link to pages offer it, in path order.
+fn all_pages() -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
+    let pages = sql"SELECT id, slug, title FROM pages".query_as<PageLink>()?
+    pages.sort_by { a, b => path_order(a.slug, b.slug) }
+    pages
+}
+
+/// The search a field's button opens, as a fragment for a dialog, or with `kind=path` the addresses
+/// that match what is typed in a link.
+fn pick_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let kind = std.url.query_param(query, "kind") ?? ""
+    let types = std.url.query_param(query, "types") ?? ""
+    let template = std.url.query_param(query, "template") ?? ""
+    let l = list_query(query)
+    if kind == "path" { return paths_list([p.clone() for p in all_pages()? if l.finds("${p.title} ${p.slug}")]).page(200) }
+    let rows = if kind == "page" { pages_to_pick(all_pages()?) }
+        else if kind == "built" { pages_built_with(template)? }
+        else if kind == "place" { places_to_pick(ctx)? }
+        else if kind == "alone" { pages_alone(ctx)? }
+        else if kind == "item" { items_to_pick(list_items()?, std.text.split(types, ",")) }
+        else { fail .Missing }
+    let found = [r.clone() for r in rows if l.finds(r.text())]
+    let total = found.len()
+    let shown = [kit.html"<li><button type=\"button\" data-pick=\"${r.value}\" data-label=\"${r.text()}\" data-template=\"${r.template}\"><b>${r.title}</b><span class=\"path\">${r.path}</span></button></li>" for r in l.cut(move found)]
+    let what = if kind == "item" { "shared content" } else { "a page" }
+    let same = "/admin/pick?kind=$kind&types=${encoded(types)}&template=${encoded(template)}"
+    let keep = kit.html"<input type=\"hidden\" name=\"kind\" value=\"$kind\"><input type=\"hidden\" name=\"types\" value=\"$types\"><input type=\"hidden\" name=\"template\" value=\"$template\">"
+    kit.html"""
+        <header class="head"><h2>Choose $what</h2>${list_form(l, "/admin/pick", "Find $what", keep)}<button type="button" class="icon" data-close aria-label="Close">${icon("close")}</button></header>
+        <div class="scroll" data-list><ul class="found">$shown</ul>${list_end(l, same, shown.len(), total)}</div>
+        """.page(200)
+}
+
+/// The suggestions a link field shows: every page of a small site, or else the ones that match so far.
+fn paths_list(pages: Vec<PageLink>) -> kit.html.Html {
+    let many = pages.len() > LIST_ROWS
+    let paths = [kit.html"<option value=\"${p.slug}\">${p.title}</option>" for p in pages.slice(0, std.num.min(pages.len(), if many { 50 } else { LIST_ROWS }))]
+    kit.html"<datalist id=\"site-paths\"${kit.html.when(many, kit.html" data-search")}>$paths</datalist>"
+}
