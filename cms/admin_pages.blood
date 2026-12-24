@@ -28,7 +28,7 @@ fn pages_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, F
         let template = match names.template(p.template_id) { .Some(t) => t.name, .None => "Missing template" }
         rows.push(kit.html"""
             <li class="page-row" data-find="${p.title} ${p.slug}" style="--depth:${depth_of(p.slug)}"><a href="/admin/pages/${p.id}"><b>${p.title}</b><span class="path">${p.slug}</span></a>
-            <span class="chips">${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${p.updated_by}</span>
+            <span class="chips">${language_chip(ctx, p.language)}${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${p.updated_by}</span>
             <a class="icon" href="/admin/pages/new?below=${p.slug}" title="Add a page below ${p.slug}" aria-label="Add a page below ${p.slug}">${icon("plus")}</a></li>
             """)
     }
@@ -196,6 +196,10 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     if verb == "cancel-schedule" {
         cancel_schedule(actor, id)?
         return redirect("$to?done=cancelled")
+    }
+    if verb == "translated" {
+        mark_translated(actor, id)?
+        return redirect("$to?done=translated")
     }
     if verb == "duplicate" {
         let copy = duplicate_page(actor, id)?
@@ -492,7 +496,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         <header class="bar"><a class="back" href="/admin" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
         <span class="save-state" data-save-state role="status">Saved</span>
         <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}Undo</button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
-        <div class="cols"><section class="panel">${banners(ctx, page, schedule, review, live)}
+        <div class="cols"><section class="panel">${version_bar(ctx, page)?}${outdated_banner(ctx, page)?}${banners(ctx, page, schedule, review, live)}
         <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="content" aria-selected="true">Content</button><button type="button" role="tab" data-tab="details" aria-selected="false">Page<span class="dot" data-page-dot title="Something is missing"${flag("hidden", !problems.any({ p => p.at.len() == 0 }))}></span></button><button type="button" role="tab" data-tab="search" aria-selected="false">Search</button><button type="button" role="tab" class="only-small" data-tab="preview" aria-selected="false">Preview</button><a href="/admin/pages/$id/history">History</a></div>
         <div data-pane="content">$regions</div>
         <div data-pane="details" hidden>${details_pane(page, template, ch)}${page_tools(ctx, page, has_live, live)}</div>

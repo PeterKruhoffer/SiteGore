@@ -2,12 +2,13 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 26] = [
+const ADMIN_PATHS: [str; 28] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
     "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/transfer", "/admin/find", "/admin/trash",
+    "/admin/translations", "/admin/pages/{id}/translate",
 ]
 
 /// Who is asking, and what every admin page needs to know.
@@ -18,6 +19,7 @@ pub struct Ctx {
     path: str,
     notice: str,
     waiting: i64,
+    languages: Vec<Language>,
 }
 
 fn admin(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -32,6 +34,7 @@ fn admin(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db
         actor: session.actor, csrf: session.csrf, path: std.bytes.to_str(req.path()) ?? "/admin",
         notice: notice_text(std.url.query_param(query, "done") ?? ""),
         waiting: if post { 0 } else { sql"SELECT (SELECT count(*) FROM reviews WHERE status = 'submitted') + (SELECT count(*) FROM item_reviews WHERE status = 'submitted')".scalar<i64>()? },
+        languages: languages()?,
     }
     let id = req.param(0) ?? ""
     if post {
@@ -56,6 +59,8 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/pages/{id}/preview" { return open_preview(ctx, id)? }
     if pattern == "/admin/pages/{id}/history" { return history_screen(ctx, id)? }
     if pattern == "/admin/pages/{id}/history/{entry}" { return history_entry_screen(ctx, id, entry_id(req)?)? }
+    if pattern == "/admin/pages/{id}/translate" { return translate_screen(ctx, id, std.url.query_param(query, "language") ?? "")? }
+    if pattern == "/admin/translations" { return translations_screen(ctx, std.url.query_param(query, "show") ?? "")? }
     if pattern == "/admin/find" { return find_screen(ctx, std.url.query_param(query, "q") ?? "", (std.url.query_param(query, "bare") ?? "") == "1")? }
     if pattern == "/admin/reviews" { return reviews_screen(ctx)? }
     if pattern == "/admin/items" { return items_screen(ctx)? }
@@ -92,6 +97,10 @@ priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, 
         let _ = restore_page(ctx.actor, id, entry_id(req)?)?
         return redirect("/admin/pages/$id?done=restored")
     }
+    if pattern == "/admin/pages/{id}/translate" {
+        let page = create_translation(ctx.actor, id, f.get("language"), f.get("title"), f.get("slug"))?
+        return redirect("/admin/pages/${page.id}?done=translating")
+    }
     if pattern == "/admin/items" { return create_item_action(ctx, f)? }
     if pattern == "/admin/items/{id}" { return item_action(ctx, id, f, quick)? }
     if pattern == "/admin/items/{id}/history/{entry}" {
@@ -122,7 +131,8 @@ priv fn entry_id(req: http.Request) -> i64 fails { Fault } {
 fn is_secure(req: http.Request) -> bool { (req.header("x-forwarded-proto") ?? "").starts_with("https") }
 
 priv fn notice_text(done: str) -> str {
-    let known: [(str, str); 21] = [
+    let known: [(str, str); 23] = [
+        ("translating", "This is a copy to translate. It goes live when you publish it."), ("translated", "Marked as up to date."),
         ("component-offline", "Off the live page, and hidden in the draft."),
         ("returned", "It is back as a draft. Publish it to put it live."),
         ("purged", "Deleted for good."), ("published", "Published. It is live now."), ("scheduled", "Scheduled."), ("unpublished", "Taken offline."), ("saved", "Saved."),
@@ -156,6 +166,7 @@ fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -
     let notice = kit.html.when(ctx.notice.len() > 0, kit.html"<p class=\"toast\" role=\"status\">${ctx.notice}</p>")
     let main: Vec<kit.html.Html> = []
     for n in nav { main.push(n.clone()) }
+    if ctx.languages.len() > 1 { main.push(nav_link("/admin/translations", "Translations", "language", section, 0)) }
     kit.html"""
         <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title · SiteGore</title>
         <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="csrf" content="${ctx.csrf}">

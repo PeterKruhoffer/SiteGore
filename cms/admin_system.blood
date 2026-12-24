@@ -183,6 +183,7 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
         <header class="head"><h1>Connected site</h1><a class="button" href="/admin/transfer">Export and import</a></header>$shown
         <section class="box"><h2>Preview</h2><form method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Your site's preview page</span><input name="preview_url" type="url" value="${setting("preview_url")?}" placeholder="https://www.example.com/preview"></label>
         <p class="hint">SiteGore opens it with ?token=…&amp;slug=… and your site asks for the draft with that token.</p><button name="do" value="preview">Save</button></form></section>
+        ${languages_box(ctx)}
         <section class="box"><h2>API keys</h2><p class="hint">A site sends its key to read published content: <code>GET /api/headless/content?slug=/about</code> with <code>Authorization: Bearer</code> and the key.</p><ul class="lines">$keys</ul>
         <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Site or app</span><input name="name" required></label><label class="field"><span>It may</span><select name="scope"><option value="content">Read published content</option><option value="components">Only register component types</option><option value="structure">Only keep structure in Git</option></select></label><button name="do" value="create-key">Create key</button></form>
         <p class="hint">A site registers its own component types with <code>PUT /api/headless/component-types/{id}</code> and a key that may only do that. You then allow them in a template's regions.</p>
@@ -208,6 +209,10 @@ fn connect_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Cl
         let url = f.get("preview_url").trim()
         if url.len() > 0 && (!(url.starts_with("https://") || url.starts_with("http://")) || !kit.is_safe_url(url)) { fail .Bad { message: "Enter a full http:// or https:// address" } }
         set_setting("preview_url", url)?
+        return redirect("/admin/connect?done=saved")
+    }
+    if act == "languages" {
+        save_languages(ctx.actor, languages_from_lines(f.lines("languages")))?
         return redirect("/admin/connect?done=saved")
     }
     if act == "delete-key" { delete_key(ctx.actor, id)? }

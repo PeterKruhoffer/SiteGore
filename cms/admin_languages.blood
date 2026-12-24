@@ -1,0 +1,198 @@
+/// The admin's language screens: which versions there are, making one, and the languages themselves.
+/// None of it shows while the site has one language.
+namespace sitegore
+
+priv fn language_name(ctx: Ctx, stored: str) -> str {
+    let code = language_code(ctx.languages, stored)
+    match ctx.languages.find({ l => l.code == code }) { .Some(l) => l.name, .None => code }
+}
+
+/// The language of a page in the page list.
+fn language_chip(ctx: Ctx, stored: str) -> kit.html.Html {
+    kit.html.when(ctx.languages.len() > 1, kit.html"<span class=\"chip\" title=\"${language_name(ctx, stored)}\">${language_code(ctx.languages, stored)}</span>")
+}
+
+/// The page's versions above its content: links to those there are, and to make those there are not.
+fn version_bar(ctx: Ctx, page: Page) -> kit.html.Html needs { sql.Db } fails { sql.Error, Fault } {
+    if ctx.languages.len() < 2 { return kit.html.none() }
+    let rows = page_rows()?
+    rows.retain({ r => r.translation_group == page.group() })
+    let old = outdated_translations()?
+    let out: Vec<kit.html.Html> = []
+    for l in ctx.languages {
+        match rows.find({ r => language_code(ctx.languages, r.language) == l.code }) {
+            .Some(r) => {
+                let here = kit.html.when(r.id == page.id, kit.html" aria-current=\"page\"")
+                let dot = kit.html.when(old.contains(r.id), kit.html"<span class=\"dot\" role=\"img\" aria-label=\"Outdated\" title=\"Outdated\"></span>")
+                if r.id == page.id || ctx.actor.can_edit(r.slug) { out.push(kit.html"<a href=\"/admin/pages/${r.id}\"$here>${l.name}$dot</a>") }
+            },
+            .None => out.push(kit.html"<a href=\"/admin/pages/${page.id}/translate?language=${l.code}\" title=\"Translate into ${l.name}\">${icon("plus")}${l.name}</a>"),
+        }
+    }
+    kit.html"<nav class=\"versions\" aria-label=\"Languages\">$out</nav>"
+}
+
+/// Says that the page this one was translated from has changed, and shows where.
+fn outdated_banner(ctx: Ctx, page: Page) -> kit.html.Html needs { sql.Db } fails { sql.Error, Fault } {
+    if ctx.languages.len() < 2 || !outdated_translations()?.contains(page.id) { return kit.html.none() }
+    let source = sql"SELECT source_id FROM translation_sources WHERE page_id = ${page.id}".scalar<str>()?
+    let from = from_doc<Page>(sql"SELECT doc FROM pages WHERE id = $source".scalar<str>()?)?
+    // The last version published before the translation was in step, compared with the page now.
+    let entry = sql"""
+        SELECT h.id FROM history h JOIN translation_sources t ON t.source_id = h.page_id
+        WHERE t.page_id = ${page.id} AND h.doc IS NOT NULL AND h.revision <= t.revision ORDER BY h.id DESC LIMIT 1
+        """.scalar_opt<i64>()?
+    let to = match entry { .Some(e) => "/admin/pages/$source/history/$e", .None => "/admin/pages/$source/history" }
+    let look = kit.html.when(ctx.actor.can_edit(from.slug), kit.html"<a class=\"button quiet\" href=\"$to\">See what changed</a>")
+    kit.html"""
+        <div class="banner warn"><p>The ${language_name(ctx, from.language)} version was published with changes after this one was translated.</p>
+        <div class="row">$look<button name="do" value="translated">Mark as up to date</button></div></div>
+        """
+}
+
+fn translate_screen(ctx: Ctx, id: str, code: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let source = translation_source(ctx.actor, id)?
+    let language = stored_language(ctx.languages, code)?
+    let name = language_name(ctx, language)
+    let path = suggest_path(source, language, code, source.title)?
+    let address = if source.slug == "/" {
+        kit.html"<label class=\"field\"><span>Address</span><input name=\"slug\" value=\"$path\" required></label>"
+    } else {
+        kit.html"<label class=\"field\"><span>Address</span><input name=\"slug\" placeholder=\"$path\"><small>Leave it empty to make one from the title.</small></label>"
+    }
+    screen(ctx, "Translate ${source.title}", "/admin/translations", false, kit.html"""
+        <form class="narrow" method="post" action="/admin/pages/$id/translate">${token(ctx)}<input type="hidden" name="language" value="$code"><h1>Translate “${source.title}” into $name</h1>
+        <p class="lead">The $name page starts as a copy of the ${language_name(ctx, source.language)} one, with its own address and draft. Nobody sees it until it is published.</p>
+        <label class="field"><span>Title in $name</span><input name="title" value="${source.title}" required autofocus></label>$address
+        <div class="row"><button class="primary">Create $name page</button><a class="button quiet" href="/admin/translations">Cancel</a></div></form>
+        """)
+}
+
+/// Every page and shared item by language, or with `show` only those that miss a translation or
+/// have an outdated one.
+fn translations_screen(ctx: Ctx, show: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let all = ctx.languages
+    if all.len() < 2 { fail .Missing }
+    let rows = page_rows()?
+    let old = outdated_translations()?
+    let missing: u64 = 0
+    let outdated: u64 = 0
+    let lines: Vec<kit.html.Html> = []
+    let seen: Set<str> = Set.new<str>()
+    for first in rows {
+        if !seen.insert(first.translation_group.clone()) { continue }
+        let versions = [r.clone() for r in rows if r.translation_group == first.translation_group]
+        // What a member can translate from: a page they may edit, or one that is live.
+        let sources = [r.clone() for r in versions if ctx.actor.can_edit(r.slug) || r.live_slug is .Some(_)]
+        if sources.len() == 0 { continue }
+        let source = sources.find({ r => r.id == first.translation_group }) ?? sources[0].clone()
+        let cells: Vec<kit.html.Html> = []
+        let misses = false
+        let stale = false
+        for l in all {
+            let .Some(r) = versions.find({ r => language_code(all, r.language) == l.code }) else {
+                misses = true
+                cells.push(kit.html"<td><a class=\"button\" href=\"/admin/pages/${source.id}/translate?language=${l.code}\">${icon("plus")}Translate</a></td>")
+                continue
+            }
+            let late = old.contains(r.id)
+            if late { stale = true }
+            let label = kit.html"<b>${r.title}</b><span class=\"path\">${r.slug}</span>"
+            let link = if ctx.actor.can_edit(r.slug) { kit.html"<a href=\"/admin/pages/${r.id}\">$label</a>" } else { kit.html"<div class=\"line-text\">$label</div>" }
+            cells.push(kit.html"<td>$link<span class=\"chips\">${kit.html.when(late, kit.html"<span class=\"chip edited\">Outdated</span>")}${state_chips(r)}</span></td>")
+        }
+        if misses { missing += 1 }
+        if stale { outdated += 1 }
+        if (show == "missing" && !misses) || (show == "outdated" && !stale) { continue }
+        lines.push(kit.html"<tr data-find=\"${std.text.join([r.title.clone() for r in versions], " ")}\">$cells</tr>")
+    }
+    let k = known()?
+    for row in sql"SELECT doc FROM items ORDER BY lower(name), id".query_as<DocRow>()? {
+        let item = from_doc<Item>(row.doc)?
+        let .Some(def) = k.item_type(item.type_id) else { continue }
+        let digest = item_digest(item, def)
+        let cells: Vec<kit.html.Html> = [kit.html"<td><a href=\"/admin/items/${item.id}\"><b>${item.name}</b><span class=\"path\">Shared content, ${def.name}</span></a></td>"]
+        let misses = false
+        let stale = false
+        for l in all.slice(1, all.len()) {
+            let to = "/admin/items/${item.id}#t-${l.code}"
+            let .Some(t) = (item.translations ?? []).find({ t => t.language == l.code }) else {
+                misses = true
+                cells.push(kit.html"<td><a class=\"button\" href=\"$to\">${icon("plus")}Translate</a></td>")
+                continue
+            }
+            let late = t.source != digest
+            if late { stale = true }
+            cells.push(kit.html"<td><a href=\"$to\"><b>${if t.name.len() > 0 { t.name } else { item.name }}</b></a>${kit.html.when(late, kit.html"<span class=\"chips\"><span class=\"chip edited\">Outdated</span></span>")}</td>")
+        }
+        if misses { missing += 1 }
+        if stale { outdated += 1 }
+        if (show == "missing" && !misses) || (show == "outdated" && !stale) { continue }
+        lines.push(kit.html"<tr data-find=\"${item.name}\">$cells</tr>")
+    }
+    let tabs: [(str, str); 3] = [("", "All"), ("missing", "Missing $missing"), ("outdated", "Outdated $outdated")]
+    let views = [kit.html"<a href=\"/admin/translations${if t.0.len() > 0 { "?show=${t.0}" } else { "" }}\"${kit.html.when(t.0 == show, kit.html" aria-current=\"true\"")}>${t.1}</a>" for t in tabs]
+    let names = [kit.html"<th scope=\"col\">${l.name}</th>" for l in all]
+    let empty = kit.html.when(lines.len() == 0, kit.html"<p class=\"empty\">${if show == "missing" { "Everything is translated." } else if show == "outdated" { "No translation is outdated." } else { "There is nothing to translate yet." }}</p>")
+    screen(ctx, "Translations", "/admin/translations", false, kit.html"""
+        <header class="head"><h1>Translations</h1><nav class="seg" aria-label="Show">$views</nav><input type="search" placeholder="Find a title" aria-label="Find a title" data-filter=".matrix tbody tr"></header>
+        <div class="wide-table"><table class="matrix"><thead><tr>$names</tr></thead><tbody>$lines</tbody></table></div>$empty
+        """)
+}
+
+/// Where an administrator says which languages the site has.
+fn languages_box(ctx: Ctx) -> kit.html.Html {
+    let lines = std.text.join(["${l.code} ${l.name}" for l in ctx.languages], "\n")
+    kit.html"""
+        <section class="box"><h2>Languages</h2><p class="hint">Leave this empty for a site in one language. Otherwise write one language per line, as its code and its name, with the main language first. The pages you have now are in the main language.</p>
+        <form method="post" action="/admin/connect">${token(ctx)}<label class="field short"><span>Languages</span><textarea name="languages" rows="3" placeholder="da Dansk&#10;en English">$lines</textarea></label><button name="do" value="languages">Save</button></form></section>
+        """
+}
+
+fn languages_from_lines(lines: Vec<str>) -> Vec<Language> {
+    let out: Vec<Language> = []
+    for line in lines {
+        let cut = line.find(" ") ?? line.len()
+        out.push(Language { code: line[0..cut].clone(), name: line[cut..].trim() })
+    }
+    out
+}
+
+/// An item's texts in each other language, below those in the main one.
+fn item_translations(ctx: Ctx, item: Item, def: ItemType, ch: Choices) -> kit.html.Html {
+    if ctx.languages.len() < 2 { return kit.html.none() }
+    // Nothing is required in a translation: what is empty shows in the main language.
+    let fields = [Field { required: false, ..f.clone() } for f in translatable(def.fields)]
+    let main = ctx.languages[0].name
+    let digest = item_digest(item, def)
+    let out: Vec<kit.html.Html> = []
+    for l in ctx.languages.slice(1, ctx.languages.len()) {
+        let found = (item.translations ?? []).find({ t => t.language == l.code })
+        let late = match found { .Some(t) => t.source != digest, .None => false }
+        let state = if found is .None { kit.html"<span class=\"chip draft\">Not translated</span>" } else { kit.html.when(late, kit.html"<span class=\"chip edited\">Outdated</span>") }
+        let t = found ?? ItemTranslation { language: l.code.clone(), fields: empty_fields() }
+        let note = kit.html.when(late, kit.html"<div class=\"row\"><span class=\"hint\">The $main text changed after this was translated.</span><button name=\"do\" value=\"translated:${l.code}\">Mark as up to date</button></div>")
+        out.push(kit.html"""
+            <details class="translation" id="t-${l.code}" open><summary>${l.name}$state</summary><input type="hidden" name="translation" value="${l.code}">
+            <p class="hint">What you leave empty shows in $main.</p>$note
+            <label class="field"><span>Name</span><input name="t.${l.code}.name" value="${t.name}" placeholder="${item.name}"></label>${inputs(fields, t.fields, "t.${l.code}.f.", ch)}</details>
+            """)
+    }
+    kit.html"$out"
+}
+
+/// The translations as the item form holds them. One with nothing in it is left out, and the one in
+/// `done` counts as up to date from now on.
+fn translations_from_form(item: Item, def: ItemType, f: Form, done: str) -> Option<Vec<ItemTranslation>> fails { Fault } {
+    let defs = translatable(def.fields)
+    let out: Vec<ItemTranslation> = []
+    for code in f.all("translation") {
+        let name = f.get("t.$code.name").trim()
+        let fields = f.values(defs, "t.$code.f.")?
+        if name.len() == 0 && !defs.any({ d => !is_empty_value(d.kind, fields.get_view(d.name)) }) { continue }
+        let before = (item.translations ?? []).find({ t => t.language == code })
+        let source = match before { .Some(t) => if code == done { "" } else { t.source.clone() }, .None => "" }
+        out.push(ItemTranslation { language: code.clone(), name, fields, source })
+    }
+    if out.len() == 0 && item.translations is .None { .None } else { .Some(out) }
+}

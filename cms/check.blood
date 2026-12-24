@@ -262,7 +262,7 @@ pub fn check_item(item: Item, def: ItemType, known: Known) -> Vec<Problem> {
     check_values(def.fields, item.fields, known, "", "", mut out)
     for t in item.translations ?? [] {
         let found: Vec<Problem> = []
-        check_values(translatable(def.fields), t.fields, known, "", "t.${t.language}.", mut found)
+        check_values(translatable(def.fields), t.fields, known, "", "t.${t.language}.f.", mut found)
         // What a translation leaves empty shows in the main language.
         for p in found { if !p.missing { out.push(p.clone()) } }
     }
