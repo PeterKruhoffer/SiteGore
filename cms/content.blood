@@ -21,7 +21,7 @@ priv fn add_item_pages(items: Vec<PublishedItem>, mut into: Refs) {
 
 pub fn content_of(snap: Snapshot, drafts: bool) -> Content needs { sql.Db } fails { sql.Error, Fault } {
     let refs = page_refs(snap.page, snap.template, snap.component_types)
-    let items = resolve_items(refs.items, drafts)?
+    let items = resolve_items(refs.items, drafts, snap.page.language)?
     add_item_pages(items, mut refs)
     let all = languages()?
     Content {

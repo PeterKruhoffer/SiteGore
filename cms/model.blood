@@ -126,6 +126,18 @@ pub struct Item {
     fields: std.json.Value,
     revision: i64,
     published_revision: Option<i64> = .None,
+    /// Its text in the site's other languages. A save without this keeps what is stored.
+    @std.Json(omit_empty: true) translations: Option<Vec<ItemTranslation>> = .None,
+}
+
+/// An item's name and texts in another language. What is empty here shows as in the main language.
+@derive(Eq, std.Json)
+pub struct ItemTranslation {
+    language: str,
+    @std.Json(omit_empty: true) name: str = "",
+    fields: std.json.Value,
+    /// The [[item_digest]] of the main language this was last brought in step with.
+    @std.Json(omit_empty: true) source: str = "",
 }
 
 @derive(Eq, std.Json, sql.Row)

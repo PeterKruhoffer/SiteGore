@@ -53,6 +53,7 @@ pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.
     let k = known()?
     let .Some(def) = k.item_type(old.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
     item.fields = convert_markup(def.fields, item.fields)
+    item.translations = kept_translations(item, old, def, languages()?)?
     for p in check_item(item, def, k) { if !p.missing { fail .Bad { message: p.message.clone() } } }
     item.type_id = old.type_id.clone()
     item.revision = old.revision + 1
@@ -67,8 +68,7 @@ pub fn publish_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, 
     if item.revision != revision { fail .Conflict { message: "It changed after you opened it. Reload to see the latest version" } }
     let def = ready_type(item)?
     item.published_revision = .Some(revision)
-    let refs = Refs {}
-    collect_refs(def.fields, item.fields, mut refs)
+    let refs = item_refs(item, def)
     let doc = std.json.encode<ItemSnapshot>(ItemSnapshot { item: item.clone(), item_type: def, media: media_by_ids(refs.media)? })
     let _ = sql"INSERT INTO live_items(item_id, type_id, doc) VALUES($id, ${item.type_id}, $doc) ON CONFLICT (item_id) DO UPDATE SET doc = excluded.doc".exec()?
     let item_doc = std.json.encode<Item>(item)
@@ -144,6 +144,7 @@ pub fn restore_item(actor: Actor, id: str, entry: i64) -> Item needs { sql.Db, s
     let ItemSnapshot { item: old, .. } = from_doc<ItemSnapshot>(doc)?
     item.name = old.name.clone()
     item.fields = old.fields.clone()
+    item.translations = .Some(old.translations ?? [])
     save_item(actor, move item)?
 }
 
@@ -172,16 +173,16 @@ fn draft_users(k: Known, matches: Refs -> bool) -> Vec<str> needs { sql.Db } fai
 }
 
 /// Live items as sites get them, starting from `ids` and following references between items.
-/// Each comes once, sorted by ID. With `drafts`, current drafts take the place of live versions.
-pub fn resolve_items(ids: Vec<str>, drafts: bool) -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
+/// Each comes once, sorted by ID, in `language` as pages store it. With `drafts`, current drafts take the place of live versions.
+pub fn resolve_items(ids: Vec<str>, drafts: bool, language: str = "") -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
     let out: Vec<PublishedItem> = []
     let seen: Vec<str> = ids.clone()
     let next = ids.clone()
     while next.len() > 0 {
-        let found = if drafts { draft_items(next)? } else {
+        let found = if drafts { draft_items(next, language)? } else {
             let rows = sql"SELECT doc FROM live_items WHERE item_id IN ${sql.list(next)}".query_as<DocRow>()?
             let live: Vec<PublishedItem> = []
-            for row in rows { live.push(published_item(from_doc<ItemSnapshot>(row.doc)?)) }
+            for row in rows { live.push(published_item(from_doc<ItemSnapshot>(row.doc)?, language)) }
             live
         }
         next = []
@@ -201,23 +202,23 @@ pub fn resolve_items(ids: Vec<str>, drafts: bool) -> Vec<PublishedItem> needs { 
     out
 }
 
-pub fn published_item(s: ItemSnapshot) -> PublishedItem {
+pub fn published_item(s: ItemSnapshot, language: str = "") -> PublishedItem {
+    let (name, fields) = item_in(s.item, s.item_type, language)
     PublishedItem {
-        id: s.item.id.clone(), type_id: s.item.type_id.clone(), name: s.item.name.clone(), fields: s.item.fields.clone(),
+        id: s.item.id.clone(), type_id: s.item.type_id.clone(), name, fields,
         revision: s.item.revision, definitions: s.item_type.fields.clone(), media: s.media.clone(),
     }
 }
 
-fn draft_items(ids: Vec<str>) -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
+fn draft_items(ids: Vec<str>, language: str = "") -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
     let out: Vec<PublishedItem> = []
     for row in sql"SELECT doc FROM items WHERE id IN ${sql.list(ids)}".query_as<DocRow>()? {
         let item = from_doc<Item>(row.doc)?
         let .Some(def) = k.item_type(item.type_id) else { continue }
-        let refs = Refs {}
-        collect_refs(def.fields, item.fields, mut refs)
+        let refs = item_refs(item, def)
         let changed = item.published_revision != .Some(item.revision)
-        out.push(PublishedItem { unpublished: if changed { .Some(true) } else { .None }, ..published_item(ItemSnapshot { item, item_type: def, media: media_by_ids(refs.media)? }) })
+        out.push(PublishedItem { unpublished: if changed { .Some(true) } else { .None }, ..published_item(ItemSnapshot { item, item_type: def, media: media_by_ids(refs.media)? }, language) })
     }
     out
 }

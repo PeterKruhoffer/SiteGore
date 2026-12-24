@@ -46,13 +46,16 @@ pub fn save_languages(actor: Actor, next: Vec<Language>) -> () needs { sql.Db } 
         check_language(next[i])?
         for j in 0..i { if next[j].code.lower() == next[i].code.lower() { fail .Bad { message: "${next[i].code} is listed twice" } } }
     }
-    let used = sql.column<str>(sql"SELECT DISTINCT language FROM pages WHERE language <> '' UNION SELECT DISTINCT language FROM snapshots WHERE language <> ''")?
+    let used = sql.column<str>(sql"SELECT DISTINCT language FROM pages WHERE language <> ''")?
+    for row in sql"SELECT doc FROM items WHERE strpos(doc, '\"translations\"') > 0".query_as<DocRow>()? {
+        for t in from_doc<Item>(row.doc)?.translations ?? [] { if !used.contains(t.language) { used.push(t.language.clone()) } }
+    }
     let before = languages()?
     if used.len() > 0 && (next.len() == 0 || next[0].code != before[0].code) {
-        fail .Conflict { message: "The main language cannot change while there are pages in other languages" }
+        fail .Conflict { message: "The main language cannot change while there is content in other languages" }
     }
     for code in used {
-        if !next.any({ l => l.code == code }) { fail .Conflict { message: "There are still pages in the language $code. Delete them first" } }
+        if !next.any({ l => l.code == code }) { fail .Conflict { message: "There is still content in the language $code. Delete it first" } }
     }
     set_setting("languages", if next.len() == 0 { "" } else { std.json.encode<Vec<Language>>(next) })?
     // Sites read the codes with their content.
@@ -91,8 +94,9 @@ fn note_source(id: str, source: Page) -> () needs { sql.Db } fails { sql.Error }
         """.exec()?
 }
 
-/// Refuses a second page in one language of a group.
+/// Refuses a page in a language the site does not have, and a second one in a language of its group.
 fn claim_language(page: Page) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if page.language.len() > 0 { let _ = stored_language(languages()?, page.language)? }
     let taken = sql"SELECT slug FROM pages WHERE id <> ${page.id} AND translation_group = ${page.group()} AND language = ${page.language}".scalar_opt<str>()?
     if taken is .Some(slug) { fail .Conflict { message: "$slug is already the version in that language" } }
 }
@@ -134,7 +138,6 @@ pub fn create_translation(actor: Actor, id: str, code: str, title: str, slug: st
     page.published_revision = .None
     page.language = language
     page.translation_group = source.group()
-    claim_language(page)?
     claim_paths(actor, page, .None)?
     store_page(actor, page, known()?)?
     note_source(page.id, source)?
@@ -191,4 +194,76 @@ fn version_paths(page: Page) -> Vec<str> needs { sql.Db } fails { sql.Error } {
         SELECT slug FROM snapshots WHERE translation_group = ${page.group()} AND page_id <> ${page.id}
         UNION SELECT a.path FROM live_aliases a JOIN snapshots s ON s.page_id = a.page_id WHERE s.translation_group = ${page.group()} AND s.page_id <> ${page.id}
         """)?
+}
+
+/// The fields of shared content that can differ by language. The others, such as a price or a date,
+/// are the same in all.
+pub fn translatable(defs: Vec<Field>) -> Vec<Field> {
+    [f.clone() for f in defs if !(f.kind is .Boolean | .Number | .Date | .Select | .Item | .Items)]
+}
+
+/// An item's name and fields in `language`, as pages store it.
+fn item_in(item: Item, def: ItemType, language: str) -> (str, std.json.Value) {
+    let .Some(t) = (item.translations ?? []).find({ t => t.language == language }) else { return (item.name.clone(), item.fields.clone()) }
+    let fields = item.fields.clone()
+    for f in translatable(def.fields) {
+        let value = t.fields.get_view(f.name)
+        if is_empty_value(f.kind, value) { continue }
+        if value is .Some(v) { fields = with_value(fields, f.name, v.to_owned()) }
+    }
+    (if t.name.trim().len() > 0 { t.name.clone() } else { item.name.clone() }, fields)
+}
+
+/// Everything an item refers to, in every language.
+fn item_refs(item: Item, def: ItemType) -> Refs {
+    let refs = Refs {}
+    collect_refs(def.fields, item.fields, mut refs)
+    for t in item.translations ?? [] { collect_refs(def.fields, t.fields, mut refs) }
+    refs
+}
+
+/// Names what an item says in the main language, in the fields that are translated.
+pub fn item_digest(item: Item, def: ItemType) -> str {
+    let texts = std.json.object()
+    texts.push("name", std.json.Value.Str(item.name.clone()))
+    for f in translatable(def.fields) { if item.fields.get_view(f.name) is .Some(v) { texts.push("f.${f.name}", v.to_owned()) } }
+    sha256_hex(texts.finish().encode())
+}
+
+/// The translations a save of `item` stores: those it sends, or without any the ones it had. A new
+/// one starts in step with the main language as it is now.
+fn kept_translations(item: Item, old: Item, def: ItemType, all: Vec<Language>) -> Option<Vec<ItemTranslation>> fails { Fault } {
+    let .Some(sent) = item.translations else { return old.translations.clone() }
+    let out: Vec<ItemTranslation> = []
+    for t in sent {
+        if stored_language(all, t.language)?.len() == 0 { fail .Bad { message: "The main language is the item itself, not a translation" } }
+        if out.any({ x => x.language == t.language }) { fail .Bad { message: "${t.language} is listed twice" } }
+        out.push(ItemTranslation {
+            language: t.language.clone(), name: t.name.trim(), fields: convert_markup(def.fields, t.fields),
+            source: if t.source.len() > 0 { t.source.clone() } else { item_digest(item, def) },
+        })
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Adds the languages an import names that the site does not have yet.
+fn import_languages(actor: Actor, sent: Vec<Language>) -> bool needs { sql.Db } fails { sql.Error, Fault } {
+    let all = languages()?
+    if sent.len() == 0 { return false }
+    if all.len() > 0 && all[0].code != sent[0].code { fail .Conflict { message: "The main language is ${all[0].code} here and ${sent[0].code} in the file" } }
+    let next = all.clone()
+    for l in sent { if !next.any({ x => x.code == l.code }) { next.push(l.clone()) } }
+    if next == all { return false }
+    save_languages(actor, next)?
+    true
+}
+
+/// Takes the translations among `pages` that have no source on record to be in step with the page
+/// their group is named after, so that later changes to it show.
+fn note_imported(pages: Vec<Page>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    for page in pages {
+        if page.translation_group.len() == 0 || page.translation_group == page.id { continue }
+        if sql"SELECT source_id FROM translation_sources WHERE page_id = ${page.id}".scalar_opt<str>()? is .Some(_) { continue }
+        if sql"SELECT doc FROM pages WHERE id = ${page.translation_group}".scalar_opt<str>()? is .Some(doc) { note_source(page.id, from_doc<Page>(doc)?)? }
+    }
 }

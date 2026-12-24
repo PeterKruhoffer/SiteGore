@@ -88,7 +88,7 @@ pub fn Query.parse(raw: str, of_pages: bool) -> Query fails { Fault } {
             q.types.push(value)
         } else if key == "token" && !of_pages {
             q.token = .Some(value)
-        } else if key == "language" && of_pages {
+        } else if key == "language" {
             q.language = .Some(value)
         } else if key == "limit" {
             q.limit = std.num.parse_u64(value) ?? 0
@@ -259,18 +259,19 @@ pub fn query_pages(q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } f
         pages.push(PageSummary { id: page.id, title: page.title, slug: page.slug, template_id: page.template_id, revision: page.revision, fields, language: language_code(all, page.language) })
     }
     media.sort_by { a, b => a.id.cmp(b.id) }
-    let items = resolve_items(refs.items, false)?
+    let items = resolve_items(refs.items, false, wanted ?? "")?
     for item in items { collect_refs(item.definitions, item.fields, mut refs) }
     Listing { pages, total, offset: q.offset, limit: q.limit, media, links: live_links(refs.pages, wanted ?? "")?, items }
 }
 
 pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails { sql.Error, Fault } {
     let all: Vec<PublishedItem> = []
+    let language: str = match q.language { .Some(code) => stored_language(languages()?, code)?, .None => "" }
     if drafts {
         let ids = sql.column<str>(sql"SELECT id FROM items")?
-        if ids.len() > 0 { all = draft_items(ids)? }
+        if ids.len() > 0 { all = draft_items(ids, language)? }
     } else {
-        for row in sql"SELECT doc FROM live_items".query_as<DocRow>()? { all.push(published_item(from_doc<ItemSnapshot>(row.doc)?)) }
+        for row in sql"SELECT doc FROM live_items".query_as<DocRow>()? { all.push(published_item(from_doc<ItemSnapshot>(row.doc)?, language)) }
     }
     if q.types.len() > 0 { all.retain({ i => q.types.contains(i.type_id) }) }
     let entries: Vec<Entry> = []
@@ -284,7 +285,7 @@ pub fn query_items(q: Query, drafts: bool) -> ItemListing needs { sql.Db } fails
         collect_refs(item.definitions, item.fields, mut refs)
         items.push(item)
     }
-    let related = resolve_items(refs.items, drafts)?
+    let related = resolve_items(refs.items, drafts, language)?
     for item in related { collect_refs(item.definitions, item.fields, mut refs) }
-    ItemListing { items, total, offset: q.offset, limit: q.limit, related, links: live_links(refs.pages, "")? }
+    ItemListing { items, total, offset: q.offset, limit: q.limit, related, links: live_links(refs.pages, language)? }
 }

@@ -26,6 +26,11 @@ pub fn page_text(page: Page, template: Template, types: Vec<ComponentType>) -> s
 pub fn item_text(item: Item, def: ItemType) -> str {
     let out = ""
     add_text(mut out, def.fields, item.fields)
+    for t in item.translations ?? [] {
+        out.push(t.name)
+        out.push("\n")
+        add_text(mut out, def.fields, t.fields)
+    }
     clip(out)
 }
 

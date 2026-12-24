@@ -30,6 +30,8 @@ pub struct Bundle {
     sitegore: i64 = 1,
     parts: Vec<str> = [],
     @std.Json(omit_empty: true) under: str = "",
+    /// The site's languages, main language first, with `structure`; none while it has one.
+    @std.Json(omit_empty: true) languages: Vec<Language> = [],
     @std.Json(omit_empty: true) item_types: Vec<ItemType> = [],
     @std.Json(omit_empty: true) component_types: Vec<ComponentType> = [],
     @std.Json(omit_empty: true) templates: Vec<Template> = [],
@@ -73,6 +75,7 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
     let out = Bundle { parts: parts.clone(), under: under.clone() }
     let k = known()?
     if parts.contains("structure") {
+        out.languages = languages()?
         out.item_types = k.item_types.clone()
         out.component_types = k.component_types.clone()
         out.templates = k.templates.clone()
@@ -104,8 +107,7 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
             let id = refs.items[from].clone()
             if items.find({ i => i.id == id }) is .Some(item) {
                 if k.item_type(item.type_id) is .Some(def) {
-                    let r = Refs {}
-                    collect_refs(def.fields, item.fields, mut r)
+                    let r = item_refs(item, def)
                     for x in r.items { if !refs.items.contains(x) { refs.items.push(x.clone()) } }
                     for x in r.media { if !refs.media.contains(x) { refs.media.push(x.clone()) } }
                 }
@@ -118,8 +120,7 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
     } else {
         for item in items {
             if k.item_type(item.type_id) is .Some(def) {
-                let r = Refs {}
-                collect_refs(def.fields, item.fields, mut r)
+                let r = item_refs(item, def)
                 for x in r.media { if !refs.media.contains(x) { refs.media.push(x.clone()) } }
             }
         }
@@ -187,6 +188,8 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
         if added { changes.push(Change { kind: "media", id: f.id.clone(), name: f.filename.clone(), change: "add" }) } else { unchanged += 1 }
     }
 
+    if import_languages(actor, b.languages)? { changes.push(Change { kind: "languages", id: "languages", name: "Languages", change: "update" }) }
+
     // Definitions go in as they are, so that they may accept each other; the admin's save
     // functions check each once everything is in place.
     let k = known()?
@@ -200,7 +203,10 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
     // Rich text written as Markdown or HTML becomes documents, under the definitions just put.
     let k_in = known()?
     for i in 0..b.items.len() {
-        if k_in.item_type(b.items[i].type_id) is .Some(t) { b.items[i].fields = convert_markup(t.fields, b.items[i].fields) }
+        if k_in.item_type(b.items[i].type_id) is .Some(t) { 
+            b.items[i].fields = convert_markup(t.fields, b.items[i].fields)
+            if b.items[i].translations is .Some(_) { b.items[i].translations = kept_translations(b.items[i], b.items[i], t, languages()?)? }
+        }
     }
     for i in 0..b.pages.len() { convert_page_markup(mut b.pages[i], k_in) }
 
@@ -212,12 +218,14 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
         match found {
             .Some(old) => {
                 if old.type_id != item.type_id { fail .Conflict { message: "${item.name} is a ${old.type_id} here and a ${item.type_id} in the file" } }
-                if old.name == item.name && old.fields == item.fields {
+                // A file from before languages says nothing about them.
+                let translations = if item.translations is .Some(t) { Option.Some(t.clone()) } else { old.translations.clone() }
+                if old.name == item.name && old.fields == item.fields && (old.translations ?? []) == (translations ?? []) {
                     unchanged += 1
                     continue
                 }
                 changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "update" })
-                store_item(actor, Item { revision: old.revision + 1, published_revision: old.published_revision, ..item.clone() })?
+                store_item(actor, Item { revision: old.revision + 1, published_revision: old.published_revision, translations, ..item.clone() })?
             },
             .None => {
                 changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "add" })
@@ -252,8 +260,10 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
                 befores.push(.None)
             },
         }
+        claim_language(next)?
         store_page(actor, next, k_in)?
     }
+    note_imported(b.pages)?
 
     // Now that everything is in place: the definitions through the admin's own saves, which
     // also check every draft against them, then each imported page's paths and values.

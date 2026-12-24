@@ -75,13 +75,15 @@ priv fn live(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> ht
     if route == "items/{id}" {
         let id = req.param(0) ?? ""
         let drafts = item_drafts(param(req, "token"))?
-        let found = resolve_items([id.clone()], drafts)?
+        let code = param(req, "language")
+        let language = if code.len() > 0 { stored_language(languages()?, code)? } else { "" }
+        let found = resolve_items([id.clone()], drafts, language)?
         let .Some(item) = found.find({ i => i.id == id }) else { return api_error(404, "no such item is live") }
         found.retain({ i => i.id != id })
         let refs = Refs {}
         collect_refs(item.definitions, item.fields, mut refs)
         for other in found { collect_refs(other.definitions, other.fields, mut refs) }
-        return http.Response.json<OneItem>(200, OneItem { item, related: found, links: live_links(refs.pages, "")? })
+        return http.Response.json<OneItem>(200, OneItem { item, related: found, links: live_links(refs.pages, language)? })
     }
     if route == "preview" {
         let .Some(p) = read_preview_token(param(req, "token"))? else { return api_error(403, "the preview link is invalid or has expired") }

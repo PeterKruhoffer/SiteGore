@@ -132,3 +132,89 @@ test "sites find a page's other versions and links lead to the reader's language
         }
     }
 }
+
+test "shared content shows in the reader's language, and otherwise in the main one" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                danish_and_english()?
+                save_item_type(boss(), ItemType { id: "author", name: "Author", fields: [
+                    text_field("role", "Role", .Text, true), text_field("bio", "Bio", .Textarea), text_field("born", "Born", .Date),
+                ] })?
+                let made = create_item(boss(), "author", "Vera")?
+                made.fields = values([("role", "Skribent"), ("bio", "Bor i Aarhus"), ("born", "1980-01-01")])
+                made.translations = .Some([ItemTranslation { language: "en", fields: values([("role", "Writer"), ("born", "1999-09-09")]) }])
+                let saved = save_item(boss(), made)?
+                publish_item(boss(), saved.id, saved.revision)?
+
+                let en = resolve_items([saved.id.clone()], false, "en")?[0]
+                assert en.name == "Vera"
+                assert text_of(en.fields, "role") == "Writer"
+                assert text_of(en.fields, "bio") == "Bor i Aarhus"
+                // A date is the same in every language, whatever a client sends.
+                assert text_of(en.fields, "born") == "1980-01-01"
+                assert text_of(resolve_items([saved.id.clone()], false)?[0].fields, "role") == "Skribent"
+                assert query_items(Query.parse("language=en&field.role=Writer", false)?, false)?.total == 1
+
+                // A client from before languages leaves the translations out, which keeps them.
+                let plain = load_item(saved.id)?
+                plain.translations = .None
+                plain.fields = with_value(plain.fields, "role", std.json.Value.Str("Redaktør"))
+                let kept = save_item(boss(), plain)?
+                let .Some(def) = known()?.item_type("author") else { fail Fault.Missing }
+                assert (kept.translations ?? []).len() == 1
+                assert (kept.translations ?? [])[0].source != item_digest(kept, def)
+                let cannot: Option<bool> = try { save_languages(boss(), [Language { code: "da", name: "Dansk" }])?; true }
+                assert cannot is .None
+            }
+        }
+    }
+}
+
+test "a deleted translation comes back linked, and an import brings links along" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                danish_and_english()?
+                let about = page_at("Om os", "/om-os")?
+                let en = create_translation(boss(), about.id, "en", "About us", "")?
+                let file = export_bundle(boss(), ["content"], "")?
+                delete_page(boss(), en.id)?
+                let _ = restore_from_trash(boss(), en.id)?
+                assert load_page(boss(), en.id)?.group() == about.id
+
+                // Its place taken meanwhile, the deleted one cannot come back.
+                delete_page(boss(), en.id)?
+                let other = create_translation(boss(), about.id, "en", "About", "/en/about")?
+                let refused = try { let _ = restore_from_trash(boss(), en.id)?; false } catch { Fault.Conflict { message } => message.contains("already the version"), _ => false }
+                assert refused
+                delete_page(boss(), other.id)?
+
+                let plan = import_bundle(boss(), file.clone(), false)?
+                assert plan.changes.any({ c => c.id == en.id && c.change == "add" })
+                assert load_page(boss(), en.id)?.group() == about.id
+                let edited = load_page(boss(), about.id)?
+                edited.title = "Om butikken"
+                let _ = save_page(boss(), edited)?
+                publish_now(about)?
+                assert outdated_translations()?.contains(en.id)
+
+                file.pages[0].language = "de"
+                let unknown = try { let _ = import_bundle(boss(), file, false)?; false } catch { Fault.Bad { message } => message.contains("no language"), _ => false }
+                assert unknown
+            }
+        }
+    }
+}

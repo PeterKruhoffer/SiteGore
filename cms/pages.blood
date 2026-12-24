@@ -89,6 +89,7 @@ pub fn create_page(actor: Actor, title: str, slug: str, template_id: str) -> Pag
 
 /// Checks the page's path and aliases, that the actor may use them, and that nothing else does.
 priv fn claim_paths(actor: Actor, page: Page, before: Option<Page>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    claim_language(page)?
     check_path(page.slug)?
     if !actor.can_edit(page.slug) { fail .Forbidden { message: "You have no access to ${page.slug}" } }
     let paths: Vec<str> = [page.slug.clone()]
@@ -195,9 +196,7 @@ fn item_users(k: Known, matches: Refs -> bool) -> Vec<str> needs { sql.Db } fail
     for row in sql"SELECT doc FROM items ORDER BY name".query_as<DocRow>()? {
         let item = from_doc<Item>(row.doc)?
         let .Some(def) = k.item_type(item.type_id) else { continue }
-        let refs = Refs {}
-        collect_refs(def.fields, item.fields, mut refs)
-        if matches(refs) { out.push(item.name.clone()) }
+        if matches(item_refs(item, def)) { out.push(item.name.clone()) }
     }
     out
 }
