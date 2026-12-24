@@ -42,9 +42,10 @@ priv fn held_by_review(actor: Actor, status: str) -> str {
     ""
 }
 
-/// Everything `page` can be published with. Without `with_below`, only its shared content.
-pub fn publish_plan(actor: Actor, page: Page, with_below: bool) -> Together needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known()?
+/// Everything `page` can be published with. Without `with_below`, only its shared content. `k` is as
+/// for [[save_page]].
+pub fn publish_plan(actor: Actor, page: Page, with_below: bool, k: Option<Known> = .None) -> Together needs { sql.Db } fails { sql.Error, Fault } {
+    let k = match k { .Some(before) => before, .None => known()? }
     let plan = Together { below: [], current: 0, items: [] }
     let ready: Vec<Page> = [page.clone()]
     if with_below {
@@ -205,11 +206,12 @@ pub fn publish_together(actor: Actor, id: str, revision: i64, below: Vec<Chosen>
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
     need_publisher(actor)?
-    let plan = publish_plan(actor, load_page(actor, id)?, below.len() > 0)?
+    let k = known()?
+    let plan = publish_plan(actor, load_page(actor, id)?, below.len() > 0, .Some(k.clone()))?
     let pages = check_pages(plan, id, revision, below)?
     let ids = [p.id.clone() for p in pages]
     check_items(plan, items, ids)?
-    for p in pages { publish_page(actor, p.id, p.revision, publish_at, unpublish_at)? }
+    for p in pages { publish_page(actor, p.id, p.revision, publish_at, unpublish_at, .Some(k.clone()))? }
     release_items(actor, plan, items, ids, publish_at is .Some(_))?
 }
 

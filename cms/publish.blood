@@ -149,15 +149,15 @@ priv fn same_revision(page: Page, revision: i64) -> () fails { Fault } {
     if page.revision != revision { fail .Conflict { message: "The page changed after you opened it. Reload to see the latest version" } }
 }
 
-/// Publishes the saved draft now, or at `publish_at`.
-pub fn publish_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64>, unpublish_at: Option<i64>) -> ()
+/// Publishes the saved draft now, or at `publish_at`. `k` is as for [[save_page]].
+pub fn publish_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64>, unpublish_at: Option<i64>, k: Option<Known> = .None) -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
     need_publisher(actor)?
     check_times(publish_at, unpublish_at)?
     let page = load_page(actor, id)?
     same_revision(page, revision)?
-    let snap = snapshot_page(page, known()?)?
+    let snap = snapshot_page(page, match k { .Some(before) => before, .None => known()? })?
     match publish_at {
         .None => go_live(actor.id, move snap, unpublish_at, "")?,
         .Some(at) => {

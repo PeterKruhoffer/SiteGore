@@ -139,8 +139,9 @@ pub fn delete_media(actor: Actor, id: str) -> () needs { sql.Db, Files } fails {
 struct FileRow { content_type: str, filename: str, size: i64 }
 
 /// How much of a file one query reads. A pooled PostgreSQL connection keeps the buffer of the
-/// largest answer it ever got and pays for it on every later query, so one 10 MB read made the
-/// whole CMS about a hundred times slower until it restarted.
+/// largest answer it ever got, and Blood 0.0.22 still copies it each time a query takes the
+/// connection from the pool, so one 10 MB read made the whole CMS about a hundred times slower until
+/// it restarted.
 pub const READ_SLICE: i64 = 64 * 1024
 
 /// Deletes a deleted file's bytes from the store. Runs after the deletion is committed, so that a

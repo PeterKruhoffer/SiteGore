@@ -119,24 +119,26 @@ priv fn claim_paths(actor: Actor, page: Page, before: Option<Page>) -> () needs 
     }
 }
 
-/// The title of another page whose draft uses `path` as its path or an alias.
+/// The title of another page whose draft uses `path` as its path or an alias. Sorted, because with a
+/// bare `LIMIT 1` PostgreSQL may read every page instead of the two indexes.
 fn draft_holding(id: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT title FROM pages WHERE id <> $id AND (slug = $path OR aliases @> to_jsonb($path::text)) LIMIT 1".scalar_opt<str>()?
+    sql"SELECT title FROM pages WHERE id <> $id AND (slug = $path OR aliases @> to_jsonb($path::text)) ORDER BY title LIMIT 1".scalar_opt<str>()?
 }
 
 /// Saves an edited draft. `page.revision` is the revision the edit started from. A changed path
-/// takes every page below it along. Undo brings back the draft it replaces, whoever saves.
-pub fn save_page(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+/// takes every page below it along. Undo brings back the draft it replaces, whoever saves. `k` is
+/// what [[known]] said earlier in this transaction, if it did.
+pub fn save_page(actor: Actor, move page: Page, k: Option<Known> = .None) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let old = load_page(actor, page.id)?
-    let saved = write_draft(actor, move page)?
+    let saved = write_draft(actor, move page, k)?
     remember_draft(old)?
     saved
 }
 
-fn write_draft(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+fn write_draft(actor: Actor, move page: Page, k: Option<Known> = .None) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let old = load_page(actor, page.id)?
     if old.revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
-    let k = known()?
+    let k = match k { .Some(before) => before, .None => known()? }
     convert_page_markup(mut page, k)
     for p in check_page(page, k) {
         if !p.missing { fail .Bad { message: p.message.clone() } }

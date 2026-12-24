@@ -233,7 +233,7 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
         let next = page_from_form(page, f, k)?
         let anchor = change_components(mut next, k, verb, parts)?
         if next != page {
-            page = save_page(actor, move next)?
+            page = save_page(actor, move next, .Some(k.clone()))?
         }
         if anchor.len() > 0 { return redirect("$to#$anchor") }
         if quick {
