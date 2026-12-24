@@ -27,11 +27,11 @@ priv fn store_item(actor: Actor, item: Item) -> () needs { sql.Db, std.sys.Clock
         """.exec()?
 }
 
-priv fn item_history(item: Item, event: str, actor: Actor, doc: Option<str>, note: str = "") -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn item_history(item: Item, event: str, by: str, doc: Option<str>, note: str = "") -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at = now()
     let _ = sql"""
         INSERT INTO history(item_id, event, revision, title, slug, by_member, at, doc, note)
-        VALUES(${item.id}, $event, ${item.revision}, ${item.name}, '', ${actor.id}, $at, $doc, $note)
+        VALUES(${item.id}, $event, ${item.revision}, ${item.name}, '', $by, $at, $doc, $note)
         """.exec()?
 }
 
@@ -65,17 +65,42 @@ pub fn publish_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, 
     if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator publishes shared content" } }
     let item = load_item(id)?
     if item.revision != revision { fail .Conflict { message: "It changed after you opened it. Reload to see the latest version" } }
+    item_live(actor.id, snapshot_item(item)?, "")?
+}
+
+/// The draft exactly as publishing would put it live. Fails while something required is missing.
+priv fn snapshot_item(item: Item) -> ItemSnapshot needs { sql.Db } fails { sql.Error, Fault } {
     let def = ready_type(item)?
-    item.published_revision = .Some(revision)
     let refs = Refs {}
     collect_refs(def.fields, item.fields, mut refs)
-    let doc = std.json.encode<ItemSnapshot>(ItemSnapshot { item: item.clone(), item_type: def, media: media_by_ids(refs.media)? })
-    let _ = sql"INSERT INTO live_items(item_id, type_id, doc) VALUES($id, ${item.type_id}, $doc) ON CONFLICT (item_id) DO UPDATE SET doc = excluded.doc".exec()?
-    let item_doc = std.json.encode<Item>(item)
-    let _ = sql"UPDATE items SET doc = $item_doc, published_revision = $revision WHERE id = $id".exec()?
-    let _ = sql"UPDATE item_reviews SET status = 'approved', reviewed_by = ${actor.id} WHERE item_id = $id AND status = 'submitted' AND revision <= $revision".exec()?
-    item_history(item, "published", actor, .Some(doc))?
+    ItemSnapshot { item: item.clone(), item_type: def, media: media_by_ids(refs.media)? }
+}
+
+/// Puts `snap` live in place of what the item had, and tells the webhooks.
+priv fn item_live(by: str, move snap: ItemSnapshot, via: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let id = snap.item.id.clone()
+    let revision = snap.item.revision
+    snap.item.published_revision = .Some(revision)
+    let doc = std.json.encode<ItemSnapshot>(snap)
+    let _ = sql"INSERT INTO live_items(item_id, type_id, doc) VALUES($id, ${snap.item.type_id}, $doc) ON CONFLICT (item_id) DO UPDATE SET doc = excluded.doc".exec()?
+    // A scheduled version can be older than the draft, which stays as it is.
+    let draft = load_item(id)?
+    draft.published_revision = .Some(revision)
+    let _ = sql"UPDATE items SET doc = ${std.json.encode<Item>(draft)}, published_revision = $revision WHERE id = $id".exec()?
+    let _ = sql"UPDATE item_reviews SET status = 'approved', reviewed_by = $by WHERE item_id = $id AND status = 'submitted' AND revision <= $revision".exec()?
+    item_history(snap.item, "published", by, .Some(doc), via)?
     announce(Event { event: "item.published", item_id: .Some(id.clone()), revision: .Some(revision), paths: paths_showing(id)? })?
+}
+
+/// Keeps the item as it is now with a scheduled page, to go live when the page does.
+fn schedule_item(page_id: str, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let doc = std.json.encode<ItemSnapshot>(snapshot_item(load_item(id)?)?)
+    let _ = sql"INSERT INTO schedule_items(page_id, item_id, doc) VALUES($page_id, $id, $doc)".exec()?
+}
+
+/// Publishes what waited with a page that just went live, unless the same or a later version is live.
+fn item_due(by: str, move snap: ItemSnapshot) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    if (load_item(snap.item.id)?.published_revision ?? 0) < snap.item.revision { item_live(by, move snap, "schedule")? }
 }
 
 /// The item's type, once nothing required is missing.
@@ -107,7 +132,7 @@ pub fn submit_item(actor: Actor, id: str, revision: i64) -> () needs { sql.Db, s
         ON CONFLICT (item_id) DO UPDATE SET submission_id = excluded.submission_id, revision = excluded.revision, status = excluded.status,
             submitted_by = excluded.submitted_by, submitted_at = excluded.submitted_at, feedback = '', reviewed_by = NULL
         """.exec()?
-    item_history(item, "submitted", actor, .None)?
+    item_history(item, "submitted", actor.id, .None)?
 }
 
 /// Publishes exactly the submission the reviewer looked at, or sends it back.
@@ -122,7 +147,7 @@ pub fn decide_item_review(actor: Actor, id: str, submission: str, approve: bool,
     if !approve && feedback.trim().len() == 0 { fail .Bad { message: "Say what needs to change" } }
     let status = if approve { "approved" } else { "changes_requested" }
     let _ = sql"UPDATE item_reviews SET status = $status, feedback = $feedback, reviewed_by = ${actor.id} WHERE item_id = $id".exec()?
-    item_history(item, status, actor, .None, feedback)?
+    item_history(item, status, actor.id, .None, feedback)?
     if approve { publish_item(actor, id, item.revision)? }
 }
 
@@ -130,11 +155,13 @@ pub fn unpublish_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock
     if !actor.can_publish() { fail .Forbidden { message: "A reviewer or administrator unpublishes shared content" } }
     let item = load_item(id)?
     let paths = paths_showing(id)?
+    // By hand, it goes offline for good: a page on a schedule would bring it back.
+    let _ = sql"DELETE FROM schedule_items WHERE item_id = $id".exec()?
     if sql"DELETE FROM live_items WHERE item_id = $id".exec()? == 0 { return }
     item.published_revision = .None
     let doc = std.json.encode<Item>(item)
     let _ = sql"UPDATE items SET doc = $doc, published_revision = NULL WHERE id = $id".exec()?
-    item_history(item, "unpublished", actor, .None)?
+    item_history(item, "unpublished", actor.id, .None)?
     announce(Event { event: "item.unpublished", item_id: .Some(id.clone()), paths })?
 }
 

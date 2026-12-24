@@ -1,0 +1,186 @@
+/// Publishing pages and shared content together, against PostgreSQL.
+namespace sitegore
+
+fn pick(p: Page) -> Chosen { Chosen { id: p.id.clone(), revision: p.revision } }
+fn pick_item(i: Item) -> Chosen { Chosen { id: i.id.clone(), revision: i.revision } }
+
+test "a moved section goes live with the pages below it, and one refused page stops them all" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed_members()?
+                save_template(boss(), Template { id: "strict", name: "Strict", fields: [Field { name: "lead", label: "Lead", kind: .Text, required: true }] })?
+                let top = page_at("Section", "/section")?
+                let kid = page_at("Kid", "/section/kid")?
+                let deep = page_at("Deep", "/section/kid/deep")?
+                let timed = page_at("Timed", "/section/timed")?
+                let _ = page_at("Beside", "/section-two")?
+                for p in [top.clone(), kid.clone(), deep.clone(), timed.clone()] { publish_now(p)? }
+                let gap = create_page(boss(), "Gap", "/section/gap", "strict")?
+                let moving = load_page(boss(), top.id)?
+                moving.slug = "/moved"
+                top = save_page(boss(), move moving)?
+                publish_page(boss(), timed.id, 2, .Some(T0 + 500), .None)?
+                let still = page_at("Still", "/moved/still")?
+                publish_now(still)?
+
+                let plan = publish_plan(boss(), top, true)?
+                assert plan.current == 1
+                assert [b.row.slug.clone() for b in plan.below] == ["/moved/gap", "/moved/kid", "/moved/kid/deep", "/moved/timed"]
+                assert plan.below[0].why == "Lead is required"
+                assert [b.row.id.clone() for b in plan.below if b.why.len() == 0] == [kid.id.clone(), deep.id.clone()]
+
+                // Through the form, whose transaction undoes the pages that went first.
+                let v = visit("admin")?
+                let to = "/admin/pages/${top.id}"
+                let form = [("do", "publish"), ("revision", "2"), ("below", "${kid.id}:2"), ("below", "${gap.id}:2")]
+                let refused = post(v, to, form)
+                assert refused.status == 409 && refused.body_text()?.contains("Gap cannot come along. Lead is required")
+                form[3] = ("below", "${timed.id}:2")
+                assert post(v, to, form).status == 409
+                form[3] = ("below", "${deep.id}:1")
+                assert post(v, to, form).status == 409
+                assert live_title("/section")? == "Section" && live_title("/section/kid")? == "Kid" && live_title("/moved")? == ""
+                form[3] = ("below", "${deep.id}:2")
+                let done = post(v, to, form)
+                assert done.status == 303 && (done.header("Location") ?? "").ends_with("?done=published-together")
+                assert live_title("/moved")? == "Section" && live_title("/moved/kid")? == "Kid" && live_title("/moved/kid/deep")? == "Deep"
+                assert live_content("/section/kid")? is .None
+                // The page with a time of its own keeps it.
+                assert live_title("/section/timed")? == "Timed"
+                advance(501)
+                let _ = run_due()?
+                assert live_title("/moved/timed")? == "Timed"
+            }
+        }
+    }
+}
+
+test "shared content that is not live is named, also inside other shared content, and goes live along" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let b = person("Bea", "")?
+                let a = person("Ann", b.id)?
+                let p = profile("/ann", a.id)?
+                let child = profile("/ann/child", b.id)?
+                let plan = publish_plan(boss(), p, true)?
+                assert [i.name.clone() for i in plan.items] == ["Ann", "Bea"]
+                assert plan.items[1].via == "Ann"
+                assert plan.items[0].pages == [p.id.clone()] && plan.items[1].pages == [p.id.clone(), child.id.clone()]
+                publish_together(boss(), p.id, p.revision, [], [pick_item(a), pick_item(b)], .None, .None)?
+                let .Some(live) = live_content("/ann")? else { assert false; return }
+                assert live.items.len() == 2
+                assert publish_plan(boss(), p, true)?.items.len() == 0
+                // Live with later edits is another thing than not live.
+                a = load_item(a.id)?
+                a.name = "Ann B"
+                a = save_item(boss(), move a)?
+                let ahead = publish_plan(boss(), p, false)?.items
+                assert ahead.len() == 1 && ahead[0].live && ahead[0].revision == a.revision
+                // Content no chosen page shows cannot ride along.
+                let other = person("Cy", "")?
+                let stray = try { publish_together(boss(), p.id, p.revision, [], [pick_item(other)], .None, .None)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert stray
+            }
+        }
+    }
+}
+
+test "shared content waits for the scheduled page, as it was, and stays behind when that is cancelled" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let a = person("Ann", "")?
+                let p = profile("/ann", a.id)?
+                let q = profile("/ann/more", a.id)?
+                let at: Option<i64> = .Some(T0 + 100)
+                publish_together(boss(), p.id, p.revision, [], [pick_item(a)], at, .None)?
+                assert resolve_items([a.id.clone()], false)?.len() == 0
+                cancel_schedule(boss(), p.id)?
+                advance(200)
+                let _ = run_due()?
+                assert load_item(a.id)?.published_revision is .None
+
+                at = .Some(T0 + 300)
+                publish_together(boss(), p.id, p.revision, [pick(q)], [pick_item(a)], at, .None)?
+                let edited = load_item(a.id)?
+                edited.name = "Ann, edited since"
+                let _ = save_item(boss(), move edited)?
+                advance(101)
+                let _ = run_due()?
+                assert live_content("/ann")? is .Some(_) && live_content("/ann/more")? is .Some(_)
+                assert resolve_items([a.id.clone()], false)?[0].name == "Ann"
+                let draft = load_item(a.id)?
+                assert draft.name == "Ann, edited since" && draft.published_revision == .Some(a.revision)
+
+                // Taken offline by hand, a schedule does not bring it back.
+                publish_together(boss(), p.id, p.revision, [], [pick_item(draft)], .Some(T0 + 400), .None)?
+                unpublish_item(boss(), a.id)?
+                advance(100)
+                let _ = run_due()?
+                assert resolve_items([a.id.clone()], false)?.len() == 0
+            }
+        }
+    }
+}
+
+test "an editor sends a group for review, and an approval can take the shared content along" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                person_types()?
+                let ed = editor(["/ann"])
+                let a = person("Ann", "")?
+                let p = profile("/ann", a.id)?
+                let q = profile("/ann/more", a.id)?
+                let direct = try { publish_together(ed, p.id, p.revision, [pick(q)], [pick_item(a)], .None, .None)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert direct
+                submit_together(ed, p.id, p.revision, [pick(q)], [pick_item(a)], .Some(T0 + 100), .None)?
+                assert live_page(p.id)? is .None && live_page(q.id)? is .None && load_item(a.id)?.published_revision is .None
+                let .Some(first) = review_of(p.id)? else { assert false; return }
+                let .Some(second) = review_of(q.id)? else { assert false; return }
+                assert first.publish_at == .Some(T0 + 100) && item_review_of(a.id)? is .Some(_)
+                // What waits is not sent twice; a reviewer may still publish it.
+                assert publish_plan(ed, p, true)?.below[0].why.len() > 0
+                assert publish_plan(reviewer(), p, true)?.below[0].why == ""
+                // What a reviewer sent back stays out of a group until someone edits it.
+                decide_review(reviewer(), q.id, second.submission_id, false, "Add a photo")?
+                assert publish_plan(boss(), p, true)?.below[0].why.len() > 0
+                let mine = try { approve_together(ed, p.id, first.submission_id, "", [pick_item(a)])?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert mine
+                approve_together(reviewer(), p.id, first.submission_id, "", [pick_item(a)])?
+                assert load_item(a.id)?.published_revision is .None
+                advance(101)
+                let _ = run_due()?
+                let .Some(live) = live_content("/ann")? else { assert false; return }
+                assert live.items.len() == 1
+            }
+        }
+    }
+}

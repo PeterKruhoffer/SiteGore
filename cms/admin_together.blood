@@ -1,0 +1,91 @@
+/// What can go live with a page: the lists in the publish dialog and in a reviewer's banner.
+namespace sitegore
+
+/// The ticked boxes called `name`. Each holds an ID and the revision it was shown with.
+fn ticked(f: Form, name: str) -> Vec<Chosen> fails { Fault } {
+    let out: Vec<Chosen> = []
+    for value in f.all(name) {
+        let parts = std.text.split(value, ":")
+        let revision: Option<i64> = if parts.len() == 2 { (try std.num.parse_i64(parts[1])).ok() } else { .None }
+        let .Some(r) = revision else { fail .Bad { message: "The list of what to publish is damaged. Reload the page" } }
+        if !out.any({ c => c.id == parts[0] }) { out.push(Chosen { id: parts[0].clone(), revision: r }) }
+    }
+    out
+}
+
+/// The part of the publish dialog that the script loads each time it opens, so it is never stale.
+fn together_choices(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let plan = publish_plan(ctx.actor, load_page(ctx.actor, id)?, true)?
+    kit.html"<div data-page-id=\"$id\">${page_choices(plan, ctx.actor.can_publish())}${item_choices(plan.items, "item", ctx.actor.can_publish())}</div>".page(200)
+}
+
+/// Shared content that visitors would miss or see an earlier version of, to tick.
+fn item_choices(items: Vec<RelatedItem>, name: str, publisher: bool) -> kit.html.Html {
+    let missing = [item_choice(i, name) for i in items if !i.live]
+    let edited = [item_choice(i, name) for i in items if i.live]
+    let act = if publisher { "publish" } else { "send for review" }
+    let offline = kit.html.when(missing.len() > 0, kit.html"<div class=\"along warn\"><p>Visitors will not see this shared content, because it is not live. Tick what to $act too:</p><ul>$missing</ul></div>")
+    let behind = kit.html.when(edited.len() > 0, kit.html"<div class=\"along\"><p>This shared content has unpublished edits. Visitors see the earlier version until you $act it:</p><ul>$edited</ul></div>")
+    kit.html"$offline$behind"
+}
+
+priv fn item_choice(i: RelatedItem, name: str) -> kit.html.Html {
+    let review = if i.review == "submitted" { kit.html"<span class=\"chip review\">In review</span>" }
+        else if i.review.len() > 0 { kit.html"<span class=\"chip back\">Changes requested</span>" } else { kit.html.none() }
+    let timed = match i.waits_until { .Some(at) => kit.html"<span class=\"chip timed\">${icon("clock")}Goes live ${when_html(at)}</span>", .None => kit.html.none() }
+    let label = kit.html"<b>${i.name}</b><span class=\"meta\">${i.kind}${kit.html.when(i.via.len() > 0, kit.html", inside ${i.via}")}</span>$review$timed"
+    kit.html"<li data-shown-on=\"${std.text.join(i.pages, " ")}\">${choice_line(name, "${i.id}:${i.revision}", "/admin/items/${i.id}", label, i.why)}</li>"
+}
+
+/// A box to tick, or why there is none and where to fix it.
+priv fn choice_line(name: str, value: str, href: str, label: kit.html.Html, why: str) -> kit.html.Html {
+    if why.len() == 0 { return kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"$name\" value=\"$value\"><span>$label</span></label>" }
+    kit.html"<div class=\"left-out\">$label</div><small>Left out. $why. <a href=\"$href\">Open it</a></small>"
+}
+
+priv fn page_choices(plan: Together, publisher: bool) -> kit.html.Html {
+    if plan.below.len() == 0 { return kit.html.none() }
+    let rows: Vec<kit.html.Html> = []
+    let ready: u64 = 0
+    for b in plan.below {
+        let moved = match b.row.live_slug { .Some(old) => if old != b.row.slug && b.why.len() == 0 { "Moves from $old" } else { "" }, .None => "" }
+        let label = kit.html"<b>${b.row.title}</b><span class=\"path\">${b.row.slug}</span><span class=\"chips\">${state_chips(b.row)}</span>"
+        let from = kit.html.when(moved.len() > 0, kit.html"<small>$moved</small>")
+        if b.why.len() == 0 { ready += 1 }
+        rows.push(kit.html"<li>${choice_line("below", "${b.row.id}:${b.row.revision}", "/admin/pages/${b.row.id}", label, b.why)}$from</li>")
+    }
+    let all = kit.html.when(ready > 1, kit.html"<label class=\"check\"><input type=\"checkbox\" data-tick-all><span>All $ready that are ready</span></label>")
+    let current = if plan.current == 0 { "" } else if plan.current == 1 { " One other page below is live as it is saved." } else { " ${plan.current} other pages below are live as they are saved." }
+    let rule = if publisher { "If any of it is refused, nothing goes live." }
+        else { "Each page and item you tick gets a review of its own." }
+    let later = if publisher { kit.html"<p class=\"hint only-later\">If a page cannot go live when the time comes, the others still do. Reviews shows the reason.</p>" }
+        else { kit.html"<p class=\"hint only-later\">Shared content has no time of its own: it goes live as soon as it is approved.</p>" }
+    kit.html"""
+        <div class="along"><p>${if publisher { "Publish pages below too" } else { "Send pages below for review too" }}</p>$all<ul class="many">$rows</ul>
+        <p class="hint">$rule The time and end date below count for every page you tick.$current</p>$later</div>
+        """
+}
+
+@derive(sql.Row)
+struct WaitingItem { id: str, name: str }
+
+/// The shared content that goes live with a scheduled page.
+fn waiting_items(page_id: str) -> kit.html.Html needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT i.id, i.name FROM schedule_items w JOIN items i ON i.id = w.item_id WHERE w.page_id = $page_id ORDER BY lower(i.name), i.id".query_as<WaitingItem>()?
+    if rows.len() == 0 { return kit.html.none() }
+    let names = [kit.html"<li><a href=\"/admin/items/${r.id}\">${r.name}</a></li>" for r in rows]
+    kit.html"<p>With it, as it was then:</p><ul>$names</ul>"
+}
+
+@derive(sql.Row)
+struct WaitsWith { id: str, title: str, at: i64 }
+
+/// Which scheduled pages take an item live, for its own screen.
+fn waits_with(item_id: str) -> kit.html.Html needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT p.id, p.title, s.publish_at AS at FROM schedule_items w JOIN schedules s ON s.page_id = w.page_id JOIN pages p ON p.id = w.page_id
+        WHERE w.item_id = $item_id AND s.error = '' ORDER BY s.publish_at, p.slug
+        """.query_as<WaitsWith>()?
+    let out = [kit.html"<div class=\"banner\"><p>Goes live with <a href=\"/admin/pages/${r.id}\">${r.title}</a> ${when_html(r.at)}, as it was when that was scheduled.</p></div>" for r in rows]
+    kit.html"$out"
+}

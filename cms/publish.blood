@@ -122,7 +122,7 @@ priv fn check_times(publish_at: Option<i64>, unpublish_at: Option<i64>) -> () ne
     }
 }
 
-priv fn need_publisher(actor: Actor) -> () fails { Fault } {
+fn need_publisher(actor: Actor) -> () fails { Fault } {
     if !actor.can_publish() { fail .Forbidden { message: "Editors submit pages for review. A reviewer or administrator publishes them" } }
 }
 
@@ -160,6 +160,7 @@ priv fn schedule_snapshot(actor: Actor, snap: Snapshot, at: i64, unpublish_at: O
         ON CONFLICT (page_id) DO UPDATE SET doc = excluded.doc, revision = excluded.revision, publish_at = excluded.publish_at,
             unpublish_at = excluded.unpublish_at, by_member = excluded.by_member, error = ''
         """.exec()?
+    let _ = sql"DELETE FROM schedule_items WHERE page_id = ${snap.page.id}".exec()?
     add_history(snap.page, "scheduled", actor.id, std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 }), .None)?
 }
 
@@ -353,10 +354,12 @@ pub fn run_due() -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { 
             done += 1
         }
         let doc = sql"SELECT doc FROM schedules WHERE page_id = $id".scalar<str>()?
+        let items = sql.column<str>(sql"SELECT doc FROM schedule_items WHERE page_id = $id ORDER BY item_id")?
         let why = try {
             // A page whose whole online period passed while the server was down is never shown.
             if s.unpublish_at is .Some(end) { if end <= t { fail Fault.Bad { message: "Its time online has already passed" } } }
             go_live(s.by_member, from_doc<Snapshot>(doc)?, s.unpublish_at, "schedule")?
+            for item in items { item_due(s.by_member, from_doc<ItemSnapshot>(item)?)? }
             ""
         } catch {
             Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } => message,

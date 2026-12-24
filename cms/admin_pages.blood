@@ -168,17 +168,21 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     let publish_at: Option<i64> = if later { f.time("publish_at") } else { .None }
     if later && publish_at is .None { fail .Bad { message: "Choose when the page goes live" } }
     let unpublish_at: Option<i64> = if f.has("ends") { f.time("unpublish_at") } else { .None }
-    if verb == "publish" {
-        publish_page(actor, id, page.revision, publish_at, unpublish_at)?
-        return redirect("$to?done=${if later { "scheduled" } else { "published" }}")
+    if verb == "publish" || verb == "submit" {
+        let below = ticked(f, "below")?
+        let items = ticked(f, "item")?
+        let with = if below.len() + items.len() > 0 { "-together" } else { "" }
+        if verb == "publish" { publish_together(actor, id, page.revision, below, items, publish_at, unpublish_at)? }
+        else { submit_together(actor, id, page.revision, below, items, publish_at, unpublish_at)? }
+        return redirect("$to?done=${if verb == "submit" { "submitted" } else if later { "scheduled" } else { "published" }}$with")
     }
-    if verb == "submit" {
-        submit_page(actor, id, page.revision, publish_at, unpublish_at)?
-        return redirect("$to?done=submitted")
+    if verb == "approve" {
+        approve_together(actor, id, what, f.get("feedback"), ticked(f, "with-item")?)?
+        return redirect("$to?done=approved")
     }
-    if verb == "approve" || verb == "reject" {
-        decide_review(actor, id, what, verb == "approve", f.get("feedback"))?
-        return redirect("$to?done=${if verb == "approve" { "approved" } else { "rejected" }}")
+    if verb == "reject" {
+        decide_review(actor, id, what, false, f.get("feedback"))?
+        return redirect("$to?done=rejected")
     }
     if verb == "unpublish" {
         unpublish_page(actor, id, "")?
@@ -492,7 +496,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         <header class="bar"><a class="back" href="/admin" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
         <span class="save-state" data-save-state role="status">Saved</span>
         <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}Undo</button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
-        <div class="cols"><section class="panel">${banners(ctx, page, schedule, review, live)}
+        <div class="cols"><section class="panel">${banners(ctx, page, schedule, review, live)?}
         <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="content" aria-selected="true">Content</button><button type="button" role="tab" data-tab="details" aria-selected="false">Page<span class="dot" data-page-dot title="Something is missing"${flag("hidden", !problems.any({ p => p.at.len() == 0 }))}></span></button><button type="button" role="tab" data-tab="search" aria-selected="false">Search</button><button type="button" role="tab" class="only-small" data-tab="preview" aria-selected="false">Preview</button><a href="/admin/pages/$id/history">History</a></div>
         <div data-pane="content">$regions</div>
         <div data-pane="details" hidden>${details_pane(page, template, ch)}${page_tools(ctx, page, has_live, live)}</div>
@@ -542,7 +546,7 @@ priv fn page_tools(ctx: Ctx, page: Page, is_live: bool, live: Option<LiveRow>) -
 }
 
 /// What a person needs to know before editing: a pending review, a request for changes, a schedule.
-priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option<Review>, live: Option<LiveRow>) -> kit.html.Html {
+priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option<Review>, live: Option<LiveRow>) -> kit.html.Html needs { sql.Db } fails { sql.Error, Fault } {
     let out: Vec<kit.html.Html> = []
     if review is .Some(r) {
         if r.status == "submitted" {
@@ -551,6 +555,7 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
                 else if stale { kit.html"<p>The page changed after it was submitted, so this submission can no longer be approved.</p>" }
                 else {
                     kit.html"""
+                        ${item_choices(publish_plan(ctx.actor, page, false)?.items, "with-item", true)}
                         <label class="field"><span>Feedback</span><textarea name="feedback" rows="2"></textarea></label>
                         <div class="row"><button name="do" value="approve:${r.submission_id}" class="primary">Approve and publish</button><button name="do" value="reject:${r.submission_id}">Request changes</button></div>
                         """
@@ -564,7 +569,7 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
     if schedule is .Some(s) {
         let cancel = kit.html.when(ctx.actor.can_publish(), kit.html"<button name=\"do\" value=\"cancel-schedule\" class=\"quiet\">Cancel</button>")
         out.push(if s.error.len() > 0 { kit.html"<div class=\"banner warn\"><p>The page did not go live as scheduled. ${s.error}</p>$cancel</div>" }
-            else { kit.html"<div class=\"banner\"><p>Revision ${s.revision} goes live ${when_html(s.publish_at)}. Later edits are not part of it.</p>$cancel</div>" })
+            else { kit.html"<div class=\"banner\"><p>Revision ${s.revision} goes live ${when_html(s.publish_at)}. Later edits are not part of it.</p>${waiting_items(page.id)?}$cancel</div>" })
     }
     if live is .Some(l) {
         if l.unpublish_at is .Some(at) { out.push(kit.html"<div class=\"banner\"><p>The live page goes offline ${when_html(at)}.</p></div>") }
@@ -576,7 +581,7 @@ priv fn publish_dialog(page: Page, problems: Vec<Problem>, publisher: bool, acti
     let issues = [kit.html"<li><button type=\"button\" class=\"link\" data-go=\"${p.at}\" data-go-field=\"${p.field}\">${p.message}</button></li>" for p in problems]
     let act = if publisher { "publish" } else { "submit" }
     kit.html"""
-        <dialog id="publish"><h2>$action</h2><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Fix these first:</p><ul>$issues</ul></div>
+        <dialog id="publish" data-action="$action"><h2>$action</h2><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Fix these first:</p><ul>$issues</ul></div><div data-together="/admin/pages/${page.id}/together"></div>
         <fieldset class="picks"><legend>When</legend><label class="pick"><input type="radio" name="when" value="now" checked><b>${if publisher { "Now" } else { "As soon as it is approved" }}</b></label>
         <label class="pick"><input type="radio" name="when" value="later"><b>Later</b><input type="datetime-local" data-time="publish_at" aria-label="Goes live at"><input type="hidden" name="publish_at"></label></fieldset>
         <label class="check"><input type="checkbox" name="ends" value="true"><span>Take it offline by itself</span><input type="datetime-local" data-time="unpublish_at" aria-label="Goes offline at"><input type="hidden" name="unpublish_at"></label>

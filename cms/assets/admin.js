@@ -98,7 +98,11 @@
     try {
       const res = await send(form, button?.name, button?.value, "text/html");
       const doc = parse(await res.text());
-      if (!res.ok || !$("#main", doc) || !$('meta[name="csrf"]', doc)) return toast(errorIn(doc), true);
+      if (!res.ok || !$("#main", doc) || !$('meta[name="csrf"]', doc)) {
+        // Opening the dialog again reads what has changed since.
+        button?.closest("dialog")?.close();
+        return toast(errorIn(doc), true);
+      }
       dirty = false;
       stuck = false;
       swap(doc, res.url);
@@ -809,6 +813,45 @@
     document.addEventListener("pointercancel", end);
   });
 
+  // ---- Publishing together ----
+
+  /** Fills the publish dialog with what can go live with the page. False when the CMS did not say. */
+  const offerTogether = async (dialog) => {
+    const box = $("[data-together]", dialog);
+    if (!box) return true;
+    try {
+      const res = await fetch(box.dataset.together);
+      const doc = parse(await res.text());
+      if (!res.ok || !$("[data-page-id]", doc)) { toast(errorIn(doc), true); return false; }
+      box.replaceChildren(...doc.body.childNodes);
+    } catch {
+      toast("No connection to the CMS. Nothing was changed.", true);
+      return false;
+    }
+    start(box);
+    countTogether(dialog);
+    return true;
+  };
+
+  /** Shows the shared content of the ticked pages only, and says on the button how much goes along. */
+  const countTogether = (dialog) => {
+    const below = $$('[name="below"]', dialog);
+    const pages = [$("[data-page-id]", dialog).dataset.pageId, ...below.filter((b) => b.checked).map((b) => b.value.split(":")[0])];
+    for (const row of $$("[data-shown-on]", dialog)) {
+      row.hidden = !row.dataset.shownOn.split(" ").some((id) => pages.includes(id));
+      const tick = $("input", row);
+      if (tick) tick.disabled = row.hidden;
+    }
+    const all = $("[data-tick-all]", dialog);
+    if (all) {
+      all.checked = pages.length > below.length;
+      all.indeterminate = !all.checked && pages.length > 1;
+    }
+    const items = $$('[name="item"]:checked:enabled', dialog).length;
+    const extra = [pages.length > 1 && `${pages.length} pages`, items && `${items} shared`].filter(Boolean).join(" and ");
+    $("[data-publish]", dialog).textContent = dialog.dataset.action + (extra && `: ${pages.length > 1 ? extra : `this page and ${extra}`}`);
+  };
+
   // ---- Clicks and choices ----
 
   const filter = (input) => {
@@ -833,7 +876,12 @@
     let t;
     if (hit("[data-grip]")) return event.preventDefault();
     if ((t = hit("[data-tab]"))) return showTab(t.dataset.tab);
-    if ((t = hit("[data-open]"))) { await settle(); if (!stuck) document.getElementById(t.dataset.open).showModal(); return; }
+    if ((t = hit("[data-open]"))) {
+      await settle();
+      const dialog = document.getElementById(t.dataset.open);
+      if (!stuck && !dialog.open && await offerTogether(dialog)) dialog.showModal();
+      return;
+    }
     if ((t = hit("[data-close]"))) return t.closest("dialog").close();
     if ((t = hit("[data-go]"))) { t.closest("dialog")?.close(); return goTo(t.dataset.go, t.dataset.goField); }
     if ((t = hit("[data-cmd]"))) return richEdit($(".rich-body", t.closest(".rich")), t.dataset.cmd);
@@ -857,6 +905,11 @@
 
   document.addEventListener("change", async (event) => {
     const { target } = event;
+    const together = target.closest("[data-together]");
+    if (together) {
+      if (target.matches("[data-tick-all]")) for (const tick of $$('[name="below"]', together)) tick.checked = target.checked;
+      return countTogether(together.closest("dialog"));
+    }
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
     if (target.matches("[data-folders], [data-kinds]")) return filter($("[data-filter]", $("#main")));
     // The template pages below the chosen one use, until somebody picks another.
