@@ -28,7 +28,8 @@ COPY site/ site/
 # more than on the CPU. Pass --build-arg BLOOD_CPU=x86-64-v3 to build for AVX2 again.
 ARG BLOOD_CPU=generic
 RUN BLOOD_CPU=$BLOOD_CPU blood build sitegore.main -o /out/sitegore \
-    && BLOOD_CPU=$BLOOD_CPU blood build site.main -o /out/site
+    && BLOOD_CPU=$BLOOD_CPU blood build site.main -o /out/site \
+    && mkdir /out/media
 
 # The programs need only glibc, and the CMS reads CA certificates for HTTPS webhooks; distroless
 # has both and no package manager. BusyBox gives the health check a shell and wget.
@@ -36,6 +37,9 @@ FROM gcr.io/distroless/base-debian13:nonroot@sha256:90ec1ffea069bc956aefca8e868e
 COPY --from=busybox:1.37-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d /bin/busybox /bin/busybox
 COPY --from=build /out/sitegore /out/site /usr/local/bin/
 COPY cms/assets/ /app/assets/
+# Where files go with SITEGORE_MEDIA_STORE=file:///app/media. A new volume mounted here takes over
+# this folder's owner, so the nonroot user may write to it.
+COPY --from=build --chown=65532:65532 /out/media /app/media
 COPY site/assets/ /app/site-assets/
 ENV PORT=3000 SITEGORE_ASSETS=/app/assets SITE_ASSETS=/app/site-assets
 WORKDIR /app

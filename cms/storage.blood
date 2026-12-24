@@ -1,44 +1,88 @@
-/// Where the bytes of uploaded files live: in PostgreSQL by default, or in an S3-compatible
-/// bucket (AWS S3, Cloudflare R2, Railway Buckets, MinIO) when `SITEGORE_MEDIA_STORE` names one.
-/// The `media` table keeps every file's details, size and SHA-256 either way.
+/// Where the bytes of uploaded files live: in PostgreSQL by default, or where
+/// `SITEGORE_MEDIA_STORE` says: a folder on disk, an S3-compatible bucket (AWS S3, Cloudflare R2,
+/// Railway Buckets, MinIO) or an Azure Blob Storage container. The `media` table keeps every
+/// file's details, size and SHA-256 either way.
 namespace sitegore
 
-/// The bucket that holds files, if there is one. Its layers never touch PostgreSQL: a layer
-/// keeps the database of the place it is provided, which is outside the request's transaction,
-/// so [[store_file]] and [[load_file]] use `media_bytes` themselves, on the caller's database.
+/// The store outside PostgreSQL that holds files, if there is one. Its layers never touch
+/// PostgreSQL: a layer keeps the database of the place it is provided, which is outside the
+/// request's transaction, so [[store_file]] and [[load_file]] use `media_bytes` themselves, on the
+/// caller's database.
 pub service Files {
-    /// Stores the bytes in the bucket and returns true, or returns false when there is none.
+    /// Stores the bytes and returns true, or returns false when there is no store.
     fn put(id: str, content_type: str, bytes: [u8]) -> bool fails { Fault };
-    /// The whole file from the bucket, or `None` when it is not there or there is no bucket.
+    /// The whole file, or `None` when it is not there or there is no store.
     fn read(id: str) -> Option<Vec<u8>> fails { Fault };
-    /// Deletes the file from the bucket once its `media` row is deleted.
+    /// Deletes the file from the store once its `media` row is deleted.
     fn forget(id: str) fails { Fault };
 }
 
-/// No bucket: files stay in `media_bytes`, which loses a file's bytes with its `media` row.
+/// No store: files stay in `media_bytes`, which loses a file's bytes with its `media` row.
 pub layer FilesInDb: Files {
     fn put(_id: str, _content_type: str, _bytes: [u8]) -> bool fails { Fault } { false }
     fn read(_id: str) -> Option<Vec<u8>> fails { Fault } { .None }
     fn forget(_id: str) fails { Fault } {}
 }
 
-pub layer FilesInBucket(bucket: Bucket): Files needs { http.Client, std.sys.Clock } {
+pub layer FilesInStore(store: Store): Files needs { http.Client, std.sys.Clock, std.sys.Fs } {
     fn put(id: str, content_type: str, bytes: [u8]) -> bool fails { Fault } {
-        bucket_put(bucket, id, content_type, bytes)?
+        store_put(store, id, content_type, bytes)?
         true
     }
-    fn read(id: str) -> Option<Vec<u8>> fails { Fault } { bucket_get(bucket, id)? }
-    fn forget(id: str) fails { Fault } { bucket_delete(bucket, id)? }
+    fn read(id: str) -> Option<Vec<u8>> fails { Fault } { store_get(store, id)? }
+    fn forget(id: str) fails { Fault } { store_delete(store, id)? }
 }
 
-/// Stores a new file's bytes, in the bucket or in `media_bytes`. Its `media` row comes first.
+/// Every store names a file by its ID, so files copied from one store to another keep working.
+@derive(Eq)
+pub enum Store {
+    /// The absolute path of a folder on this machine.
+    Folder { path: str },
+    S3 { bucket: Bucket },
+    Azure { container: Container },
+}
+
+/// The store as logs and errors name it.
+pub fn Store.name(s: Store) -> str {
+    match s {
+        .Folder { path } => "folder $path",
+        .S3 { bucket } => "bucket at ${bucket.host}${bucket.path}",
+        .Azure { container } => "Azure container at ${container.host}${container.path}",
+    }
+}
+
+priv fn store_put(s: Store, id: str, content_type: str, bytes: [u8]) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    match s {
+        .Folder { path } => folder_put(path, id, bytes)?,
+        .S3 { bucket } => { let _ = store_send(s, signed(bucket, .Put, id, bytes, content_type)?.with_bytes_body(bytes.to_vec()), id)? },
+        .Azure { container } => { let _ = store_send(s, azure_signed(container, .Put, id, bytes.len, content_type)?.with_bytes_body(bytes.to_vec()), id)? },
+    }
+}
+
+priv fn store_get(s: Store, id: str) -> Option<Vec<u8>> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    match s {
+        .Folder { path } => folder_get(path, id)?,
+        .S3 { bucket } => store_send(s, signed(bucket, .Get, id, b"")?.with_max_response_bytes(MAX_UPLOAD + 65_536), id)?,
+        .Azure { container } => store_send(s, azure_signed(container, .Get, id, 0)?.with_max_response_bytes(MAX_UPLOAD + 65_536), id)?,
+    }
+}
+
+priv fn store_delete(s: Store, id: str) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    match s {
+        .Folder { path } => folder_delete(path, id)?,
+        .S3 { bucket } => { let _ = store_send(s, signed(bucket, .Delete, id, b"")?, id)? },
+        .Azure { container } => { let _ = store_send(s, azure_signed(container, .Delete, id, 0)?, id)? },
+    }
+}
+
+/// Stores a new file's bytes, in the store or in `media_bytes`. Its `media` row comes first.
 pub fn store_file(id: str, content_type: str, bytes: [u8]) needs { sql.Db, Files } fails { sql.Error, Fault } {
     if Files.put(id, content_type, bytes)? { return }
     let _ = sql"INSERT INTO media_bytes(media_id, bytes) VALUES($id, ${bytes.to_vec()})".exec()?
 }
 
-/// A file's bytes. A file uploaded before the bucket was set stays in `media_bytes` until
-/// [[move_to_bucket]] moves it, and is read from there meanwhile.
+/// A file's bytes. A file uploaded before the store was set stays in `media_bytes` until
+/// [[move_to_store]] moves it, and is read from there meanwhile.
 pub fn load_file(id: str) -> Option<Vec<u8>> needs { sql.Db, Files } fails { sql.Error, Fault } {
     if read_db_bytes(id)? is .Some(bytes) { return .Some(bytes) }
     Files.read(id)?
@@ -57,18 +101,18 @@ priv fn read_db_bytes(id: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.E
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 
-/// Moves up to `n` files that are still in `media_bytes` into the bucket, and returns how many
-/// it moved. A file's row goes only once the bucket gives back the same bytes, so a failure, or
+/// Moves up to `n` files that are still in `media_bytes` into the store, and returns how many
+/// it moved. A file's row goes only once the store gives back the same bytes, so a failure, or
 /// an endpoint that is not really a bucket, loses nothing: the file stays and moves again later.
-pub fn move_to_bucket(bucket: Bucket, n: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock } fails { sql.Error, Fault } {
+pub fn move_to_store(store: Store, n: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs } fails { sql.Error, Fault } {
     let moved: u64 = 0
     for id in sql.column<str>(sql"SELECT b.media_id FROM media_bytes b ORDER BY b.media_id LIMIT ${n.to_i64()}")? {
         let .Some(bytes) = read_db_bytes(id)? else { continue }
         let kind = sql"SELECT content_type FROM media WHERE id = $id".scalar<str>()?
-        bucket_put(bucket, id, kind, bytes)?
-        let back = bucket_get(bucket, id)? ?? []
+        store_put(store, id, kind, bytes)?
+        let back = store_get(store, id)? ?? []
         if std.crypto.sha256(back) != std.crypto.sha256(bytes) {
-            fail .Unavailable { message: "The media bucket at ${bucket.host} did not give back file $id as stored; it stays in PostgreSQL" }
+            fail .Unavailable { message: "The media ${store.name()} did not give back file $id as stored; it stays in PostgreSQL" }
         }
         let _ = sql"DELETE FROM media_bytes WHERE media_id = $id".exec()?
         moved += 1
@@ -76,11 +120,81 @@ pub fn move_to_bucket(bucket: Bucket, n: u64) -> u64 needs { sql.Db, http.Client
     moved
 }
 
-/// Why the bucket refuses SiteGore, or "" when it answers. Asks for a file that is not there,
-/// which a bucket SiteGore may use answers with 404.
-pub fn check_bucket(b: Bucket) -> str needs { http.Client, std.sys.Clock } {
-    let _ = try { bucket_get(b, "sitegore-check")? } catch { Fault.Unavailable { message } => return message, _ => return "the bucket settings are wrong" }
-    ""
+/// Why the store cannot hold files, or "" when it can. A folder is made when missing and gets a
+/// file to write and delete. A bucket or container is asked for a file that is not there, which
+/// one SiteGore may use answers with 404.
+pub fn check_store(s: Store) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    try {
+        if s is .Folder { path } {
+            std.sys.Fs.make_dir_all(path) catch { e => fail folder_fault(path, e) }
+            folder_put(path, "sitegore-check", b"")?
+            folder_delete(path, "sitegore-check")?
+        } else { let _ = store_get(s, "sitegore-check")? }
+        ""
+    } catch { Fault.Unavailable { message } => message, _ => "the media store's settings are wrong" }
+}
+
+/// The folder a `file:///absolute/folder` address names. `%20` is a space, as in any address.
+pub fn folder_path(store: str) -> str fails { Fault } {
+    let wrong = "SITEGORE_MEDIA_STORE must name a folder by its absolute path, such as file:///var/lib/sitegore/media"
+    let rest = std.text.strip_prefix(store, "file://") catch { _ => fail .Bad { message: wrong } }
+    let path = ""
+    std.url.decode_segment(rest, mut path) catch { _ => fail .Bad { message: wrong } }
+    while path.len() > 1 && path.ends_with("/") { path = "${path[..path.len() - 1]}" }
+    if !path.starts_with("/") || path == "/" || path.contains("\0") { fail .Bad { message: wrong } }
+    path
+}
+
+priv fn folder_fault(folder: str, e: std.sys.IoError) -> Fault {
+    .Unavailable { message: "Cannot use the media folder $folder: ${e.kind.message()}" }
+}
+
+/// Writes the file whole or not at all, and has the disk keep it, before the database says it is
+/// there: into a new file beside it, flushed, then renamed.
+priv fn folder_put(folder: str, id: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    check_import_id(id)?
+    let f = std.sys.AtomicFile.create("$folder/$id", 0o644) catch { e => fail folder_fault(folder, e) }
+    match (try std.sys.AtomicFile.write_all(f, bytes)) {
+        .Ok(_) => std.sys.AtomicFile.commit_durable(move f, .Stable) catch { e => fail folder_fault(folder, e) },
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail folder_fault(folder, e)
+        },
+    }
+}
+
+/// `None` when the folder has no such file. A folder that is itself gone, such as a disk that is
+/// not mounted, is a fault, so that visitors are not told the file does not exist.
+priv fn folder_get(folder: str, id: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Fault } {
+    check_import_id(id)?
+    try { .Some(std.sys.Fs.read("$folder/$id")?) } catch {
+        e => {
+            if e.kind == .NotFound && (std.sys.Fs.exists(folder) ?? false) { return .None }
+            fail folder_fault(folder, e)
+        }
+    }
+}
+
+priv fn folder_delete(folder: str, id: str) needs { std.sys.Fs } fails { Fault } {
+    check_import_id(id)?
+    std.sys.Fs.remove("$folder/$id") catch { e => { if e.kind != .NotFound { fail folder_fault(folder, e) } } }
+}
+
+/// The name and the encoded prefix in `<scheme>name/prefix`.
+priv fn store_parts(store: str, scheme: str, what: str) -> (str, str) fails { Fault } {
+    let rest = std.text.strip_prefix(store, scheme) catch { _ => fail .Bad { message: "SITEGORE_MEDIA_STORE must look like $scheme$what or $scheme$what/prefix" } }
+    let parts = [p.clone() for p in std.text.split(rest, "/") if p.len() > 0]
+    if parts.len() == 0 { fail .Bad { message: "SITEGORE_MEDIA_STORE names no $what" } }
+    (parts[0].clone(), std.text.join([uri_encode(p) for p in parts[1..]], "/"))
+}
+
+/// The origin, host and path of the address in `setting`, the path without a slash at its end.
+priv fn endpoint_parts(url: str, setting: str) -> (str, str, str) fails { Fault } {
+    let trimmed = std.text.strip_suffix(url, "/") ?? url
+    let scheme_end = std.text.find(trimmed, "://") ?? fail .Bad { message: "$setting must start with https:// or http://" }
+    let after = trimmed[scheme_end + 3..]
+    let host_end = std.text.find(after, "/") ?? after.len()
+    ("${trimmed[..scheme_end + 3 + host_end]}", "${after[..host_end]}", "${after[host_end..]}")
 }
 
 /// An S3-compatible bucket, from the same settings BaddieCore reads.
@@ -101,66 +215,106 @@ pub struct Bucket {
 /// `AWS_ENDPOINT`, for stores other than AWS. With `virtual_hosted`, the endpoint already names
 /// the bucket, as Railway's does; without it, requests name the bucket in the path.
 pub fn Bucket.from_settings(store: str, endpoint: str, zone: str, key_id: str, secret: str, virtual_hosted: bool) -> Bucket fails { Fault } {
-    let rest = std.text.strip_prefix(store, "s3://") catch { _ => fail .Bad { message: "SITEGORE_MEDIA_STORE must look like s3://bucket or s3://bucket/prefix" } }
-    let parts = [p.clone() for p in std.text.split(rest, "/") if p.len() > 0]
-    if parts.len() == 0 { fail .Bad { message: "SITEGORE_MEDIA_STORE names no bucket" } }
-    let name = parts[0].clone()
-    let prefix = std.text.join([uri_encode(p) for p in parts[1..]], "/")
+    let (name, prefix) = store_parts(store, "s3://", "bucket")?
     if key_id.len() == 0 || secret.len() == 0 { fail .Bad { message: "Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the bucket in SITEGORE_MEDIA_STORE" } }
     let region_name = if zone.len() > 0 { zone } else { "us-east-1" }
-    let url = if endpoint.len() > 0 { std.text.strip_suffix(endpoint, "/") ?? endpoint }
+    let url = if endpoint.len() > 0 { endpoint }
         else if virtual_hosted { "https://$name.s3.$region_name.amazonaws.com" }
         else { "https://s3.$region_name.amazonaws.com" }
-    let scheme_end = std.text.find(url, "://") ?? fail .Bad { message: "AWS_ENDPOINT must start with https:// or http://" }
-    let after = url[scheme_end + 3..]
-    let host_end = std.text.find(after, "/") ?? after.len()
-    let host = "${after[..host_end]}"
-    let path = "${after[host_end..]}"
+    let (origin, host, path) = endpoint_parts(url, "AWS_ENDPOINT")?
     if !virtual_hosted { path.push("/$name") }
     if prefix.len() > 0 { path.push("/$prefix") }
     path.push("/")
-    Bucket { origin: "${url[..scheme_end + 3 + host_end]}", host, path, zone: "$region_name", key_id: "$key_id", secret: "$secret" }
+    Bucket { origin, host, path, zone: "$region_name", key_id: "$key_id", secret: "$secret" }
 }
 
-/// The longest a bucket request may take. A 10 MB file at 10 Mbit/s takes 8 s.
-priv const BUCKET_TIMEOUT_MS: u64 = 60_000
-
-priv fn bucket_put(b: Bucket, id: str, content_type: str, bytes: [u8]) needs { http.Client, std.sys.Clock } fails { Fault } {
-    let req = signed(b, .Put, id, bytes, content_type)?
-    let _ = bucket_send(b, req.with_bytes_body(bytes.to_vec()), id)?
+/// An Azure Blob Storage container, from the same settings BaddieCore reads.
+@derive(Eq)
+pub struct Container {
+    origin: str,
+    host: str,
+    /// The path before each file's ID: `/container/prefix/`, after the endpoint's own path.
+    path: str,
+    account: str,
+    /// The account key, decoded from base64.
+    key: Vec<u8>,
 }
 
-priv fn bucket_get(b: Bucket, id: str) -> Option<Vec<u8>> needs { http.Client, std.sys.Clock } fails { Fault } {
-    bucket_send(b, signed(b, .Get, id, b"")?.with_max_response_bytes(MAX_UPLOAD + 65_536), id)?
+/// `store` is `SITEGORE_MEDIA_STORE`: `az://container` or `az://container/prefix`. `endpoint` is
+/// `AZURE_STORAGE_ENDPOINT`, for accounts outside the public cloud and for emulators.
+pub fn Container.from_settings(store: str, endpoint: str, account: str, key: str) -> Container fails { Fault } {
+    let (name, prefix) = store_parts(store, "az://", "container")?
+    if account.len() == 0 || key.len() == 0 { fail .Bad { message: "Set AZURE_STORAGE_ACCOUNT_NAME and AZURE_STORAGE_ACCOUNT_KEY for the container in SITEGORE_MEDIA_STORE" } }
+    let secret = std.enc.base64_decode_vec(std.bytes.of_str(key), .Standard) catch { _ => fail .Bad { message: "AZURE_STORAGE_ACCOUNT_KEY is not a storage account key: it must be base64, as the Azure portal shows it under Access keys" } }
+    let url = if endpoint.len() > 0 { endpoint } else { "https://$account.blob.core.windows.net" }
+    let (origin, host, path) = endpoint_parts(url, "AZURE_STORAGE_ENDPOINT")?
+    path.push("/${uri_encode(name)}/")
+    if prefix.len() > 0 { path.push("$prefix/") }
+    Container { origin, host, path, account: "$account", key: secret }
 }
 
-priv fn bucket_delete(b: Bucket, id: str) needs { http.Client, std.sys.Clock } fails { Fault } {
-    let _ = bucket_send(b, signed(b, .Delete, id, b"")?, id)?
-}
+/// The version of Azure's REST API the requests follow.
+priv const AZURE_VERSION: str = "2023-11-03"
 
-/// Sends `req`. `None` when the bucket has no such file, its bytes otherwise.
-priv fn bucket_send(b: Bucket, move req: http.ClientRequest, id: str) -> Option<Vec<u8>> needs { http.Client } fails { Fault } {
-    let res = http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: BUCKET_TIMEOUT_MS })) catch {
-        http.ClientError.Response { status, body, .. } => fail .Unavailable { message: "The media bucket at ${b.host} answered $status for file $id: ${bucket_message(body)}" },
-        http.ClientError.Request { kind, .. } => fail .Unavailable { message: "Cannot reach the media bucket at ${b.host}: ${std.text.show(kind)}" },
+/// A request for file `id`, signed with the account key at the current time. `size` is the
+/// body's length.
+priv fn azure_signed(c: Container, method: http.Method, id: str, size: u64, content_type: str = "") -> http.ClientRequest needs { std.sys.Clock } fails { Fault } {
+    let at = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%a, %d %b %Y %H:%M:%S GMT")
+    let path = "${c.path}${uri_encode(id)}"
+    let url = "${c.origin}$path"
+    let (verb, req) = match method {
+        .Put => ("PUT", http.ClientRequest.put(url)),
+        .Delete => ("DELETE", http.ClientRequest.delete(url)),
+        _ => ("GET", http.ClientRequest.get(url)),
     }
-    // The client returns any status it gets; only 2xx means the bucket did what was asked.
+    let headers: Vec<(str, str)> = [("Authorization", azure_authorization(c, verb, path, at, size, content_type)), ("x-ms-date", at), ("x-ms-version", AZURE_VERSION.clone())]
+    if verb == "PUT" {
+        headers.push(("x-ms-blob-type", "BlockBlob"))
+        headers.push(("Content-Type", content_type.clone()))
+    }
+    req.with_options(http.RequestOptions { headers }) catch { _ => fail .Bad { message: "That file cannot be stored under the name $id" } }
+}
+
+/// The `Authorization` header Azure calls Shared Key, for a request without a query string.
+/// `at` is the `x-ms-date` header; a `PUT` also signs `x-ms-blob-type`.
+pub fn azure_authorization(c: Container, method: str, path: str, at: str, size: u64, content_type: str) -> str {
+    let length = if size > 0 { "$size" } else { "" }
+    let blob_type = if method == "PUT" { "x-ms-blob-type:BlockBlob\n" } else { "" }
+    // Method, encoding, language, length, MD5, type, date, four If- headers and range, a line each.
+    let to_sign = "$method\n\n\n$length\n\n$content_type\n\n\n\n\n\n\n${blob_type}x-ms-date:$at\nx-ms-version:$AZURE_VERSION\n/${c.account}$path"
+    "SharedKey ${c.account}:${std.enc.base64_str(std.crypto.hmac_sha256(c.key, std.bytes.of_str(to_sign)), .Standard)}"
+}
+
+/// The longest a request to a store may take. A 10 MB file at 10 Mbit/s takes 8 s.
+priv const STORE_TIMEOUT_MS: u64 = 60_000
+
+/// Sends `req` to a bucket or container. `None` when it has no such file, its bytes otherwise.
+priv fn store_send(s: Store, move req: http.ClientRequest, id: str) -> Option<Vec<u8>> needs { http.Client } fails { Fault } {
+    let res = http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: STORE_TIMEOUT_MS })) catch {
+        http.ClientError.Response { status, body, .. } => fail .Unavailable { message: "The media ${s.name()} answered $status for file $id: ${store_message(body)}" },
+        http.ClientError.Request { kind, .. } => fail .Unavailable { message: "Cannot reach the media ${s.name()}: ${std.text.show(kind)}" },
+    }
+    // The client returns any status it gets; only 2xx means the store did what was asked.
     if res.status == 404 {
-        if bucket_message(res.bytes()).contains("bucket does not exist") || (std.bytes.to_str(res.bytes()) ?? "").contains("NoSuchBucket") {
-            fail .Unavailable { message: "The media bucket at ${b.host}${b.path} does not exist" }
+        let body = std.bytes.to_str(res.bytes()) ?? ""
+        // Azure has several codes for a missing container, and one for a missing file.
+        let gone = if s is .Azure { .. } { !body.contains("BlobNotFound") } else { body.contains("bucket does not exist") || body.contains("NoSuchBucket") }
+        if gone {
+            fail .Unavailable { message: "The media ${s.name()} does not exist" }
         }
         return .None
     }
-    if !res.is_ok() { fail .Unavailable { message: "The media bucket at ${b.host} answered ${res.status} for file $id: ${bucket_message(res.bytes())}" } }
+    if !res.is_ok() { fail .Unavailable { message: "The media ${s.name()} answered ${res.status} for file $id: ${store_message(res.bytes())}" } }
     .Some(res.bytes().to_vec())
 }
 
-/// The `<Message>` of an S3 error body, which says what was wrong.
-priv fn bucket_message(body: [u8]) -> str {
+/// The first line of the `<Message>` in an S3 or Azure error body, which says what was wrong.
+priv fn store_message(body: [u8]) -> str {
     let text = std.bytes.to_str(body) ?? ""
     let start = std.text.find(text, "<Message>") catch { _ => return "${text[..std.text.floor_char_boundary(text, 200)]}" }
     let rest = text[start + 9..]
-    "${rest[..(std.text.find(rest, "<") ?? rest.len())]}"
+    let message = "${rest[..(std.text.find(rest, "<") ?? rest.len())]}"
+    "${message[..(std.text.find(message, "\n") ?? message.len())]}"
 }
 
 /// A request for file `id`, signed with AWS Signature Version 4 at the current time.
@@ -193,7 +347,7 @@ pub fn authorization(b: Bucket, method: str, path: str, at: str, payload: str) -
     "AWS4-HMAC-SHA256 Credential=${b.key_id}/$scope, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=$signature"
 }
 
-/// S3's URI encoding: everything but letters, digits and `-._~` as `%XX`.
+/// URI encoding as S3 signs it: everything but letters, digits and `-._~` as `%XX`.
 priv fn uri_encode(s: str) -> str {
     let out = ""
     for i in 0..s.len() {

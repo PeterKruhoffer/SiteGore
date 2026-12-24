@@ -1,4 +1,4 @@
-/// The media library: images and PDFs, stored in the database so the CMS needs no disk.
+/// The media library: images and PDFs. storage.blood says where their bytes are.
 namespace sitegore
 
 pub const MAX_UPLOAD: u64 = 10 * 1024 * 1024
@@ -143,8 +143,8 @@ struct FileRow { content_type: str, filename: str, size: i64 }
 /// whole CMS about a hundred times slower until it restarted.
 pub const READ_SLICE: i64 = 64 * 1024
 
-/// Deletes a deleted file's bytes from the bucket. Runs after the deletion is committed, so that a
-/// slow bucket holds up nobody's save. A file that is still in the library stays.
+/// Deletes a deleted file's bytes from the store. Runs after the deletion is committed, so that a
+/// slow store holds up nobody's save. A file that is still in the library stays.
 pub fn forget_file(id: str) needs { sql.Db, Files } fails { sql.Error, Fault } {
     if sql"SELECT id FROM media WHERE id = $id".scalar_opt<str>()? is .None { Files.forget(id)? }
 }
@@ -153,15 +153,15 @@ pub fn forget_file(id: str) needs { sql.Db, Files } fails { sql.Error, Fault } {
 /// request on one thread, so a 10 MB file read in 160 queries, or written in one, held up everything
 /// else it was answering. An upload runs the same transaction as any other change. Signing in
 /// through a provider runs here too, as it waits for the provider.
-pub layer FileRequests(pool: sql.pg.Pool, bucket: Option<Bucket>): http.WorkerHandler
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client }
+pub layer FileRequests(pool: sql.pg.Pool, store: Option<Store>): http.WorkerHandler
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, http.Client }
 {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let pattern: str = (req.route_pattern() ?? "").to_owned()
         let res = try {
             provide { sql.pg.Pooled(pool) } {
-                match bucket {
-                    .Some(b) => provide { FilesInBucket(b) } { file_request(req, pattern)? },
+                match store {
+                    .Some(s) => provide { FilesInStore(s) } { file_request(req, pattern)? },
                     .None => provide { FilesInDb } { file_request(req, pattern)? },
                 }
             }
@@ -196,7 +196,7 @@ priv fn file_request(req: http.Request, pattern: str) -> http.Response
     if pattern == "/admin/media/{id}" {
         let id = req.param(0) ?? ""
         try { forget_file(id)? } catch {
-            Fault.Unavailable { message } => std.sys.Stdio.eprintln("error: file $id is deleted but its bytes are still in the bucket: $message"),
+            Fault.Unavailable { message } => std.sys.Stdio.eprintln("error: file $id is deleted but its bytes are still in the media store: $message"),
             _ => ?,
         }
     }
