@@ -140,11 +140,10 @@ const sitegoreTables = (() => {
     swap(body, table, rows, row, column);
   };
 
-  /** Puts an empty line in place of `table`. */
   const remove = (body, table) => {
     was = [0, 0];
     select(table);
-    insertHtml(line().outerHTML);
+    insertHtml("");
     if (table.isConnected) { table.replaceWith(line()); changed(body); }
   };
 

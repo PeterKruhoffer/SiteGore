@@ -145,9 +145,9 @@ p { margin: 0 0 1em; text-wrap: pretty; }
 .prose li p { margin: 0; }
 .prose blockquote { margin: 1.4em 0; padding-left: 1.2em; border-left: 3px solid var(--arterial); font-family: var(--display); font-style: italic; font-size: 1.3rem; }
 /* A table is as wide as its column. A wider one scrolls in its box, with a shade at the edge where more is hidden. */
-[data-site-table] { margin: 1.6em 0; clear: left; background: linear-gradient(to right, var(--paper) 30%, transparent) left / 40px 100% local no-repeat, linear-gradient(to left, var(--paper) 30%, transparent) right / 40px 100% local no-repeat, linear-gradient(to right, #1d141433, transparent) left / 14px 100% scroll no-repeat, linear-gradient(to left, #1d141433, transparent) right / 14px 100% scroll no-repeat; }
+[data-site-table] { margin: 1.6em 0; clear: left; background: linear-gradient(to right, var(--paper) 30%, transparent) left / 40px 100% local no-repeat, linear-gradient(to left, var(--paper) 30%, transparent) right / 40px 100% local no-repeat, linear-gradient(to right, #1d141433, transparent) 1px 0 / 14px 100% scroll no-repeat, linear-gradient(to left, #1d141433, transparent) right 1px top / 14px 100% scroll no-repeat; }
 [data-site-table] table { width: 100%; border-collapse: collapse; font-size: 0.95em; line-height: 1.45; }
-[data-site-table] :is(th, td) { min-width: 6.5em; padding: 0.7em 1em 0.7em 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+[data-site-table] :is(th, td) { min-width: 5em; padding: 0.7em 1em 0.7em 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 [data-site-table] th { font-weight: 650; }
 [data-site-table] th[scope="col"] { border-bottom: 2px solid var(--arterial); vertical-align: bottom; }
 [data-site-table] :is(th, td) :is(p, ul, ol):last-child { margin-bottom: 0; }
