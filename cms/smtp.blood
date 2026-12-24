@@ -1,0 +1,332 @@
+/// Sends email through an SMTP server, over TLS 1.3 with a verified certificate: STARTTLS on port
+/// 587 and others, TLS from the first byte on port 465. A server that does not offer STARTTLS gets
+/// nothing, so the password and the message never cross the network in the clear.
+namespace sitegore
+
+/// The server that sends the CMS's email, and the address it comes from.
+pub struct MailServer {
+    host: str,
+    port: u16,
+    user: str,
+    password: str,
+    /// False only with `SITEGORE_SMTP_TLS=off`, for a server on the same machine or private network.
+    secure: bool,
+    from_name: str,
+    from: str,
+}
+
+pub struct Message { to: str, subject: str, body: str, id: str, at: i64 }
+
+/// Why a message was not sent.
+pub enum MailError {
+    /// The server will not take this message, now or later.
+    Refused { why: str },
+    /// The server could not be reached or used. The same message may go through later.
+    Unavailable { why: str },
+}
+
+pub service Mail {
+    fn send(m: Message) fails { MailError };
+}
+
+pub layer Smtp(server: MailServer): Mail
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn send(m: Message) fails { MailError } { smtp_send(server, m)? }
+}
+
+/// The longest sending one message may take, from looking up the server to its last answer.
+priv const SMTP_SECONDS: u64 = 30
+priv const SMTP_CONNECT_SECONDS: u64 = 8
+/// The longest answer read from a server.
+priv const MAX_REPLY: u64 = 16_384
+
+/// The server the `SITEGORE_SMTP_*` settings name, or `None` when they name none.
+pub fn MailServer.from_settings(host: str, port: str, user: str, password: str, tls_mode: str, from: str) -> Option<MailServer> fails { Fault } {
+    if host.len() == 0 {
+        if user.len() + password.len() + from.len() > 0 { fail .Bad { message: "Set SITEGORE_SMTP_HOST to send email, or remove the other mail settings" } }
+        return .None
+    }
+    let number = (try std.num.parse_u64(port)).ok() ?? 0
+    if number == 0 || number > 65535 { fail .Bad { message: "SITEGORE_SMTP_PORT must be a port number, such as 587" } }
+    if tls_mode.len() > 0 && tls_mode != "off" { fail .Bad { message: "SITEGORE_SMTP_TLS can only be off. Leave it out to use TLS" } }
+    let secure = tls_mode.len() == 0
+    if (user.len() == 0) != (password.len() == 0) { fail .Bad { message: "Set both SITEGORE_SMTP_USER and SITEGORE_SMTP_PASSWORD, or neither" } }
+    if !secure && password.len() > 0 { fail .Bad { message: "SITEGORE_SMTP_TLS=off would send SITEGORE_SMTP_PASSWORD unencrypted. Remove one of them" } }
+    let open = from.find("<") ?? from.len()
+    let address = if open < from.len() && from.ends_with(">") { "${from[open + 1..from.len() - 1]}" } else { from.clone() }
+    let name = if open < from.len() { "${from[..open]}".trim() } else { "SiteGore" }
+    if !is_mailbox(address) { fail .Bad { message: "Set SITEGORE_MAIL_FROM to the address email comes from, such as SiteGore <cms@example.com>" } }
+    .Some(MailServer { host: host.clone(), port: number.to_u16(), user: user.clone(), password: password.clone(), secure, from_name: name, from: address })
+}
+
+/// Whether `address` can go into an SMTP command and a header as it is: ASCII, one `@`, and none
+/// of the characters that would end the command or the header.
+pub fn is_mailbox(address: str) -> bool {
+    let ats: u64 = 0
+    for i in 0..address.len() {
+        let b = address.byte(i)
+        if b <= 32 || b >= 127 || "<>()[],;:\\\"".contains("${address[i..i + 1]}") { return false }
+        if b == '@' { ats += 1 }
+    }
+    ats == 1 && address.len() <= 254 && !address.starts_with("@") && !address.ends_with("@")
+}
+
+/// The part of an address after its `@`.
+priv fn domain_of(address: str) -> str { "${address[(address.find("@") ?? 0) + 1..]}" }
+
+// ---- The message ----
+
+/// The message as SMTP sends it, without the closing dot. The body is base64, so no line of it is
+/// too long or starts with a dot, whatever people wrote.
+pub fn message_text(server: MailServer, m: Message) -> str {
+    let date = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: m.at * 1_000_000_000 }), "%a, %d %b %Y %T +0000")
+    let out = "From: ${encoded_words(server.from_name)} <${server.from}>\r\nTo: <${m.to}>\r\nSubject: ${header_text(m.subject)}\r\nDate: $date\r\n"
+    out.push("Message-ID: <${m.id}@${domain_of(server.from)}>\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\n")
+    out.push("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    let encoded = std.enc.base64_str(std.bytes.of_str(m.body.replace("\r\n", "\n").replace("\n", "\r\n")), .Standard)
+    let at: u64 = 0
+    while at < encoded.len() {
+        let end = std.num.min<u64>(at + 76, encoded.len())
+        out.push(encoded[at..end])
+        out.push("\r\n")
+        at = end
+    }
+    out
+}
+
+/// Header text on one line: as it is when it is printable ASCII, and encoded otherwise.
+priv fn header_text(text: str) -> str {
+    let line = one_line(text)
+    let plain = line.len() <= 200 && !line.contains("=?")
+    for i in 0..line.len() { if line.byte(i) > 126 { plain = false } }
+    if plain { line } else { encoded_words(line) }
+}
+
+/// `text` with a space for each line break and other control character.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() { std.text.push_scalar(mut out, if c < 32 || c == 127 { 32 } else { c }) }
+    out
+}
+
+/// RFC 2047 words of at most 75 characters, each holding whole letters.
+priv fn encoded_words(text: str) -> str {
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = if text.len() - at <= 42 { text.len() } else { std.text.floor_char_boundary(text, at + 42) }
+        words.push("=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str("${text[at..end]}"), .Standard)}?=")
+        at = end
+    }
+    std.text.join(words, "\r\n ")
+}
+
+// ---- The conversation ----
+
+struct Reply { code: u64, text: str, rest: u64 }
+
+/// The first whole answer in `got`, and how many bytes follow it; `None` while it is incomplete.
+fn read_reply(got: str) -> Option<Reply> fails { MailError } {
+    let text = ""
+    let at: u64 = 0
+    while at < got.len() {
+        let end = got.find_from("\n", at) ?? return .None
+        let line = "${got[at..end]}".trim()
+        let code = if line.len() >= 3 && line.is_char_boundary(3) { (try std.num.parse_u64(line[0..3])).ok() ?? 0 } else { 0 }
+        let more = line.len() > 3 && line.byte(3) == '-'
+        if code < 200 || code > 599 || (line.len() > 3 && !more && line.byte(3) != ' ') { fail .Unavailable { why: "it did not answer like a mail server" } }
+        if text.len() > 0 { text.push("\n") }
+        if line.len() > 4 { text.push(line[4..]) }
+        at = end + 1
+        if !more { return .Some(Reply { code, text, rest: got.len() - at }) }
+    }
+    .None
+}
+
+/// A server's words for the admin: one short line.
+priv fn said(r: Reply) -> str {
+    let line = one_line("${r.code} ${r.text}").trim()
+    "${line[..std.text.floor_char_boundary(line, std.num.min<u64>(line.len(), 200))]}"
+}
+
+priv fn broken(what: str) -> MailError { .Unavailable { why: what.clone() } }
+
+priv fn io_error(e: std.sys.IoError) -> MailError {
+    if e.kind is .TimedOut { broken("it took too long to answer") } else { broken("the connection broke") }
+}
+
+priv fn tls_error(e: tls.Error) -> MailError {
+    match e {
+        .Cert { fault, .. } => broken("its certificate cannot be trusted (${std.text.show(fault).replace("CertError.", "")})"),
+        .Io { fault } => io_error(fault),
+        _ => broken("TLS failed. SiteGore needs a server that speaks TLS 1.3"),
+    }
+}
+
+/// Sends `m`, or says why not. Everything it does ends within [[SMTP_SECONDS]].
+priv fn smtp_send(server: MailServer, m: Message)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { MailError }
+{
+    if !is_mailbox(m.to) { fail .Refused { why: "the address cannot receive email from SiteGore" } }
+    let deadline = std.sys.Clock.now() + SMTP_SECONDS * 1_000_000_000
+    let fd = dial(server, deadline)?
+    let wait_for_greeting = true
+    let socket = if !server.secure {
+        try { http.Socket.from_fd(move fd)? } catch { e => fail io_error(e) }
+    } else {
+        if server.port != 465 {
+            let started = try start_tls(fd, domain_of(server.from), deadline)
+            if started is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+            wait_for_greeting = false
+        }
+        secure_socket(server, move fd, deadline)?
+    }
+    let result = try converse(mut socket, server, m, wait_for_greeting, deadline)
+    socket.close_before(deadline)
+    if result is .Err(e) { fail e }
+}
+
+priv fn dial(server: MailServer, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { MailError } {
+    let found = std.sys.Dns.resolve(server.host) catch { _ => fail broken("its name ${server.host} was not found") }
+    let why = "it has no IPv4 address"
+    for address in found {
+        let ip = std.sys.Ipv4Addr.parse(address) catch { _ => continue }
+        if std.sys.Clock.now() + SMTP_CONNECT_SECONDS * 1_000_000_000 > deadline { break }
+        let limit = std.os.Timespec { sec: SMTP_CONNECT_SECONDS.to_i64(), nsec: 0 }
+        match (try std.sys.Net.connect(std.sys.SocketAddr.v4(ip, server.port), .Some(limit))) {
+            .Ok(fd) => return fd,
+            .Err(_) => why = "nothing answers at ${server.host} port ${server.port}",
+        }
+    }
+    fail broken(why)
+}
+
+/// The unencrypted beginning of a connection that switches to TLS. Bytes that came with the
+/// server's go-ahead were not encrypted, so somebody else may have put them there: they end it.
+priv fn start_tls(fd: std.os.Fd, me: str, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MailError } {
+    try {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let _ = expect(ask_plain(fd, mut poll, "", deadline)?, 220, "it refused the connection")?
+        let offers = expect(ask_plain(fd, mut poll, "EHLO $me\r\n", deadline)?, 250, "it refused the greeting")?
+        if !has_word(offers.text, "STARTTLS", "") { fail MailError.Unavailable { why: "it does not offer TLS (STARTTLS), so nothing was sent" } }
+        let _ = expect(ask_plain(fd, mut poll, "STARTTLS\r\n", deadline)?, 220, "it refused to start TLS")?
+    } catch {
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind }),
+        e => fail e,
+    }
+}
+
+priv fn ask_plain(fd: std.os.Fd, mut poll: std.sys.Poller, command: str, deadline: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MailError, std.sys.IoError }
+{
+    if command.len() > 0 { std.sys.Net.send(fd, command)? }
+    let events: Vec<std.sys.PollEvent> = []
+    let got = std.bytes.Bytes.new()
+    while got.len() < MAX_REPLY {
+        match http.poll.wait_until(mut poll, mut events, .Some(deadline))? {
+            .Ready => (),
+            .TimedOut => fail broken("it took too long to answer"),
+            .Cancelled => fail broken("SiteGore is stopping"),
+        }
+        if std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 { fail broken("it closed the connection") }
+        if read_reply(std.text.from_utf8_lossy(got))? is .Some(r) {
+            if r.rest > 0 { fail broken("it sent more than an answer before TLS started") }
+            return r
+        }
+    }
+    fail broken("its answer is too long")
+}
+
+/// Starts TLS on `fd`, checking the certificate against the machine's roots and the host's name.
+priv fn secure_socket(server: MailServer, move fd: std.os.Fd, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { MailError }
+{
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let config = tls.ClientConfig { server_name: tls.ServerName.parse(server.host)?, roots: tls.TrustStore.system()? }
+        (config, tls.array32(std.sys.Random.bytes(32)?))
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail broken("this machine cannot start TLS to ${server.host}")
+        }
+    }
+    let (config, seed) = ready
+    let hs = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())
+    try { http.Socket.handshake(move hs, deadline)? } catch {
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind }),
+        e => fail tls_error(e),
+    }
+}
+
+/// Signs in when there is a password, and hands over the message.
+priv fn converse(mut socket: http.Socket, server: MailServer, m: Message, expect_greeting: bool, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MailError }
+{
+    if expect_greeting { let _ = expect(ask_server(mut socket, "", deadline)?, 220, "it refused the connection")? }
+    let offers = expect(ask_server(mut socket, "EHLO ${domain_of(server.from)}\r\n", deadline)?, 250, "it refused the greeting")?
+    if server.password.len() > 0 {
+        // A server may repeat what it was sent in its answer, so no answer to these is kept.
+        let last = if has_word(offers.text, "AUTH", "PLAIN") {
+            let secret = std.enc.base64_str(std.bytes.of_str("\0${server.user}\0${server.password}"), .Standard)
+            ask_server(mut socket, "AUTH PLAIN $secret\r\n", deadline)?
+        } else if has_word(offers.text, "AUTH", "LOGIN") {
+            let first = ask_server(mut socket, "AUTH LOGIN\r\n", deadline)?
+            if first.code != 334 { first } else {
+                let second = ask_server(mut socket, "${std.enc.base64_str(std.bytes.of_str(server.user), .Standard)}\r\n", deadline)?
+                if second.code != 334 { second } else { ask_server(mut socket, "${std.enc.base64_str(std.bytes.of_str(server.password), .Standard)}\r\n", deadline)? }
+            }
+        } else { fail broken("it does not offer signing in with a password") }
+        if last.code != 235 { fail broken("it refused SITEGORE_SMTP_USER and SITEGORE_SMTP_PASSWORD (${last.code})") }
+    }
+    let _ = expect(ask_server(mut socket, "MAIL FROM:<${server.from}>\r\n", deadline)?, 250, "it refused the sender ${server.from}")?
+    let to = ask_server(mut socket, "RCPT TO:<${m.to}>\r\n", deadline)?
+    if to.code >= 500 { fail .Refused { why: "it refused the address: ${said(to)}" } }
+    if to.code != 251 { let _ = expect(to, 250, "it did not take the address")? }
+    let _ = expect(ask_server(mut socket, "DATA\r\n", deadline)?, 354, "it did not take the message")?
+    let done = ask_server(mut socket, "${message_text(server, m)}.\r\n", deadline)?
+    if done.code >= 500 { fail .Refused { why: "it refused the message: ${said(done)}" } }
+    let _ = expect(done, 250, "it did not take the message")?
+    // The message is the server's now, so nothing after this may count as a failure.
+    let _: Option<()> = try socket.write_all(b"QUIT\r\n", deadline)
+}
+
+/// Sends `command`, if any, and reads the answer.
+priv fn ask_server(mut socket: http.Socket, command: str, deadline: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { MailError }
+{
+    try {
+        if command.len() > 0 { socket.write_all(command, deadline)? }
+        let got = std.bytes.Bytes.new()
+        while got.len() < MAX_REPLY {
+            if socket.read(mut got, 4096, deadline)? == 0 { fail MailError.Unavailable { why: "it closed the connection" } }
+            if read_reply(std.text.from_utf8_lossy(got))? is .Some(r) { return r }
+        }
+        fail MailError.Unavailable { why: "its answer is too long" }
+    } catch {
+        MailError.Unavailable { why } => fail .Unavailable { why },
+        MailError.Refused { why } => fail .Refused { why },
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind }),
+        e => fail tls_error(e),
+    }
+}
+
+priv fn expect(move r: Reply, code: u64, otherwise: str) -> Reply fails { MailError } {
+    if r.code != code { fail broken("$otherwise: ${said(r)}") }
+    r
+}
+
+/// Whether the server's greeting has a line that starts with `name` and, unless "", lists `word`.
+priv fn has_word(offers: str, name: str, word: str) -> bool {
+    for line in std.text.split(offers, "\n") {
+        let words = std.text.split(line.upper().trim(), " ")
+        if words[0] == name && (word.len() == 0 || words.contains(word)) { return true }
+    }
+    false
+}

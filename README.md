@@ -77,6 +77,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-ch
 - **Editing on the page**: the draft shows in your own site inside the editor. Click a text and type, format rich text, and add, duplicate, hide or remove components there. Drag a component by its name to move it, also into and out of other components. Click a picture to change it, or shared content to open it. The form beside it stays in step.
 - **Single sign-on**, optional, through an OpenID Connect provider such as Google Workspace, Microsoft Entra or Keycloak, for members an administrator has added. See [Sign in through a provider](docs/deployment.md#sign-in-through-a-provider).
 - **Review**: editors work under the paths they are given, directly or through groups, and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
+- **Notices about reviews**: reviewers get an email when something waits for them. Editors see under Reviews, and get by email, that their work is approved or sent back, with the reviewer's comment. Email is optional. See [Email about reviews](docs/deployment.md#email-about-reviews).
 - **Deleted** pages and shared content can be restored for 30 days, or deleted for good before that. Before a page goes, the editor lists the pages and shared content that link to it.
 - **History** of every published version, compared with the draft, and restored into it.
 - **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
