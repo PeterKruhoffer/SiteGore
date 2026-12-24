@@ -47,7 +47,7 @@ A runtime error in Blood (exit code 101) ends the process it happens in. So the 
 
 Only worker 0 publishes and unpublishes on schedule and sends webhooks, so they happen once. Each worker keeps its own copy of the headless API's answers and sees a change in PostgreSQL within 2 ms. A worker uses about 6 MB of memory when idle and up to 4 database connections, and worker 0 up to 4 more for its background work. On `SIGTERM` the CMS asks every worker to finish the requests it holds and waits up to 10 seconds.
 
-Each worker answers requests on one thread, and stores and reads media files on two more, so a 10 MB upload or download does not hold up the requests it answers meanwhile. Writing a 10 MB file to PostgreSQL takes about 150 ms, and reading one about 50 ms; on the request thread, every other request on that worker waited that long. The file threads share the worker's 4 database connections. Handing requests to them uses Blood's slightly slower server loop, which costs about 2% of cached read throughput at 4 workers.
+Each worker answers reads on one thread. Saves and every other change, sign-ins, and media uploads and downloads run on three more, so that a change waiting for another one, or a 10 MB file, does not hold up people reading. Changes happen one at a time across the CMS; one that has waited 15 seconds for its turn gives up and asks the person to try again. These threads share the worker's 4 database connections. Handing requests to them uses Blood's slightly slower server loop, which costs about 2% of cached read throughput at 4 workers.
 
 More workers than CPU cores gain nothing. Set `SITEGORE_WORKERS=1` on a machine with one core.
 
@@ -195,4 +195,4 @@ Create both domains before the first deploy: the CMS's preview address and the s
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push and pull request. One job installs the toolchain with `scripts/install-blood`, then runs `blood check`, `blood lint` on this repository's packages (its findings appear as annotations and do not fail the run yet), `blood test`, both builds, and `scripts/smoke` against the CMS it built and a PostgreSQL 18 service. Another job runs `docker compose up --build` and the same smoke test against the image Railway builds.
+`.github/workflows/ci.yml` runs on every push and pull request. One job installs the toolchain with `scripts/install-blood`, then runs `blood check`, `blood lint` on this repository's packages (its findings appear as annotations and do not fail the run yet), `blood test`, both builds, `scripts/process-test`, which kills workers and cuts database connections while people save, and `scripts/smoke` against the CMS it built and a PostgreSQL 18 service. Another job runs `docker compose up --build` and the same smoke test against the image Railway builds.

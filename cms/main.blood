@@ -199,8 +199,8 @@ priv fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random } fai
 
 /// Serves as worker `n`. Every worker listens on the same port (SO_REUSEPORT), and the kernel
 /// hands each new connection to one of them. Worker 0 also does the background work, so that it
-/// runs once however many workers there are. Files are read on threads of their own, so that one
-/// download does not hold up the requests this worker answers meanwhile; see [[FileRequests]].
+/// runs once however many workers there are. Changes and files run on threads of their own, so that
+/// a waiting save or a download does not hold up the requests this worker answers meanwhile; see [[SlowRequests]].
 priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, mail: Option<MailServer>) -> () needs {
     http.App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
     http.Client, std.tasks.Tasks, std.sys.Fs
@@ -208,8 +208,8 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, m
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     let files = http.WorkerPool.new(http.WorkerConfig {
-        workers: std.num.min<u64>(FILE_THREADS, http.WorkerPool.max_workers()),
-        offload: http.OffloadOptions { max_in_flight: FILES_WAITING },
+        workers: std.num.min<u64>(SLOW_THREADS, http.WorkerPool.max_workers()),
+        offload: http.OffloadOptions { max_in_flight: SLOW_WAITING },
     })?
     defer files.release()
     let server_config = http.ServerConfig { addr: http.ANY_ADDR, port: config.port, config: http.Config { max_body: MAX_UPLOAD + 1024 } }
@@ -217,10 +217,10 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, m
     handle.release()
     std.sys.Stdio.eprintln("SiteGore worker $n listens on port ${config.port}")
     let url = config.database_url.clone()
-    provide { http.SseHub.None, FileRequests(pool, store.clone()) } {
+    provide { http.SseHub.None, SlowRequests(pool, store.clone()) } {
         scope {
             let readers = fork { files.run() }
-            // The file threads finish what they hold, then stop, however the server ends.
+            // These threads finish what they hold, then stop, however the server ends.
             defer { files.close(); readers.join_ok() }
             provide { http.WorkerLane.FromPool(files), http.Exchange.FromApp, http.Ticker.None, http.PipeLane.None } {
                 if n > 0 { server.run_on_signals(signals)? } else {
@@ -237,11 +237,11 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, m
     }
 }
 
-/// Threads per worker that read files, fewer on a host with fewer cores. Each holds a database
-/// connection while it reads.
-priv const FILE_THREADS: u64 = 2
-/// File requests one worker takes at once, waiting ones included. More get `503` and `Retry-After`.
-priv const FILES_WAITING: u64 = 256
+/// Threads per worker for changes and files, fewer on a host with fewer cores. Each holds a database
+/// connection while it works, and the pool keeps one more for reading.
+priv const SLOW_THREADS: u64 = 3
+/// Such requests one worker takes at once, waiting ones included. More get `503` and `Retry-After`.
+priv const SLOW_WAITING: u64 = 256
 
 /// Serves as worker `n`, or prepares the database in the first process. Returns why the CMS
 /// cannot start, or "".

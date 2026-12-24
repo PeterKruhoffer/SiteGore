@@ -6,12 +6,11 @@ const PATHS: [str; 12] = [
     "/api/headless/items", "/api/headless/items/{id}", "/api/headless/preview", "/", "/assets/{file}",
 ]
 
-/// Requests that read or write files, which may be in a store elsewhere, run on threads of their own; see
-/// [[FileRequests]].
+/// Requests that change something may wait for the lock, and ones that read or write files may wait for
+/// a store elsewhere, so both run on threads of their own; see [[SlowRequests]].
 priv fn plan_of(path: str, post: bool) -> http.BodyPlan {
-    let files = path.starts_with("/media/") || path == "/admin/transfer" || path == "/api/export" || path == "/api/import"
-        || path == "/api/import/media/{id}" || (post && (path == "/admin/media" || path == "/admin/media/{id}"))
-    if files { .Worker {} } else { .Buffer {} }
+    let files = path.starts_with("/media/") || path == "/admin/transfer" || path == "/api/export" || path == "/api/import/media/{id}"
+    if post || files { .Worker {} } else { .Buffer {} }
 }
 
 pub layer Cms(assets: Assets): http.App needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cache.Error } {
@@ -25,8 +24,8 @@ pub layer Cms(assets: Assets): http.App needs { sql.Db, Files, std.sys.Clock, st
             b.add_with_plan(.Post, API_PATHS[i], 40 + 2 * i.to_u32(), plan_of(API_PATHS[i], true))?
             b.add_with_plan(.Get, API_PATHS[i], 41 + 2 * i.to_u32(), plan_of(API_PATHS[i], false))?
         }
-        b.add(.Put, "/api/headless/component-types/{id}", 30)?
-        // Signing in through a provider waits for it, so it runs where files do.
+        b.add_with_plan(.Put, "/api/headless/component-types/{id}", 30, .Worker {})?
+        // Signing in through a provider waits for it.
         b.add_with_plan(.Get, OIDC_PATH, 31, .Worker {})?
         b.add_with_plan(.Get, "$OIDC_PATH/callback", 32, .Worker {})?
         let id: u32 = 100
@@ -92,6 +91,8 @@ pub fn redirect(to: str) -> http.Response { http.Response.empty(303).with_header
 /// Answers a request that changes something, in one transaction under the lock. A failure rolls
 /// everything back.
 fn change(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    // Someone signed out must not hold up the people who are saving.
+    if session_of(req)? is .None { return admin(req, pattern)? }
     let id = sql.Db.begin(.Immediate)?
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
