@@ -1,6 +1,6 @@
-/// Blood's `pkg/http` at v0.0.19 (commit 2d107f1), without its tests, with one change: a new
+/// Blood's `pkg/http` at v0.0.22 (commit 0d07ddc), without its tests, with one change: a new
 /// connection accepts a request head of up to 32 KiB in up to 100 header lines, not 8 KiB in 32.
-/// Blood 0.0.19 and 0.0.20 have no setting for either limit: the server never calls
+/// Blood 0.0.22 has no setting for either limit: the server never calls
 /// `Conn.with_limits`. See PATCHES.md. Delete this folder when Blood has the setting.
 Package {
     name: "http"

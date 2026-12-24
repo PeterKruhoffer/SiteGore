@@ -33,7 +33,7 @@ For an Internet-facing machine, put a TLS reverse proxy in front of ports 3000 a
 
 The image is about 45 MB: the two programs, the admin's CSS and scripts in `/app/assets`, glibc and CA certificates from Google's distroless base, and BusyBox for the health check. It runs as the unprivileged `nonroot` user (uid 65532) and checks `GET /health` on `$PORT` every 30 seconds. `/health` answers 200 only when the database answers.
 
-The build installs Blood 0.0.19 with `scripts/install-blood`, which checks the release archive and Blood's installer against SHA-256 hashes kept in this repository, not against checksums downloaded beside them.
+The build installs Blood 0.0.22 with `scripts/install-blood`, which checks the release archive and Blood's installer against SHA-256 hashes kept in this repository, not against checksums downloaded beside them.
 
 The machine that builds the image needs an x86-64 CPU with AVX2 (Intel Haswell, AMD Zen or newer) or an arm64 CPU, because the Blood compiler needs one. The programs in the image run on any x86-64 CPU: Blood builds for AVX2 by default, and such a program dies with "illegal instruction" on an older CPU, so the Dockerfile builds with `BLOOD_CPU=generic`. To build for AVX2 machines only:
 
@@ -183,7 +183,7 @@ Create both domains before the first deploy: the CMS's preview address and the s
 
 **The project needs a Railway environment created after 2025-10-16.** SiteGore's PostgreSQL and HTTP libraries dial and listen on IPv4 only. In newer environments `*.railway.internal` resolves to IPv4 and IPv6; in older ones it resolves to IPv6 only, and the CMS then fails with "host resolved only to IPv6 addresses". A new project gets a new environment.
 
-**Requests may carry up to 100 header lines and 32 KiB of head.** Blood 0.0.19's HTTP server allows 32 lines and 8 KiB, with no setting to raise either, and Railway's edge adds eight lines of its own, two more than the six its documentation names (`X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Railway-Edge`, `X-Request-Start` and `X-Railway-Request-Id`). That left a browser 24 lines: the editor's autosave got `431` with 8 extra headers, and the sign-in form with 7. So SiteGore builds with a copy of Blood's `pkg/http` in `vendor/http` with those two numbers raised; `vendor/http/PATCHES.md` says what changed and how to drop the copy. Railway's edge itself accepts up to 32 KB of headers, so the edge, not the CMS, now refuses first.
+**Requests may carry up to 100 header lines and 32 KiB of head.** Blood 0.0.22's HTTP server allows 32 lines and 8 KiB, with no setting to raise either, and Railway's edge adds eight lines of its own, two more than the six its documentation names (`X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Railway-Edge`, `X-Request-Start` and `X-Railway-Request-Id`). That left a browser 24 lines: the editor's autosave got `431` with 8 extra headers, and the sign-in form with 7. So SiteGore builds with a copy of Blood's `pkg/http` in `vendor/http` with those two numbers raised; `vendor/http/PATCHES.md` says what changed and how to drop the copy. Railway's edge itself accepts up to 32 KB of headers, so the edge, not the CMS, now refuses first.
 
 **The image builds for any x86-64 CPU.** Railway does not document the CPU models of its build and run machines, and a deploy may move between hosts. Its builders do run the AVX2 compiler. See [What the image is](#what-the-image-is).
 
@@ -191,7 +191,7 @@ Create both domains before the first deploy: the CMS's preview address and the s
 
 ## Develop in an Amp orb
 
-`.agents/setup` installs Clang, lld, Blood 0.0.19 and PostgreSQL 18, creates a `sitegore` role and database (password `sitegore`), and builds both programs. It takes about half a minute on a fresh orb and under a second when everything is there. `amp orb services ensure` then runs the CMS on port 3100 and the site on port 3200, each rebuilt on start, behind `scripts/orb-gateway.mjs` on port 3000. The gateway gives both one portal address, because Amp portals cannot frame each other and the editor's preview frames the site. The orb's database URL is `postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable`; `sslmode=disable` again because Debian's PostgreSQL serves a self-signed certificate.
+`.agents/setup` installs Clang, lld, Blood 0.0.22 and PostgreSQL 18, creates a `sitegore` role and database (password `sitegore`), and builds both programs. It takes about half a minute on a fresh orb and under a second when everything is there. `amp orb services ensure` then runs the CMS on port 3100 and the site on port 3200, each rebuilt on start, behind `scripts/orb-gateway.mjs` on port 3000. The gateway gives both one portal address, because Amp portals cannot frame each other and the editor's preview frames the site. The orb's database URL is `postgres://sitegore:sitegore@127.0.0.1:5432/sitegore?sslmode=disable`; `sslmode=disable` again because Debian's PostgreSQL serves a self-signed certificate.
 
 ## Continuous integration
 

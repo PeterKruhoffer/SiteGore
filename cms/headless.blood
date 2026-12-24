@@ -20,7 +20,7 @@ priv fn param(req: http.Request, name: str) -> str {
 /// memory when it can.
 pub fn headless(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let key = sha256_hex(req.bearer() ?? "")
-    let version = kept.with_try({ mut a => a.refresh()? })
+    let version = kept.with({ mut a => a.refresh()? })
     if !kept.with({ mut a => a.knows_key(key) }) {
         if !is_key(key)? { return api_error(401, "send a valid API key as Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer") }
         kept.with({ mut a => a.note_key(version, key) })
@@ -60,11 +60,11 @@ priv fn live(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> ht
     if route == "pages" {
         let language = param(req, "language")
         let q = Query { limit: std.u64.MAX, sort: [], language: if language.len() > 0 { .Some(language) } else { .None } }
-        return http.Response.json<Vec<PageSummary>>(200, kept.with_try({ mut a => a.list(q)? }).pages)
+        return http.Response.json<Vec<PageSummary>>(200, kept.with({ mut a => a.list(q)? }).pages)
     }
     if route == "query" {
         let q = Query.parse(query, true)?
-        return http.Response.json<Listing>(200, kept.with_try({ mut a => a.list(q)? }))
+        return http.Response.json<Listing>(200, kept.with({ mut a => a.list(q)? }))
     }
     if route == "search" { return http.Response.json<SearchAnswer>(200, search_live(query)?) }
     if route == "items" {
