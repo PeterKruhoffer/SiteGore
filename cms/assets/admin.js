@@ -289,7 +289,7 @@
     if (type === "select") goTo(event.data.component, event.data.field, true, event.data.inPage);
     if (type === "edit") editFromPage(event.data);
     if (type === "paste") {
-      const html = cleanHtml(event.data.html, event.data.text, rulesOf($(".rich-body", fieldBox(event.data.component, event.data.field))));
+      const html = cleanPasted(event.data.html, event.data.text, rulesOf($(".rich-body", fieldBox(event.data.component, event.data.field))), event.data.inCell);
       if (hasRoom(html, event.data.room)) tell(now, { type: "insert", html });
     }
     if (type === "act") actFromPage(event.data);
@@ -359,13 +359,21 @@
     return box.children.length === 1 && box.firstChild.tagName === "P" ? box.firstChild.innerHTML : box.innerHTML;
   };
 
+  /** Pasted `html` as the place it lands in takes it: `inCell`, a cell of a table takes no headings
+   *  or quotes, and cells copied elsewhere only when nothing comes with them. */
+  const cleanPasted = (html, text, rules, inCell) => {
+    const without = (...names) => ({ ...rules, formats: rules.formats.filter((f) => !names.includes(f)) });
+    const clean = cleanHtml(html, text, inCell ? without("heading", "blockquote") : rules);
+    return inCell && !sitegoreTables.isTable(clean) ? cleanHtml(html, text, without("heading", "blockquote", "table")) : clean;
+  };
+
   const editFromPage = ({ component, field, value }) => {
     const box = fieldBox(component, field);
     if (!box) return;
     const body = $(".rich-body", box);
     const control = body ?? $(":scope > input, :scope > textarea", box);
     const rules = rulesOf(body);
-    if (body) body.replaceChildren(...drawn(allowOnly(cleanBlocks(value), rules), rules));
+    if (body) draw(body, allowOnly(cleanBlocks(value), rules), rules);
     else control.value = value;
     fromPage = true;
     control.dispatchEvent(new Event("input", { bubbles: true }));
@@ -468,7 +476,8 @@
    *  the like as styles, inside a <b> that is not bold; Word writes a list as paragraphs with typed bullets. */
   const tidyPasted = (body) => {
     for (const node of $$("[style]", body)) {
-      if (isBlock(node) && node.tagName !== "B") continue;
+      // Google Sheets writes the bold of a whole cell on the cell.
+      if (isBlock(node) && !["B", "TD"].includes(node.tagName)) continue;
       const { fontWeight, fontStyle, textDecorationLine } = node.style;
       const within = (tag) => { const inner = el(tag, {}, ...node.childNodes); node.append(inner); };
       if (textDecorationLine.includes("line-through")) within("s");
@@ -477,6 +486,8 @@
       if (/^(bold|bolder|[6-9]00)$/.test(fontWeight) && !node.closest(HEADINGS)) within("strong");
       if (["B", "STRONG"].includes(node.tagName) && /^(normal|lighter|[1-5]00)$/.test(fontWeight)) node.replaceWith(...node.childNodes);
     }
+    // One cell copied from a spreadsheet is its words, not a table.
+    for (const table of $$("table", body)) if (table.rows.length === 1 && table.rows[0].cells.length === 1) table.replaceWith(el("div", {}, ...table.rows[0].cells[0].childNodes));
     // Google Docs puts a nested list beside the item it belongs to.
     for (const list of $$(":is(ul, ol) > :is(ul, ol)", body)) if (list.previousElementSibling?.tagName === "LI") list.previousElementSibling.append(list);
     let open = []; // the Word lists the next paragraph may continue, outermost first
@@ -498,8 +509,41 @@
     }
   };
 
-  const BLOCKS = "P,H1,H2,H3,H4,H5,H6,UL,OL,LI,BLOCKQUOTE,DIV,SECTION,ARTICLE,TABLE,TBODY,TR,TD,PRE,HEADER,MAIN,FOOTER".split(",");
+  const BLOCKS = "P,H1,H2,H3,H4,H5,H6,UL,OL,LI,BLOCKQUOTE,DIV,SECTION,ARTICLE,TABLE,CAPTION,THEAD,TBODY,TFOOT,TR,TH,TD,PRE,HEADER,MAIN,FOOTER".split(",");
   const isBlock = (node) => node.nodeType === 1 && (BLOCKS.includes(node.tagName) || [...node.children].some(isBlock));
+
+  /** A table with rows of equal length, or null when it is too wide to be one. Merged cells come
+   *  apart: the first keeps the text. Header cells are a row at the top or a column at the start.
+   *  cms/markup.blood does the same to HTML from agents. */
+  const tableOf = (table) => {
+    const rows = [];
+    const reach = []; // for each column, how many more rows a cell above reaches into
+    let width = 0;
+    for (const tr of table.rows) {
+      const row = [];
+      for (const cell of tr.cells) {
+        while (reach[row.length] > 0) { reach[row.length]--; row.push({ content: [] }); }
+        const at = row.length;
+        const head = (cell.tagName === "TH" || tr.parentNode.tagName === "THEAD") && (!rows.length || !at);
+        for (let n = 0; n < Math.min(cell.colSpan, sitegoreTables.MOST_COLUMNS + 1); n++) {
+          row.push(n ? { head: head && !rows.length, content: [] } : { head, content: blocksOf(cell, true) });
+          reach[at + n] = cell.rowSpan - 1;
+        }
+        width = Math.max(width, at + 1);
+      }
+      for (const last = reach.findLastIndex((n) => n > 0); row.length <= last;) {
+        if (reach[row.length] > 0) reach[row.length]--;
+        row.push({ content: [] });
+      }
+      if (row.length) rows.push(row);
+    }
+    if (!rows.length || width > sitegoreTables.MOST_COLUMNS) return null;
+    return { type: "table", content: rows.map((row) => {
+      const all = row.every((cell) => cell.head);
+      return { type: "tableRow", content: Array.from({ length: width }, (_, i) => row[i] ?? { head: all, content: [] })
+        .map(({ head, content }) => ({ type: head ? "tableHeader" : "tableCell", content: content.length ? content : [{ type: "paragraph" }] })) };
+    }) };
+  };
 
   const blocksOf = (parent, flat) => {
     const out = [];
@@ -524,13 +568,18 @@
       } else if (node.tagName === "BLOCKQUOTE" && !flat) {
         const content = blocksOf(node, true);
         if (content.length) out.push({ type: "blockquote", content });
+      } else if (node.tagName === "TABLE" && !flat) {
+        // The words of a table that cannot be one stay, as paragraphs.
+        const table = tableOf(node);
+        if (table && node.caption) out.push(...blocksOf(node.caption, true));
+        out.push(...(table ? [table] : blocksOf(node, true)));
       } else out.push(...blocksOf(node, flat));
     }
     flush();
     return out;
   };
 
-  const TAGS = { paragraph: "p", bulletList: "ul", orderedList: "ol", listItem: "li", blockquote: "blockquote", hardBreak: "br", bold: "strong", italic: "em", underline: "u", strike: "s" };
+  const TAGS = { paragraph: "p", bulletList: "ul", orderedList: "ol", listItem: "li", blockquote: "blockquote", tableRow: "tr", tableHeader: "th", tableCell: "td", hardBreak: "br", bold: "strong", italic: "em", underline: "u", strike: "s" };
   /** As the kits write it, so that it looks the same here, on the page and once published. */
   const iconOf = (id, rules) => {
     const { label, src } = rules.icons.find((icon) => icon.id === id);
@@ -542,6 +591,10 @@
   const iconHtml = (id, rules) => iconOf(id, rules).outerHTML;
   /** `json` as DOM nodes. Its icons must be the field's: see allowOnly. */
   const drawn = (json, rules) => json.map((n) => nodeOf(n, rules));
+  const draw = (body, json, rules) => {
+    body.replaceChildren(...drawn(json, rules));
+    sitegoreTables.repair(body);
+  };
   const nodeOf = (json, rules) => {
     if (json.type === "text" || json.type === "icon") {
       return (json.marks ?? []).reduceRight((inner, mark) => {
@@ -551,6 +604,9 @@
         return wrap;
       }, json.type === "icon" ? iconOf(json.attrs.id, rules) : document.createTextNode(json.text));
     }
+    if (json.type === "table") return sitegoreTables.box(json.content.map((row) => drawn(row.content, rules)));
+    // Only an empty cell has a paragraph with nothing in it, which needs something to type on.
+    if (json.type === "paragraph" && !json.content?.length) return el("p", {}, el("br"));
     return el(json.type === "heading" ? `h${json.attrs.level}` : TAGS[json.type], {}, ...drawn(json.content ?? [], rules));
   };
 
@@ -561,7 +617,7 @@
   };
 
   /** Rich text with only what its field allows: a heading becomes a paragraph, a list its items. */
-  const NEEDS = { heading: "heading", bulletList: "bullet_list", orderedList: "ordered_list", blockquote: "blockquote" };
+  const NEEDS = { heading: "heading", bulletList: "bullet_list", orderedList: "ordered_list", blockquote: "blockquote", table: "table" };
   const allowOnly = (nodes, rules) => nodes.flatMap((n) => {
     if (n.type === "icon" && !rules.icons.some((icon) => icon.id === n.attrs.id)) return [];
     if (n.type === "text" || n.type === "icon") {
@@ -570,16 +626,18 @@
       return [{ type, ...(marks?.length && { marks }), ...rest }];
     }
     const content = n.content && allowOnly(n.content, rules);
+    if (n.type === "table" && !rules.formats.includes("table")) return content.flatMap((row) => row.content).flatMap((cell) => cell.content).filter((block) => block.content?.length);
     if (NEEDS[n.type] && !rules.formats.includes(NEEDS[n.type])) return n.type === "heading" ? [{ type: "paragraph", content }] : content.flatMap((c) => (c.type === "listItem" ? c.content : [c]));
     return [{ ...n, ...(content && { content }) }];
   });
 
   const writeRich = (body) => {
+    sitegoreTables.repair(body);
     const shown = blocksOf(body, false);
     const rules = rulesOf(body);
     const content = allowOnly(shown, rules);
     // A shortcut such as Ctrl+B can add a format the field does not allow: show what is kept.
-    if (JSON.stringify(content) !== JSON.stringify(shown)) body.replaceChildren(...drawn(content, rules));
+    if (JSON.stringify(content) !== JSON.stringify(shown)) draw(body, content, rules);
     $("textarea", body.parentElement).value = content.length ? JSON.stringify({ type: "doc", content }) : "";
   };
 
@@ -632,22 +690,58 @@
       const text = event.clipboardData.getData("text/plain");
       return hasRoom(el("p", { textContent: text }).outerHTML, roomIn(body)) && richEdit(body, "insertText", text);
     }
-    const clean = cleanHtml(html, "", rulesOf(body));
+    const clean = cleanPasted(html, "", rulesOf(body), !!sitegoreTables.cellAt(body));
     if (!hasRoom(clean, roomIn(body))) return;
     // The browser would put pasted blocks inside an empty heading instead of in its place.
     const at = document.getSelection().anchorNode, heading = (at?.nodeType === 1 ? at : at?.parentElement)?.closest(HEADINGS);
     if (/^<(p|h\d|ul|ol|blockquote)>/.test(clean) && heading && !heading.textContent.trim()) document.execCommand("formatBlock", false, "p");
-    richEdit(body, "insertHTML", clean);
+    pasteInto(body, clean);
+    writeRich(body);
+    touched(body);
   });
+  const pasteInto = (body, html) => { if (!sitegoreTables.paste(body, html)) toast(`A table has at most ${sitegoreTables.MOST_COLUMNS} columns.`, true); };
+
+  // Tab goes from cell to cell, and out of the text after the last.
+  document.addEventListener("keydown", (event) => {
+    const body = event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey && event.target.closest?.(".rich-body");
+    if (body && sitegoreTables.step(body, event.shiftKey)) event.preventDefault();
+  });
+
+  /** Shows the tools for the table the caret is in, below the text so that nothing moves under the pointer. */
+  const showTableTools = (body) => {
+    for (const old of $$(".table-tools")) if (old.parentElement !== body?.parentElement) old.remove();
+    if (!body) return;
+    const offered = sitegoreTables.tools(body);
+    const bar = $(".table-tools", body.parentElement);
+    if (!offered) return bar?.remove();
+    if (!bar) {
+      const made = el("div", { className: "rich-tools table-tools", role: "toolbar", ariaLabel: "Table" }, ...offered.map(({ action, label }) => {
+        const button = el("button", { type: "button", textContent: label });
+        button.dataset.tableAct = action;
+        return button;
+      }));
+      body.after(made);
+      return showTableTools(body);
+    }
+    [...bar.children].forEach((button, i) => {
+      button.disabled = offered[i].disabled;
+      if (offered[i].pressed !== undefined) button.setAttribute("aria-pressed", String(offered[i].pressed));
+    });
+  };
 
   document.addEventListener("selectionchange", () => {
     const node = document.getSelection()?.anchorNode;
     const body = (node?.nodeType === 1 ? node : node?.parentElement)?.closest(".rich-body");
+    showTableTools(body);
     if (!body) return;
     const tools = $(".rich-tools", body.parentElement);
     for (const button of $$("[data-cmd]", tools)) button.setAttribute("aria-pressed", String(document.queryCommandState(button.dataset.cmd)));
     const block = document.queryCommandValue("formatBlock").toLowerCase();
-    $("[data-block]", tools).value = ["h2", "h3", "blockquote"].includes(block) ? block : "p";
+    // A cell holds paragraphs and lists: no headings, quotes or other tables.
+    const inCell = !!sitegoreTables.cellAt(body);
+    for (const tool of $$("[data-block], [data-table]", tools)) tool.disabled = inCell;
+    const style = $("[data-block]", tools);
+    if (style) style.value = ["h2", "h3", "blockquote"].includes(block) ? block : "p";
   });
 
   const chooseLink = async (body) => {
@@ -931,6 +1025,8 @@
     if ((t = hit("[data-go]"))) { t.closest("dialog")?.close(); return goTo(t.dataset.go, t.dataset.goField); }
     if ((t = hit("[data-cmd]"))) return richEdit($(".rich-body", t.closest(".rich")), t.dataset.cmd);
     if ((t = hit("[data-link]"))) return chooseLink($(".rich-body", t.closest(".rich")));
+    if ((t = hit("[data-table]"))) return sitegoreTables.insert($(".rich-body", t.closest(".rich")));
+    if ((t = hit("[data-table-act]"))) return sitegoreTables.act($(".rich-body", t.closest(".rich")), t.dataset.tableAct);
     if ((t = hit("[data-insert-icon]"))) return chooseIcon($(".rich-body", t.closest(".rich")));
     if ((t = hit("[data-choose-icon]"))) return chooseIconPicture(t.closest("[data-icon-row]"));
     if ((t = hit("[data-choose-media]"))) return chooseMedia(t.closest("[data-media]"));
@@ -1007,6 +1103,7 @@
       time.title = inFull.format(date);
     }
     for (const control of $$("[data-limit]", root)) showCount(control);
+    for (const body of $$(".rich-body", root)) sitegoreTables.repair(body);
     for (const input of $$("[data-time]", root)) {
       const seconds = Number(input.nextElementSibling.value);
       if (seconds) input.value = new Date(seconds * 1000 - new Date(seconds * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
