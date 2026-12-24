@@ -8,7 +8,7 @@ pub enum Fault {
     Missing,
     Forbidden { message: str },
     Conflict { message: str },
-    /// Something the CMS relies on, such as the media bucket, did not answer.
+    /// Something the CMS relies on, such as the media store, did not answer.
     Unavailable { message: str },
 }
 

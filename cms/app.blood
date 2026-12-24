@@ -6,7 +6,7 @@ const PATHS: [str; 12] = [
     "/api/headless/items", "/api/headless/items/{id}", "/api/headless/preview", "/", "/assets/{file}",
 ]
 
-/// Requests that read or write files, which may be in a bucket, run on threads of their own; see
+/// Requests that read or write files, which may be in a store elsewhere, run on threads of their own; see
 /// [[FileRequests]].
 priv fn plan_of(path: str, post: bool) -> http.BodyPlan {
     let files = path.starts_with("/media/") || path == "/admin/transfer" || path == "/api/export" || path == "/api/import"
@@ -96,7 +96,7 @@ fn change(req: http.Request, pattern: str) -> http.Response needs { Files, sql.D
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
     let out = provide { sql.InTx(id) } {
-        // An upload touches nothing else, and storing it can take as long as a bucket does.
+        // An upload touches nothing else, and storing it can take as long as a bucket elsewhere does.
         if pattern != "/admin/media" { lock()? }
         admin(req, pattern)?
     }

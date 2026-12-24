@@ -141,7 +141,7 @@ const OPENID: str = """
         state TEXT PRIMARY KEY, verifier TEXT NOT NULL, nonce TEXT NOT NULL, redirect_uri TEXT NOT NULL, expires_at BIGINT NOT NULL);
     """
 
-/// Each file's SHA-256, so checks and exports need not read its bytes, which may be in a bucket.
+/// Each file's SHA-256, so checks and exports need not read its bytes, which may be in a store elsewhere.
 const MEDIA_HASH: str = """
     ALTER TABLE media ADD COLUMN sha256 TEXT NOT NULL DEFAULT '';
     UPDATE media SET sha256 = encode(sha256(b.bytes), 'hex') FROM media_bytes b WHERE b.media_id = media.id;

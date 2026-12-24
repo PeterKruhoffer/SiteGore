@@ -23,13 +23,19 @@ services:
       SITEGORE_OIDC_CLIENT_ID: ${SITEGORE_OIDC_CLIENT_ID:-}
       SITEGORE_OIDC_CLIENT_SECRET: ${SITEGORE_OIDC_CLIENT_SECRET:-}
       SITEGORE_OIDC_LABEL: ${SITEGORE_OIDC_LABEL:-}
-      # Optional: keep uploaded files in an S3-compatible bucket; see docs/deployment.md.
+      # Optional: keep uploaded files outside PostgreSQL, in an S3-compatible bucket, in Azure, or
+      # with file:///app/media in the media_data volume below; see docs/deployment.md.
       SITEGORE_MEDIA_STORE: ${SITEGORE_MEDIA_STORE:-}
       AWS_ENDPOINT: ${AWS_ENDPOINT:-}
       AWS_REGION: ${AWS_REGION:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_VIRTUAL_HOSTED_STYLE_REQUEST: ${AWS_VIRTUAL_HOSTED_STYLE_REQUEST:-}
+      AZURE_STORAGE_ACCOUNT_NAME: ${AZURE_STORAGE_ACCOUNT_NAME:-}
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
+      AZURE_STORAGE_ENDPOINT: ${AZURE_STORAGE_ENDPOINT:-}
+    volumes:
+      - media_data:/app/media
     depends_on:
       postgres:
         condition: service_healthy
@@ -77,3 +83,4 @@ services:
 
 volumes:
   postgres_data:
+  media_data:

@@ -22,9 +22,9 @@ The defaults in `compose.yaml` suit a machine of your own. Before anyone else ca
 | `SITEGORE_CMS_URL`, `SITEGORE_SITE_URL` | The addresses browsers use for the CMS and the site, when not localhost. |
 | `SITEGORE_DEMO` | `true` (the default here) for demo content. |
 | `SITEGORE_WORKERS` | How many CMS worker processes answer requests. 4 by default. See [Workers](#workers). |
-| `SITEGORE_MEDIA_STORE` and `AWS_*` | Where uploaded files go. Unset keeps them in PostgreSQL. See [Media storage](#media-storage). |
+| `SITEGORE_MEDIA_STORE`, `AWS_*` and `AZURE_*` | Where uploaded files go. Unset keeps them in PostgreSQL. See [Media storage](#media-storage). |
 
-Content, including uploaded media, lives in the `postgres_data` volume. `docker compose down -v` deletes it. Back it up with `docker compose exec postgres pg_dump -U sitegore sitegore`.
+Content, including uploaded media, lives in the `postgres_data` volume. With `SITEGORE_MEDIA_STORE=file:///app/media`, uploaded media lives in the `media_data` volume instead. `docker compose down -v` deletes both. Back it up with `docker compose exec postgres pg_dump -U sitegore sitegore`.
 
 For an Internet-facing machine, put a TLS reverse proxy in front of ports 3000 and 3001. Allow request bodies of at least 10 MiB for media uploads; nginx defaults to 1 MB.
 
@@ -52,21 +52,47 @@ More workers than CPU cores gain nothing. Set `SITEGORE_WORKERS=1` on a machine 
 
 ### Media storage
 
-Uploaded images and PDFs stay in PostgreSQL unless `SITEGORE_MEDIA_STORE` names a bucket. That default needs no setup, and a database backup holds the files too. A bucket keeps the database small, and backups of it fast, once there are many files. The `media` table keeps every file's name, size and SHA-256 either way, and the CMS still serves files itself at `/media/{id}`, so the bucket can stay private.
+Uploaded images and PDFs stay in PostgreSQL unless `SITEGORE_MEDIA_STORE` names another place. That default needs no setup, and a database backup holds the files too. Another place keeps the database small, and backups of it fast, once there are many files.
+
+| `SITEGORE_MEDIA_STORE` | Where files go |
+| --- | --- |
+| unset or empty | PostgreSQL. |
+| `file:///var/lib/sitegore/media` | A folder, by its absolute path. |
+| `s3://bucket` or `s3://bucket/prefix` | AWS S3 or a compatible store, such as Cloudflare R2, Railway Buckets or MinIO. |
+| `az://container` or `az://container/prefix` | Azure Blob Storage. |
+
+The `media` table keeps every file's name, size and SHA-256 either way, and the CMS still serves files itself at `/media/{id}`, so a bucket or container can stay private. The settings have the names and meanings BaddieCore gives them.
+
+On start the CMS logs where it keeps files and tries the store: it writes and deletes a file in a folder, and asks a bucket or container for a file that is not there. When that fails, the log says why, for example a folder it may not write to, a wrong key or a bucket that does not exist. The CMS still starts, and uploads and file downloads answer `503` with the reason until it is put right. Misspelt settings stop it instead.
+
+**A folder.** The CMS makes the folder when it is missing, and the user it runs as must be able to write there. Compose has a volume for it: put `SITEGORE_MEDIA_STORE=file:///app/media` in `.env`. In any other container, mount a volume at the folder, or the files go when the container does. Every CMS server needs the same folder, so with several servers use a bucket or container. An upload is flushed to the disk before the CMS says it is saved.
+
+**Azure Blob Storage.** Make a storage account and a container in it; the container can be private.
 
 | Setting | What it is |
 | --- | --- |
-| `SITEGORE_MEDIA_STORE` | `s3://bucket` or `s3://bucket/prefix`. Unset or empty: PostgreSQL. |
+| `AZURE_STORAGE_ACCOUNT_NAME` | The storage account. |
+| `AZURE_STORAGE_ACCOUNT_KEY` | One of its two keys, under **Security + networking → Access keys**. |
+| `AZURE_STORAGE_ENDPOINT` | Only outside Azure's public cloud, such as `https://<account>.blob.core.chinacloudapi.cn`, or for the Azurite emulator, `http://127.0.0.1:10000/devstoreaccount1`. |
+
+The CMS signs in with the account key only. Managed identities and SAS tokens, which BaddieCore also takes, do not work, so the account must allow storage account key access.
+
+**An S3-compatible bucket.**
+
+| Setting | What it is |
+| --- | --- |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The bucket's key. Needed with a bucket. |
 | `AWS_REGION` | `us-east-1` when unset. Cloudflare R2 and Railway use `auto`. |
 | `AWS_ENDPOINT` | For stores other than AWS, such as `https://<account>.r2.cloudflarestorage.com`. Unset: AWS. |
 | `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` | `true` when the endpoint already names the bucket, as Railway's does. Otherwise requests name the bucket in the path. |
 
-These are the settings BaddieCore reads, with the same meanings. On start the CMS logs where it keeps files and asks the bucket for a file that is not there; when the bucket refuses, the log says why, for example a wrong key or a bucket that does not exist. The CMS still starts, and uploads and file downloads answer `503` with the reason until the settings are right.
+**Moving existing files out of PostgreSQL.** Set the variables and restart. Worker 0 then moves the files still in PostgreSQL into the store, 20 every 5 seconds, and logs `SiteGore moved 20 files from PostgreSQL into the media folder /app/media; 180 to go`. It reads each file back from the store and deletes it from PostgreSQL only when the bytes match, so a wrong endpoint or a full disk loses nothing; such a file stays and is tried again. Files not moved yet are served from PostgreSQL meanwhile.
 
-**Moving existing files into a bucket.** Set the variables and restart. Worker 0 then moves the files still in PostgreSQL into the bucket, 20 every 5 seconds, and logs `SiteGore moved 20 files from PostgreSQL into the media bucket; 180 to go`. It reads each file back from the bucket and deletes it from PostgreSQL only when the bytes match, so a wrong endpoint or a full bucket loses nothing; such a file stays and is tried again. Files not moved yet are served from PostgreSQL meanwhile. Moving back is an export with files from the bucket installation and an import into one without a bucket, from **Connected site → Export and import** or `/api/export` and `/api/import`. Exports carry the files' bytes from wherever they are.
+**Moving between a folder, a bucket and a container.** Every store names a file by its ID, with no extension. Copy the files with the provider's own tool, such as `aws s3 sync` or `azcopy`, then change the variables and restart. The CMS does not copy these itself.
 
-**Back up the bucket separately**, for example with the provider's versioning or replication: a database backup then holds the files' details but not their bytes. Files never change after upload, so a deleted file is the only thing to lose.
+**Moving back to PostgreSQL** is an export with files from the installation and an import into one without `SITEGORE_MEDIA_STORE`, from **Connected site → Export and import** or `/api/export` and `/api/import`. Exports carry the files' bytes from wherever they are.
+
+**Back up the store separately**, a folder with any file backup, a bucket or container with the provider's versioning or replication: a database backup then holds the files' details but not their bytes. Files never change after upload, so a deleted file is the only thing to lose.
 
 On Railway, add a bucket to the project (**New → Bucket**, or `const media = bucket("media")` in `.railway/railway.ts`) and give the `sitegore` service:
 

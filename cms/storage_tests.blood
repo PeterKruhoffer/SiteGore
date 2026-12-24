@@ -40,12 +40,12 @@ test "a bucket that refuses is an error, never the file, and a missing file is n
                 seed()?
                 let b = Bucket.from_settings("s3://media", "https://files.example", "", "key", "secret", false)?
                 let denied = "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match</Message></Error>"
-                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(.S3 { bucket: b.clone() }) } {
                     http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/media/" }, 403, denied)
                     let why = try { let _ = add_media(boss(), "a.png", b"\x89PNG\r\n\x1a\nA")?; "" } catch { Fault.Unavailable { message } => message, _ => ? }
                     assert why.contains("403") && why.contains("does not match")
                 }
-                let m = provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                let m = provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(.S3 { bucket: b.clone() }) } {
                     http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/media/" }, 200, "")
                     let m = add_media(boss(), "b.png", b"\x89PNG\r\n\x1a\nB")?
                     let sent = http.ClientStubCtrl.requests()
@@ -54,19 +54,111 @@ test "a bucket that refuses is an error, never the file, and a missing file is n
                     m
                 }
                 assert sql"SELECT count(*) FROM media_bytes".scalar<i64>()? == 0
-                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(.S3 { bucket: b.clone() }) } {
                     http.ClientStubCtrl.on_get("/media/${m.id}", 403, denied)
                     let refused = try { let _ = serve_media(m.id)?; false } catch { Fault.Unavailable { .. } => true, _ => ? }
                     assert refused
                 }
-                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(.S3 { bucket: b.clone() }) } {
                     http.ClientStubCtrl.on_get("/media/${m.id}", 404, "")
                     assert serve_media(m.id)?.status == 404
                 }
-                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInBucket(b.clone()) } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(.S3 { bucket: b.clone() }) } {
                     http.ClientStubCtrl.on_get("/media/${m.id}", 200, "\u{89}PNG")
                     let res = serve_media(m.id)?
                     assert res.status == 200
+                }
+            }
+        }
+    }
+}
+
+// Expected signatures come from Microsoft's @azure/storage-blob for the same requests at the same
+// time, not from this code.
+test "an Azure request is signed as Microsoft's own library signs it" {
+    let key = "c2l0ZWdvcmUtdGVzdC1rZXk="
+    let at = "Thu, 24 Dec 2026 11:22:33 GMT"
+    let c = Container.from_settings("az://media/site a", "", "claret", key)?
+    assert c.origin == "https://claret.blob.core.windows.net" && c.path == "/media/site%20a/"
+    assert azure_authorization(c, "PUT", "/media/site%20a/abc123", at, 5, "image/png") == "SharedKey claret:TVByz6ul3IMmgZYFVcO6yg0gEbsL3I32D1XbS+Njv9E="
+    assert azure_authorization(c, "GET", "/media/site%20a/abc123", at, 0, "") == "SharedKey claret:K2659Ez7JP+HkNv49xHucrIzIc/QYPo0GjNVcp/y+0w="
+    let emulator = Container.from_settings("az://media", "http://127.0.0.1:10000/devstoreaccount1/", "devstoreaccount1", key)?
+    assert emulator.host == "127.0.0.1:10000" && emulator.path == "/devstoreaccount1/media/"
+    assert azure_authorization(emulator, "DELETE", "/devstoreaccount1/media/abc123", at, 0, "") == "SharedKey devstoreaccount1:fNcl12xpuiA+a8asyrSOmAW3TH+TWztYSeoc8+Viwks="
+    for (store, account, secret) in [("az://", "claret", key.clone()), ("az://media", "", key.clone()), ("az://media", "claret", ""), ("az://media", "claret", "not base64")] {
+        let refused = try { let _ = Container.from_settings(store, "", account, secret)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "a missing Azure container is an error, not a missing file" {
+    provide { std.sys.Host } {
+        let store = Store.Azure { container: Container.from_settings("az://media", "https://files.example", "claret", "c2l0ZWdvcmUtdGVzdC1rZXk=")? }
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(store.clone()) } {
+            http.ClientStubCtrl.on_get("/media/abc", 404, "<Error><Code>BlobNotFound</Code><Message>The specified blob does not exist.</Message></Error>")
+            assert Files.read("abc")? is .None
+        }
+        for code in ["ContainerNotFound", "ResourceNotFound"] {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(store.clone()) } {
+                http.ClientStubCtrl.on_get("/media/abc", 404, "<Error><Code>$code</Code><Message>The specified resource does not exist.</Message></Error>")
+                let why = try { let _ = Files.read("abc")?; "" } catch { Fault.Unavailable { message } => message, _ => ? }
+                assert why.contains("does not exist")
+            }
+        }
+    }
+}
+
+test "a folder is named by its absolute path" {
+    assert folder_path("file:///var/lib/my%20media+1/")? == "/var/lib/my media+1"
+    for wrong in ["file://media", "file:media", "file://", "file:///", "file:///a%00b"] {
+        let refused = try { let _ = folder_path(wrong)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "a folder takes files over from PostgreSQL, keeps new ones and loses deleted ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sitegore-media")?
+        defer dir.close() ?? ()
+        let folder = "${dir.path()}/uploads/media"
+        let store = Store.Folder { path: folder.clone() }
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let s = fresh_schema()?
+            defer drop_schema(s)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let old = provide { FilesInDb } { add_media(boss(), "old.png", b"\x89PNG\r\n\x1a\nold")? }
+                assert check_store(store) == ""
+                assert std.sys.Fs.list(folder)?.len() == 0
+                provide { FilesInStore(store.clone()) } {
+                    let new = add_media(boss(), "new.png", b"\x89PNG\r\n\x1a\nnew")?
+                    assert std.sys.Fs.read("$folder/${new.id}")? == b"\x89PNG\r\n\x1a\nnew".to_vec()
+                    assert load_file(old.id)? == .Some(b"\x89PNG\r\n\x1a\nold".to_vec())
+                    assert move_to_store(store, 20)? == 1
+                    assert sql"SELECT count(*) FROM media_bytes".scalar<i64>()? == 0
+                    assert load_file(old.id)? == .Some(b"\x89PNG\r\n\x1a\nold".to_vec())
+
+                    // A file still in the library stays; a deleted one goes, however often asked.
+                    forget_file(new.id)?
+                    assert serve_media(new.id)?.status == 200
+                    delete_media(boss(), new.id)?
+                    forget_file(new.id)?
+                    forget_file(new.id)?
+                    assert std.sys.Fs.list(folder)?.len() == 1
+
+                    let escaped = try { let _ = Files.put("../escape", "image/png", b"x")?; true } catch { Fault.Bad { .. } => false, _ => ? }
+                    assert !escaped && !std.sys.Fs.exists("${dir.path()}/uploads/escape")?
+
+                    // One lost file is not found. A lost folder, such as a disk that is not
+                    // mounted, is an error.
+                    std.sys.Fs.remove("$folder/${old.id}")?
+                    assert serve_media(old.id)?.status == 404
+                    std.sys.Fs.remove_tree(folder)?
+                    let gone = try { let _ = serve_media(old.id)?; false } catch { Fault.Unavailable { .. } => true, _ => ? }
+                    assert gone
                 }
             }
         }
