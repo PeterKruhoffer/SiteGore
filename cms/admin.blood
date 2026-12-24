@@ -2,13 +2,13 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 32] = [
+const ADMIN_PATHS: [str; 33] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
     "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/pages/{id}/together", "/admin/transfer", "/admin/find", "/admin/trash", "/admin/pages/{id}/delete",
-    "/admin/translations", "/admin/pages/{id}/translate", "/admin/pages/{id}/changes", "/admin/pick",
+    "/admin/sites", "/admin/translations", "/admin/pages/{id}/translate", "/admin/pages/{id}/changes", "/admin/pick",
 ]
 
 /// Who is asking, and what every admin page needs to know.
@@ -19,9 +19,16 @@ pub struct Ctx {
     path: str,
     notice: str,
     waiting: i64,
+    /// The languages of `site`.
     languages: Vec<Language>,
     /// The members' names by ID. See [[who]].
     names: Map<str, str>,
+    /// The site this is about.
+    site: str,
+    /// The sites the member works on.
+    sites: Vec<Site>,
+    /// Whether the installation has more than one site, which every screen then names.
+    several: bool,
 }
 
 fn admin(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -32,19 +39,29 @@ fn admin(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db
         return redirect("/admin/login")
     }
     let query = std.bytes.to_str(req.query()) ?? ""
-    let ctx = Ctx {
-        actor: session.actor, csrf: session.csrf, path: std.bytes.to_str(req.path()) ?? "/admin",
-        notice: notice_text(std.url.query_param(query, "done") ?? ""),
-        waiting: if post { 0 } else { waiting_for(session.actor)? },
-        languages: languages()?, names: member_names()?,
-    }
     let id = req.param(0) ?? ""
+    let f = Form { pairs: [] }
     if post {
         // An upload's body is the file, so its token comes in a header.
         let sent = req.header("x-csrf") ?? ""
-        let f = if pattern == "/admin/media" { Form { pairs: [] } } else if pattern == "/admin/transfer" { multipart_form(req) } else { Form.read(req) }
+        f = if pattern == "/admin/media" { Form { pairs: [] } } else if pattern == "/admin/transfer" { multipart_form(req) } else { Form.read(req) }
         if sent.len() == 0 { sent = f.get("csrf") }
-        if !std.crypto.ct_eq(sent, ctx.csrf) { fail .Forbidden { message: "The form is out of date. Reload the page and try again" } }
+        if !std.crypto.ct_eq(sent, session.csrf) { fail .Forbidden { message: "The form is out of date. Reload the page and try again" } }
+    }
+    let all = sites()?
+    let open: Vec<Site> = [s.clone() for s in all if session.actor.can_open(s.id)]
+    if open.len() == 0 && pattern != "/admin/logout" { return error_page(403, "You have no site yet", "An administrator decides which sites you work on.") }
+    let asked: str = if f.has("site") { f.get("site") } else { std.url.query_param(query, "site") ?? "" }
+    let site = if pattern == "/admin/logout" { "" } else { site_for(session.actor, open, pattern, id, asked, session.site)? }
+    if site != session.site { if session_token(req) is .Some(token) { note_site(token, site)? } }
+    let ctx = Ctx {
+        actor: session.actor, csrf: session.csrf, path: std.bytes.to_str(req.path()) ?? "/admin",
+        notice: notice_text(std.url.query_param(query, "done") ?? ""),
+        waiting: if post { 0 } else { waiting_for(session.actor, open)? },
+        languages: match open.find({ s => s.id == site }) { .Some(s) => s.languages, .None => [] },
+        site, several: all.len() > 1, sites: open, names: member_names()?,
+    }
+    if post {
         let quick = (req.header("accept") ?? "") == "application/json"
         return post_admin(ctx, req, pattern, id, f, quick)?
     }
@@ -53,11 +70,15 @@ fn admin(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db
 }
 
 /// What the menu counts beside Reviews: submissions a reviewer can decide on, and decisions about the
-/// member's own submissions they have not seen.
-priv fn waiting_for(actor: Actor) -> i64 needs { sql.Db } fails { sql.Error } {
+/// member's own submissions they have not seen. Both count every site they work on.
+priv fn waiting_for(actor: Actor, open: Vec<Site>) -> i64 needs { sql.Db } fails { sql.Error } {
     let decisions = unseen_decisions(actor.id)?
-    if !actor.can_publish() { return decisions }
-    decisions + sql"SELECT (SELECT count(*) FROM reviews WHERE status = 'submitted') + (SELECT count(*) FROM item_reviews WHERE status = 'submitted')".scalar<i64>()?
+    if actor.role == .Editor { return decisions }
+    let on = [s.id.clone() for s in open]
+    decisions + sql"""
+        SELECT (SELECT count(*) FROM reviews r JOIN pages p ON p.id = r.page_id WHERE r.status = 'submitted' AND p.site IN ${sql.list(on)})
+            + (SELECT count(*) FROM item_reviews r JOIN items i ON i.id = r.item_id WHERE r.status = 'submitted' AND i.site IN ${sql.list(on)})
+        """.scalar<i64>()?
 }
 
 priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str) -> http.Response
@@ -81,9 +102,10 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/items/{id}" { return item_editor(ctx, id)? }
     if pattern == "/admin/items/{id}/history/{entry}" { return item_entry_screen(ctx, id, entry_id(req)?)? }
     if pattern == "/admin/media" { return media_screen(ctx, query)? }
-    if pattern == "/admin/media-picker" { return media_picker(query)? }
+    if pattern == "/admin/media-picker" { return media_picker(ctx, query)? }
     if pattern == "/admin/account" { return account_screen(ctx, origin_of(req), .None)? }
     need_admin(ctx.actor)?
+    if pattern == "/admin/sites" { return sites_screen(ctx)? }
     if pattern == "/admin/trash" { return trash_screen(ctx)? }
     if pattern == "/admin/structure" { return structure_screen(ctx)? }
     if pattern == "/admin/structure/component/{id}" { return component_type_screen(ctx, id)? }
@@ -130,6 +152,7 @@ priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, 
     if pattern == "/admin/structure/component/{id}" { return component_type_action(ctx, id, f)? }
     if pattern == "/admin/structure/template/{id}" { return template_action(ctx, id, f)? }
     if pattern == "/admin/structure/item/{id}" { return item_type_action(ctx, id, f)? }
+    if pattern == "/admin/sites" { return sites_action(ctx, f)? }
     if pattern == "/admin/trash" { return trash_action(ctx, f)? }
     if pattern == "/admin/members" { return create_member_action(ctx, f)? }
     if pattern == "/admin/members/{id}" { return member_action(ctx, id, f)? }
@@ -188,13 +211,13 @@ fn screen(ctx: Ctx, title: str, section: str, wide: bool, body: kit.html.Html) -
     for n in nav { main.push(n.clone()) }
     if ctx.languages.len() > 1 { main.push(nav_link("/admin/translations", "Translations", "language", section, 0)) }
     kit.html"""
-        <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title · SiteGore</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="csrf" content="${ctx.csrf}">
+        <!doctype html><html lang="en"><head><meta charset="utf-8"><title>$title${kit.html.when(ctx.several, kit.html" · ${ctx.site_name()}")} · SiteGore</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="csrf" content="${ctx.csrf}">${kit.html.when(ctx.several, kit.html"<meta name=\"site\" content=\"${site_code(ctx.site)}\">")}
         <link rel="icon" href="$TAB_ICON">
         <link rel="stylesheet" href="/assets/admin.css"><script src="/assets/admin.js" defer></script><script src="/assets/find.js" defer></script></head>
         <body class="$layout"><a class="skip" href="#main">Skip to content</a>
         <nav class="side" aria-label="Main"><a class="brand" href="/admin"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1s5 5.600 5 9a5 5 0 01-10 0c0-3.400 5-9 5-9z"/></svg><span>SiteGore</span></a>
-        <div class="nav">$main</div><div class="nav system">$system</div>
+        ${site_switcher(ctx, section)}<div class="nav">$main</div><div class="nav system">$system</div>
         <div class="nav me">${nav_link("/admin/account", a.name, "account", section, 0)}
         <form method="post" action="/admin/logout">${token(ctx)}<button class="nav-link" title="Sign out">${icon("out")}<span>Sign out</span></button></form></div></nav>
         <main id="main" tabindex="-1">$notice$body</main></body></html>
@@ -227,8 +250,8 @@ priv fn member_names() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
 /// A member's name as people know them, or the ID of one who is gone.
 fn who(ctx: Ctx, id: str) -> str { ctx.names.get_cloned(id) ?? id }
 
-/// The hidden field that proves a post came from this admin.
-fn token(ctx: Ctx) -> kit.html.Html { kit.html"<input type=\"hidden\" name=\"csrf\" value=\"${ctx.csrf}\">" }
+/// The hidden fields that prove a post came from this admin.
+fn token(ctx: Ctx) -> kit.html.Html { kit.html"<input type=\"hidden\" name=\"csrf\" value=\"${ctx.csrf}\">${site_field(ctx)}" }
 
 /// A time that the script shows in the reader's own zone and words.
 fn when_html(at: i64) -> kit.html.Html {

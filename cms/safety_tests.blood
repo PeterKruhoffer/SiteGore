@@ -35,7 +35,7 @@ test "a schedule that fails changes nothing, says why, and does not hold up the 
                 advance(200)
                 due_in_transaction()?
                 assert live_title("/good")? == "Good"
-                assert live_content("/half")? is .None
+                assert live_content("", "/half")? is .None
                 assert (schedule_of(half.id)? is .Some(s)) && s.error.len() > 0
                 assert (schedule_of(refused.id)? is .Some(s)) && s.error.len() > 0
             }
@@ -103,7 +103,7 @@ test "old webhook deliveries are forgotten, waiting ones are not" {
             provide { std.sys.Clock.Test } {
                 start_clock()
                 seed()?
-                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let _ = create_webhook(boss(), "", "https://hooks.example/cms")?
                 publish_now(page_at("One", "/one")?)?
                 publish_now(page_at("Two", "/two")?)?
                 let _ = sql"UPDATE deliveries SET next_at = NULL, delivered_at = created_at WHERE id = (SELECT min(id) FROM deliveries)".exec()?
@@ -132,8 +132,8 @@ test "what a restored page or a deleted type leaves broken does not block other 
             save_template(boss(), short)?
 
             // A page comes back whose picture was deleted meanwhile.
-            let photo = add_media(boss(), "a.png", b"\x89PNG\r\n\x1a\n0123")?
-            let p = create_page(boss(), "Photo", "/photo", "short")?
+            let photo = add_media(boss(), "", "a.png", b"\x89PNG\r\n\x1a\n0123")?
+            let p = create_page(boss(), "", "Photo", "/photo", "short")?
             p.fields = std.json.Value.parse("{\"photo\":\"${photo.id}\"}")?
             let _ = save_page(boss(), move p)?
             let id = sql"SELECT id FROM pages WHERE slug = '/photo'".scalar<str>()?
@@ -177,12 +177,12 @@ test "the demo goes into an empty site and never into one somebody has worked on
             home.title = "My own start page"
             let _ = save_page(boss(), move home)?
             install_demo()?
-            assert load_page(boss(), "home")?.title == "My own start page" && live_content("/")? is .None
+            assert load_page(boss(), "home")?.title == "My own start page" && live_content("", "/")? is .None
             let _ = sql"DELETE FROM pages".exec()?
             let _ = sql"DELETE FROM definitions".exec()?
             seed()?
             install_demo()?
-            assert live_content("/")? is .Some(_)
+            assert live_content("", "/")? is .Some(_)
         }
     }
 }

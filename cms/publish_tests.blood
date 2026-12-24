@@ -12,14 +12,14 @@ test "a saved draft stays off the API until it is published" {
                 start_clock()
                 seed()?
                 let p = page_at("About", "/about")?
-                assert live_content("/about")? is .None
-                assert query_pages(Query {}, live_summaries()?)?.total == 0
+                assert live_content("", "/about")? is .None
+                assert query_pages("", Query {}, live_summaries("")?)?.total == 0
                 publish_now(p)?
                 let draft = load_page(boss(), p.id)?
                 draft.title = "About us, draft"
                 let saved = save_page(boss(), move draft)?
                 assert live_title("/about")? == "About"
-                let listed = query_pages(Query {}, live_summaries()?)?
+                let listed = query_pages("", Query {}, live_summaries("")?)?
                 assert listed.total == 1
                 assert listed.pages[0].title == "About"
                 assert listed.pages[0].revision == 1
@@ -47,10 +47,10 @@ test "unpublishing takes the page and its aliases offline and keeps the draft" {
                 draft.aliases = ["/about-us"]
                 let _ = save_page(boss(), move draft)?
                 publish_now(p)?
-                assert alias_target("/about-us")? == .Some("/about")
+                assert alias_target("", "/about-us")? == .Some("/about")
                 unpublish_page(boss(), p.id, "")?
-                assert live_content("/about")? is .None
-                assert alias_target("/about-us")? is .None
+                assert live_content("", "/about")? is .None
+                assert alias_target("", "/about-us")? is .None
                 let kept = load_page(boss(), p.id)?
                 assert kept.published_revision is .None
                 assert kept.aliases.len() == 1
@@ -86,7 +86,7 @@ test "a live alias blocks other drafts until the page is published without it" {
                 let refused = try { let _ = page_at("Old", "/old")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert refused
                 publish_now(p)?
-                assert alias_target("/old")? is .None
+                assert alias_target("", "/old")? is .None
                 let _ = page_at("Old", "/old")?
             }
         }
@@ -123,7 +123,7 @@ test "moving a page takes the pages below it along, live paths stay until public
                 assert stale
                 publish_now(b)?
                 assert live_title("/x/b")? == "B"
-                assert live_content("/a/b")? is .None
+                assert live_content("", "/a/b")? is .None
             }
         }
     }
@@ -153,7 +153,7 @@ test "two draft pages can swap paths through a third" {
                 let _ = save_page(boss(), move step3)?
                 assert load_page(boss(), x.id)?.slug == "/y"
                 assert load_page(boss(), y.id)?.slug == "/x"
-                let paths = [r.slug.clone() for r in list_pages(boss())?]
+                let paths = [r.slug.clone() for r in list_pages(boss(), "")?]
                 assert paths.contains("/y/kid")
                 // A move onto a used path is refused and changes nothing.
                 let clash = load_page(boss(), x.id)?
@@ -210,7 +210,7 @@ test "stale revisions are refused" {
                 assert save_refused
                 let publish_refused = try { publish_page(boss(), p.id, 1, .None, .None)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert publish_refused
-                assert live_content("/p")? is .None
+                assert live_content("", "/p")? is .None
             }
         }
     }
@@ -253,7 +253,7 @@ test "one component goes off the live and scheduled page while other draft edits
                 let saved = save_page(boss(), move edited)?
                 publish_page(boss(), p.id, saved.revision, .Some(T0 + 3600), .None)?
                 unpublish_component(boss(), p.id, saved.revision, "b")?
-                let .Some(live) = live_content("/about")? else { fail Fault.Missing }
+                let .Some(live) = live_content("", "/about")? else { fail Fault.Missing }
                 assert live.page.title == "About"
                 assert [c.id.clone() for c in live.page.components] == ["a"]
                 assert !live.component_types.any({ t => t.id == "callout" })
@@ -262,7 +262,7 @@ test "one component goes off the live and scheduled page while other draft edits
                 assert kept.published_revision != .Some(kept.revision)
                 advance(3601)
                 let _ = run_due()?
-                let .Some(due) = live_content("/about")? else { fail Fault.Missing }
+                let .Some(due) = live_content("", "/about")? else { fail Fault.Missing }
                 assert due.page.title == "About, edited"
                 assert [c.id.clone() for c in due.page.components] == ["a"]
             }

@@ -1,0 +1,266 @@
+/// Several websites in one installation. A page belongs to one site, which has its own addresses,
+/// languages, preview, API keys and webhooks. Shared content and files belong to the site they were
+/// made on, and one marked for every site can be used by the others. Component types, templates and
+/// kinds of shared content serve them all.
+///
+/// The site an installation starts with is the main one. Its ID is "", which documents leave out, so
+/// an installation with one site stores nothing about sites. Outside the CMS it is called `main`.
+namespace sitegore
+
+const SITES: str = """
+    CREATE TABLE sites(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, preview_url TEXT NOT NULL DEFAULT '', languages TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
+    INSERT INTO sites(id, name, preview_url, languages, created_at) VALUES ('', coalesce((SELECT value FROM settings WHERE key = 'site_name'), 'Main site'),
+        coalesce((SELECT value FROM settings WHERE key = 'preview_url'), ''), coalesce((SELECT value FROM settings WHERE key = 'languages'), ''), 0);
+    DELETE FROM settings WHERE key IN ('preview_url', 'languages', 'site_name');
+    CREATE TRIGGER live_changed AFTER INSERT OR UPDATE OR DELETE ON sites FOR EACH STATEMENT EXECUTE FUNCTION live_changed();
+
+    ALTER TABLE pages ADD COLUMN site TEXT GENERATED ALWAYS AS (coalesce(doc::jsonb ->> 'site', '')) STORED REFERENCES sites(id),
+        DROP CONSTRAINT pages_slug;
+    ALTER TABLE pages ADD CONSTRAINT pages_slug UNIQUE (site, slug) DEFERRABLE INITIALLY DEFERRED;
+    ALTER TABLE snapshots ADD COLUMN site TEXT GENERATED ALWAYS AS (coalesce(doc::jsonb -> 'page' ->> 'site', '')) STORED,
+        DROP CONSTRAINT snapshots_slug_key;
+    ALTER TABLE snapshots ADD CONSTRAINT snapshots_slug UNIQUE (site, slug);
+    ALTER TABLE live_aliases ADD COLUMN site TEXT NOT NULL DEFAULT '', DROP CONSTRAINT live_aliases_pkey;
+    ALTER TABLE live_aliases ADD PRIMARY KEY (site, path);
+    ALTER TABLE old_addresses ADD COLUMN site TEXT NOT NULL DEFAULT '', DROP CONSTRAINT old_addresses_pkey;
+    ALTER TABLE old_addresses ADD PRIMARY KEY (site, path);
+    DROP FUNCTION page_at_path(TEXT);
+    DROP FUNCTION live_page_at_path(TEXT);
+    CREATE FUNCTION live_page_at_path(on_site TEXT, wanted TEXT) RETURNS TEXT LANGUAGE sql STABLE AS
+        'SELECT coalesce((SELECT page_id FROM snapshots WHERE site = on_site AND slug = wanted),
+            (SELECT page_id FROM live_aliases WHERE site = on_site AND path = wanted),
+            (SELECT o.page_id FROM old_addresses o JOIN snapshots s ON s.page_id = o.page_id WHERE o.site = on_site AND o.path = wanted))';
+    CREATE FUNCTION page_at_path(on_site TEXT, wanted TEXT) RETURNS TEXT LANGUAGE sql STABLE AS
+        'SELECT coalesce((SELECT id FROM pages WHERE site = on_site AND slug = wanted), live_page_at_path(on_site, wanted),
+            (SELECT id FROM pages WHERE site = on_site AND aliases @> to_jsonb(wanted) LIMIT 1),
+            (SELECT o.page_id FROM old_addresses o JOIN pages p ON p.id = o.page_id WHERE o.site = on_site AND o.path = wanted))';
+
+    ALTER TABLE items ADD COLUMN site TEXT GENERATED ALWAYS AS (coalesce(doc::jsonb ->> 'site', '')) STORED REFERENCES sites(id),
+        ADD COLUMN all_sites BOOLEAN GENERATED ALWAYS AS (coalesce(doc::jsonb ->> 'all_sites', '') = 'true') STORED;
+    ALTER TABLE live_items ADD COLUMN site TEXT GENERATED ALWAYS AS (coalesce(doc::jsonb -> 'item' ->> 'site', '')) STORED,
+        ADD COLUMN all_sites BOOLEAN GENERATED ALWAYS AS (coalesce(doc::jsonb -> 'item' ->> 'all_sites', '') = 'true') STORED;
+    ALTER TABLE media ADD COLUMN site TEXT NOT NULL DEFAULT '' REFERENCES sites(id), ADD COLUMN all_sites BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE api_keys ADD COLUMN site TEXT NOT NULL DEFAULT '' REFERENCES sites(id) ON DELETE CASCADE;
+    ALTER TABLE webhooks ADD COLUMN site TEXT NOT NULL DEFAULT '' REFERENCES sites(id) ON DELETE CASCADE;
+    ALTER TABLE trash ADD COLUMN site TEXT NOT NULL DEFAULT '' REFERENCES sites(id) ON DELETE CASCADE;
+    ALTER TABLE sessions ADD COLUMN site TEXT NOT NULL DEFAULT '';
+    ALTER TABLE notices ADD COLUMN site_name TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE members ADD COLUMN sites TEXT;
+    ALTER TABLE groups ADD COLUMN sites TEXT NOT NULL DEFAULT '[]';
+    CREATE FUNCTION member_sites(member TEXT) RETURNS TEXT LANGUAGE sql STABLE AS
+        'SELECT CASE WHEN m.sites IS NULL THEN NULL ELSE (SELECT coalesce(json_agg(s ORDER BY s), ''[]'')::text FROM (
+            SELECT jsonb_array_elements_text(m.sites::jsonb) AS s
+            UNION
+            SELECT jsonb_array_elements_text(g.sites::jsonb) FROM member_groups mg JOIN groups g ON g.id = mg.group_id WHERE mg.member_id = member) x) END
+        FROM members m WHERE m.id = member';
+    """
+
+/// The main site's ID where sites are named: in the API for agents, exports and the address bar.
+pub const MAIN_SITE: str = "main"
+
+pub struct Site {
+    id: str,
+    name: str,
+    /// The page of the website that shows drafts.
+    preview_url: str = "",
+    /// Main language first; empty while the site has only one.
+    languages: Vec<Language> = [],
+}
+
+@derive(sql.Row)
+struct SiteRow { id: str, name: str, preview_url: str, languages: str }
+
+/// How a site is named outside the CMS.
+pub fn site_code(id: str) -> str { if id.len() == 0 { MAIN_SITE } else { id.clone() } }
+
+/// The site called `code`.
+pub fn site_id(code: str) -> str { if code == MAIN_SITE { "" } else { code.clone() } }
+
+/// Every site, the main one first.
+pub fn sites() -> Vec<Site> needs { sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<Site> = []
+    for r in sql"SELECT id, name, preview_url, languages FROM sites ORDER BY id <> '', lower(name), id".query_as<SiteRow>()? { out.push(read_site(r)?) }
+    out
+}
+
+priv fn read_site(r: SiteRow) -> Site fails { Fault } {
+    Site {
+        id: r.id.clone(), name: r.name.clone(), preview_url: r.preview_url.clone(),
+        languages: if r.languages.len() == 0 { [] } else { from_doc<Vec<Language>>(r.languages)? },
+    }
+}
+
+pub fn site_of(id: str) -> Site needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(r) = sql"SELECT id, name, preview_url, languages FROM sites WHERE id = $id".query_opt<SiteRow>()? else {
+        fail .Bad { message: "There is no site \"${site_code(id)}\"" }
+    }
+    read_site(r)?
+}
+
+/// The site's languages, main language first; empty while it has only one.
+pub fn languages(site: str) -> Vec<Language> needs { sql.Db } fails { sql.Error, Fault } { site_of(site)?.languages }
+
+pub fn preview_url(site: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT preview_url FROM sites WHERE id = $site".scalar_opt<str>()? ?? ""
+}
+
+/// Stores where the site's preview is. Answers sites already have stay in memory when it is the same.
+pub fn set_preview_url(site: str, url: str) -> () needs { sql.Db } fails { sql.Error } {
+    if preview_url(site)? == url { return }
+    let _ = sql"UPDATE sites SET preview_url = $url WHERE id = $site".exec()?
+}
+
+/// The name of a site for people, or "" while there is only one, which needs none.
+pub fn site_label(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name FROM sites WHERE id = $id AND (SELECT count(*) FROM sites) > 1".scalar_opt<str>()? ?? ""
+}
+
+/// The names of these sites, as a list in a sentence.
+fn site_names(ids: Vec<str>) -> str needs { sql.Db } fails { sql.Error, Fault } { std.text.join([s.name.clone() for s in sites()? if ids.contains(s.id)], ", ") }
+
+// ---- Who may work where ----
+
+/// The site that a path an editor was given is on: `/news` is on the main site, `blog:/news` on `blog`.
+priv fn grant_site(grant: str) -> str {
+    let end = grant.find(":") ?? 0
+    grant[0..end].clone()
+}
+
+/// A path as an editor is given it.
+pub fn grant(site: str, path: str) -> str { if site.len() == 0 { path.clone() } else { "$site:$path" } }
+
+/// The paths among `grants` that are on `site`.
+pub fn paths_on(grants: Vec<str>, site: str) -> Vec<str> {
+    let skip = if site.len() == 0 { 0 } else { site.len() + 1 }
+    [g[skip..].clone() for g in grants if grant_site(g) == site]
+}
+
+fn check_grants(grants: Vec<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    for g in grants {
+        let site = grant_site(g)
+        if site.len() > 0 { let _ = site_of(site)? }
+        check_path(paths_on([g.clone()], site)[0])?
+    }
+}
+
+/// Whether the member works on the site at all. An editor does where they were given a path. One
+/// without any still writes the main site's shared content, as before there were several sites.
+pub fn Actor.can_open(a: Actor, site: str) -> bool {
+    match a.role {
+        .Admin => true,
+        .Reviewer => match a.sites { .Some(some) => some.contains(site), .None => true },
+        .Editor => paths_on(a.paths, site).len() > 0 || (site.len() == 0 && a.paths.len() == 0),
+    }
+}
+
+pub fn Actor.can_edit(a: Actor, site: str, path: str) -> bool {
+    if a.role != .Editor { return a.can_open(site) }
+    for root in paths_on(a.paths, site) { if is_within(path, root) { return true } }
+    false
+}
+
+/// Reviewers decide what goes live on their sites, and administrators on every site.
+pub fn Actor.can_publish(a: Actor, site: str) -> bool { a.role != .Editor && a.can_open(site) }
+
+/// The sites the member works on, the main one first.
+pub fn open_sites(actor: Actor) -> Vec<Site> needs { sql.Db } fails { sql.Error, Fault } { [s.clone() for s in sites()? if actor.can_open(s.id)] }
+
+pub fn need_site(actor: Actor, site: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let there = site_of(site)?
+    if !actor.can_open(site) { fail .Forbidden { message: "You have no access to ${there.name}" } }
+}
+
+// ---- Content shown on another site ----
+
+/// Who reads content: a site, the language of the page as that site stores it, and its code.
+pub struct Audience { site: str, language: str = "", code: str = "" }
+
+pub fn audience(site: str, language: str) -> Audience needs { sql.Db } fails { sql.Error, Fault } {
+    Audience { site: site.clone(), language: language.clone(), code: language_code(languages(site)?, language) }
+}
+
+/// How `home` stores the language that `r` reads: matched by code on another site, and the main
+/// language where it does not have that one.
+fn Audience.language_on(r: Audience, home: Site) -> str {
+    if home.id == r.site { return r.language.clone() }
+    if home.languages.len() == 0 || home.languages[0].code == r.code || !home.languages.any({ l => l.code == r.code }) { return "" }
+    r.code.clone()
+}
+
+/// The language that shared content from site `home` is read in.
+fn language_from(all: Vec<Site>, home: str, r: Audience) -> str {
+    match all.find({ s => s.id == home }) { .Some(s) => r.language_on(s), .None => "" }
+}
+
+/// Where an address on site `site` is for someone reading on `reader`: with the site's own address
+/// in front when that is another site.
+fn address_from(all: Vec<Site>, reader: str, site: str, slug: str) -> str {
+    if site == reader { return slug.clone() }
+    match all.find({ s => s.id == site }) { .Some(s) => "${kit.origin(s.preview_url)}$slug", .None => slug.clone() }
+}
+
+// ---- Managing them ----
+
+priv fn check_site_name(name: str, but: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    let shown = name.trim()
+    if shown.len() == 0 || shown.len() > 100 { fail .Bad { message: "A site needs a name of up to 100 characters" } }
+    if sql"SELECT id FROM sites WHERE lower(name) = ${shown.lower()} AND id <> $but".scalar_opt<str>()? is .Some(_) { fail .Conflict { message: "There is already a site called $shown" } }
+    shown
+}
+
+pub fn rename_site(actor: Actor, id: str, name: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let shown = check_site_name(name, id)?
+    if sql"UPDATE sites SET name = $shown WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+/// Adds a site with a start page on `template_id`, as a draft.
+pub fn create_site(actor: Actor, name: str, template_id: str) -> Site needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    // No site has the ID " ".
+    let shown = check_site_name(name, " ")?
+    let base = slug_or(shown, "site")
+    let id = base.clone()
+    let n: u64 = 2
+    while id == MAIN_SITE || sql"SELECT id FROM sites WHERE id = $id".scalar_opt<str>()? is .Some(_) {
+        id = "$base-$n"
+        n += 1
+    }
+    let _ = sql"INSERT INTO sites(id, name, created_at) VALUES($id, $shown, ${now()})".exec()?
+    let _ = create_page(actor, id, "Home", "/", template_id)?
+    site_of(id)?
+}
+
+/// Deletes a site that has no pages, shared content or files left, with its keys, webhooks and
+/// trash, and takes it from the members and groups that had it.
+pub fn delete_site(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    if id.len() == 0 { fail .Conflict { message: "The main site cannot be deleted" } }
+    let gone = site_of(id)?
+    let left: Vec<str> = []
+    let counts: [(str, str, i64); 3] = [
+        ("page", "pages", sql"SELECT count(*) FROM pages WHERE site = $id".scalar<i64>()?),
+        ("piece of shared content", "pieces of shared content", sql"SELECT count(*) FROM items WHERE site = $id".scalar<i64>()?),
+        ("file", "files", sql"SELECT count(*) FROM media WHERE site = $id".scalar<i64>()?),
+    ]
+    for c in counts { if c.2 > 0 { left.push("${c.2} ${if c.2 == 1 { c.0 } else { c.1 }}") } }
+    if left.len() > 0 { fail .Conflict { message: "${gone.name} still has ${std.text.join(left, ", ")}. Delete that first" } }
+    for def in known()?.templates {
+        if !def.sites.contains(id) { continue }
+        let t = def.clone()
+        t.sites.retain({ s => s != id })
+        if t.sites.len() == 0 { fail .Conflict { message: "The template ${t.name} is only for ${gone.name}. Delete it or let another site use it first" } }
+        put_definition<Template>(TEMPLATE, t.id, t)?
+    }
+    let theirs = "$id:"
+    for table in ["members", "groups"] {
+        let _ = sql"""
+            UPDATE ${sql.ident(table)} SET paths = coalesce((SELECT json_agg(p)::text FROM jsonb_array_elements_text(paths::jsonb) p WHERE NOT starts_with(p, $theirs)), '[]'),
+                sites = CASE WHEN sites IS NULL THEN NULL ELSE coalesce((SELECT json_agg(s)::text FROM jsonb_array_elements_text(sites::jsonb) s WHERE s <> $id), '[]') END
+            """.exec()?
+    }
+    let _ = sql"DELETE FROM old_addresses WHERE site = $id".exec()?
+    let _ = sql"DELETE FROM sites WHERE id = $id".exec()?
+}

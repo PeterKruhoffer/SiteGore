@@ -22,7 +22,7 @@ const NOTICES: str = """
     """
 
 /// What a review is about. Shared content has no path.
-pub struct Reviewed { page_id: Option<str> = .None, item_id: Option<str> = .None, title: str, slug: str = "" }
+pub struct Reviewed { page_id: Option<str> = .None, item_id: Option<str> = .None, title: str, slug: str = "", site: str = "" }
 
 /// What the CMS remembers about sending email. The password stays in the process that sends.
 @derive(std.Json)
@@ -52,15 +52,15 @@ pub fn mail_setup() -> Option<MailSetup> needs { sql.Db } fails { sql.Error } {
 
 // ---- Writing notices ----
 
-/// Emails everyone who can decide on `what`, except the member who submitted it.
+/// Emails everyone who can decide on `what`, on the site it is on, except the member who submitted it.
 fn tell_reviewers(actor: Actor, what: Reviewed, publish_at: Option<i64>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     forget_requests(what)?
     if mail_setup()? is .None { return }
     let t = now()
     let _ = sql"""
-        INSERT INTO notices(member_id, event, page_id, item_id, title, slug, by_name, publish_at, at, mail_at)
-        SELECT id, 'submitted', ${what.page_id}, ${what.item_id}, ${what.title}, ${what.slug}, ${actor.name}, $publish_at, $t, $t
-        FROM members WHERE role IN ('admin', 'reviewer') AND id <> ${actor.id} AND email <> '' AND review_mail ORDER BY id
+        INSERT INTO notices(member_id, event, page_id, item_id, title, slug, by_name, publish_at, at, mail_at, site_name)
+        SELECT id, 'submitted', ${what.page_id}, ${what.item_id}, ${what.title}, ${what.slug}, ${actor.name}, $publish_at, $t, $t, ${site_label(what.site)?}
+        FROM members WHERE (role = 'admin' OR (role = 'reviewer' AND coalesce(member_sites(id)::jsonb @> to_jsonb(${what.site}::text), true))) AND id <> ${actor.id} AND email <> '' AND review_mail ORDER BY id
         """.exec()?
 }
 
@@ -74,10 +74,10 @@ fn tell_submitter(submitter: str, actor_id: str, event: str, what: Reviewed, com
     let _ = sql"DELETE FROM notices WHERE at < ${t - NOTICE_SECONDS}".exec()?
     let mail_at: Option<i64> = if mail_setup()? is .Some(_) { .Some(t) } else { .None }
     let _ = sql"""
-        INSERT INTO notices(member_id, event, page_id, item_id, title, slug, by_name, comment, publish_at, at, mail_at)
+        INSERT INTO notices(member_id, event, page_id, item_id, title, slug, by_name, comment, publish_at, at, mail_at, site_name)
         SELECT id, $event, ${what.page_id}, ${what.item_id}, ${what.title}, ${what.slug},
             coalesce((SELECT name FROM members WHERE id = $actor_id), $actor_id), ${comment.trim()}, $publish_at, $t,
-            CASE WHEN email <> '' AND review_mail THEN $mail_at::bigint END
+            CASE WHEN email <> '' AND review_mail THEN $mail_at::bigint END, ${site_label(what.site)?}
         FROM members WHERE id = $submitter AND id <> $actor_id
         """.exec()?
 }
@@ -107,7 +107,7 @@ fn send_test_mail(actor: Actor) -> () needs { sql.Db, std.sys.Clock } fails { sq
 /// A decision about something the member submitted.
 @derive(sql.Row)
 pub struct Decision {
-    id: i64, event: str, page_id: Option<str>, item_id: Option<str>, title: str, slug: str, by_name: str, comment: str, publish_at: Option<i64>, at: i64, seen: bool,
+    id: i64, event: str, page_id: Option<str>, item_id: Option<str>, title: str, slug: str, by_name: str, comment: str, publish_at: Option<i64>, at: i64, seen: bool, site_name: str,
 }
 
 pub fn unseen_decisions(member_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -117,7 +117,7 @@ pub fn unseen_decisions(member_id: str) -> i64 needs { sql.Db } fails { sql.Erro
 /// The member's latest decisions, newest first, which count as seen from now on.
 pub fn read_decisions(member_id: str) -> Vec<Decision> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-        SELECT id, event, page_id, item_id, title, slug, by_name, comment, publish_at, at, seen FROM notices
+        SELECT id, event, page_id, item_id, title, slug, by_name, comment, publish_at, at, seen, site_name FROM notices
         WHERE member_id = $member_id AND event IN ('approved', 'changes_requested') ORDER BY id DESC LIMIT 20
         """.query_as<Decision>()?
     if rows.any({ r => !r.seen }) {
@@ -155,7 +155,7 @@ pub fn list_mail(actor: Actor) -> Vec<MailRow> needs { sql.Db } fails { sql.Erro
 @derive(sql.Row)
 struct DueMail {
     id: i64, event: str, page_id: Option<str>, item_id: Option<str>, title: str, slug: str, by_name: str, comment: str, publish_at: Option<i64>, at: i64,
-    email: str, wanted: bool,
+    email: str, wanted: bool, site_name: str,
 }
 
 /// Sends the email that is due, and returns how many messages went out. What one transaction told a
@@ -174,7 +174,7 @@ pub fn send_due_mail() -> u64 needs { sql.Db, Mail, std.sys.Clock } fails { sql.
                 WHERE m.id = n.member_id AND n.id IN (
                     SELECT id FROM notices WHERE mail_at <= $t AND (member_id, event, batch) =
                         (SELECT member_id, event, batch FROM notices WHERE mail_at <= $t ORDER BY id LIMIT 1) FOR UPDATE SKIP LOCKED)
-                RETURNING n.id, n.event, n.page_id, n.item_id, n.title, n.slug, n.by_name, n.comment, n.publish_at, n.at, m.email,
+                RETURNING n.id, n.event, n.page_id, n.item_id, n.title, n.slug, n.by_name, n.comment, n.publish_at, n.at, n.site_name, m.email,
                     (m.review_mail OR n.event = 'test') AND m.email <> '' AS wanted)
             SELECT * FROM due ORDER BY id
             """.query_as<DueMail>()?
@@ -234,7 +234,10 @@ fn notice_message(due: Vec<DueMail>, setup: MailSetup) -> Message {
     Message { to: n.email.clone(), subject, body: "$body$foot", id, at: n.at }
 }
 
-priv fn notice_name(n: DueMail) -> str { if n.slug.len() > 0 { "“${n.title}” (${n.slug})" } else { "“${n.title}”" } }
+priv fn notice_name(n: DueMail) -> str {
+    let on = if n.site_name.len() > 0 { " on ${n.site_name}" } else { "" }
+    if n.slug.len() > 0 { "“${n.title}” (${n.slug})$on" } else { "“${n.title}”$on" }
+}
 
 priv fn notice_link(n: DueMail, setup: MailSetup) -> str {
     if n.page_id is .Some(page) { "${setup.url}/admin/pages/$page\n" } else { "${setup.url}/admin/items/${n.item_id ?? ""}\n" }

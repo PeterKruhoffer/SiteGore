@@ -277,7 +277,7 @@ priv fn demo_price_list_pdf() -> Vec<u8> {
 }
 
 priv fn demo_image(actor: Actor, name: str, alt: str, bytes: Vec<u8>) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    let m = add_media(actor, name, bytes)?
+    let m = add_media(actor, "", name, bytes)?
     describe_media(actor, m.id, alt, "Demo")?
     m.id
 }
@@ -285,7 +285,7 @@ priv fn demo_image(actor: Actor, name: str, alt: str, bytes: Vec<u8>) -> str nee
 priv fn demo_item(actor: Actor, type_id: str, name: str, fields: Vec<(str, std.json.Value)>) -> str
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
-    let item = create_item(actor, type_id, name)?
+    let item = create_item(actor, "", type_id, name)?
     item.fields = demo_jobj(fields)
     let saved = save_item(actor, move item)?
     publish_item(actor, saved.id, saved.revision)?
@@ -296,7 +296,7 @@ priv fn demo_item(actor: Actor, type_id: str, name: str, fields: Vec<(str, std.j
 priv fn demo_page(actor: Actor, title: str, slug: str, template_id: str, fields: Vec<(str, std.json.Value)>, move components: Vec<Component>, move seo: Seo, publish: bool) -> Page
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
-    let page = create_page(actor, title, slug, template_id)?
+    let page = create_page(actor, "", title, slug, template_id)?
     page.fields = demo_jobj(fields)
     page.components = components
     page.seo = seo
@@ -333,10 +333,10 @@ priv fn demo_trade_callout() -> Component needs { std.sys.Random } {
 
 priv fn fill_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let actor = demo_actor()
-    set_setting("site_name", "Claret & Co.")?
+    rename_site(actor, "", "Claret & Co.")?
 
     // Pictures, drawn here so the demo needs no files.
-    let price_list = add_media(actor, "claret-trade-prices-2027.pdf", demo_price_list_pdf())?
+    let price_list = add_media(actor, "", "claret-trade-prices-2027.pdf", demo_price_list_pdf())?
     describe_media(actor, price_list.id, "", "Demo")?
     let img_hero = demo_image(actor, "a-single-drop.png", "A single drop of red falling onto cream paper", art_drop(720, 900, 7))?
     let img_shades = demo_image(actor, "the-shades.png", "Five overlapping circles in the five house shades", art_swatches(720, 900))?
@@ -497,7 +497,7 @@ priv fn fill_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random }
         demo_component("figure", [("image", demo_js(img_floor)), ("caption", demo_js("The mixing room at Smithfield. The floor has been this colour since 1924.")), ("wide", demo_jb(true))]),
     ], Seo { description: "The story of Claret & Co., makers of theatrical blood in Smithfield, London, since 1891." }, true)?
 
-    let visit = create_page(actor, "Visit the Bleeding Room", "/visit", "standard")?
+    let visit = create_page(actor, "", "Visit the Bleeding Room", "/visit", "standard")?
     visit.aliases = ["/shop"]
     visit.fields = demo_jobj([("nav_title", demo_js("Visit")), ("order", demo_jn(4))])
     visit.seo = Seo { description: "Opening hours and directions for the Bleeding Room, the Claret & Co. shop in Smithfield." }

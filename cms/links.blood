@@ -17,7 +17,7 @@ pub struct LinkTarget {
 struct Moves { to: Map<str, str> }
 
 @derive(sql.Row)
-struct MoveRow { page: str, path: str, slug: str }
+struct MoveRow { page: str, path: str, slug: Option<str> }
 
 @derive(sql.Row)
 struct TargetRow { path: str, page: str }
@@ -44,29 +44,32 @@ fn links_from(paths: Vec<str>, targets: Vec<LinkTarget>) -> Vec<LinkTarget> {
     [LinkTarget { path: p.clone(), page: target_of(targets, p) } for p in paths]
 }
 
-/// Where the linked drafts are now. OFFSET 0 keeps PostgreSQL from looking everything up twice.
-fn draft_moves(links: Vec<LinkTarget>) -> Moves needs { sql.Db } fails { sql.Error } {
+/// Where the linked drafts of site `home` are now, for someone reading on site `reader`. OFFSET 0
+/// keeps PostgreSQL from looking everything up twice.
+fn draft_moves(links: Vec<LinkTarget>, home: str, reader: str) -> Moves needs { sql.Db } fails { sql.Error, Fault } {
     if links.len() == 0 { return Moves { to: Map.new<str, str>() } }
     moves_of(sql"""
         SELECT page, path, slug FROM (
-            SELECT page, path, coalesce((SELECT slug FROM pages WHERE id = w.page), (SELECT slug FROM pages WHERE id = page_at_path(w.path))) AS slug
-            FROM jsonb_to_recordset(${std.json.encode<Vec<LinkTarget>>(links)}::jsonb) AS w(page TEXT, path TEXT) OFFSET 0) m WHERE slug <> path
-        """.query_as<MoveRow>()?)
+            SELECT page, path, coalesce((SELECT slug FROM pages WHERE id = w.page AND site = $home), (SELECT slug FROM pages WHERE id = page_at_path($home, w.path))) AS slug
+            FROM jsonb_to_recordset(${std.json.encode<Vec<LinkTarget>>(links)}::jsonb) AS w(page TEXT, path TEXT) OFFSET 0) m WHERE slug <> path OR $home <> $reader
+        """.query_as<MoveRow>()?, home, reader)?
 }
 
-/// Where the linked pages are live now. A link to a page that is offline stays as it is.
-fn live_moves(links: Vec<LinkTarget>) -> Moves needs { sql.Db } fails { sql.Error } {
+/// Where the linked pages of site `home` are live now. A link to a page that is offline stays as it is.
+fn live_moves(links: Vec<LinkTarget>, home: str, reader: str) -> Moves needs { sql.Db } fails { sql.Error, Fault } {
     if links.len() == 0 { return Moves { to: Map.new<str, str>() } }
     moves_of(sql"""
         SELECT page, path, slug FROM (
-            SELECT page, path, coalesce((SELECT slug FROM snapshots WHERE page_id = w.page), (SELECT slug FROM snapshots WHERE page_id = live_page_at_path(w.path))) AS slug
-            FROM jsonb_to_recordset(${std.json.encode<Vec<LinkTarget>>(links)}::jsonb) AS w(page TEXT, path TEXT) OFFSET 0) m WHERE slug <> path
-        """.query_as<MoveRow>()?)
+            SELECT page, path, coalesce((SELECT slug FROM snapshots WHERE page_id = w.page AND site = $home), (SELECT slug FROM snapshots WHERE page_id = live_page_at_path($home, w.path))) AS slug
+            FROM jsonb_to_recordset(${std.json.encode<Vec<LinkTarget>>(links)}::jsonb) AS w(page TEXT, path TEXT) OFFSET 0) m WHERE slug <> path OR $home <> $reader
+        """.query_as<MoveRow>()?, home, reader)?
 }
 
-priv fn moves_of(rows: Vec<MoveRow>) -> Moves {
+/// On another site, a link needs the address of the site it is from.
+priv fn moves_of(rows: Vec<MoveRow>, home: str, reader: str) -> Moves needs { sql.Db } fails { sql.Error, Fault } {
+    let all: Vec<Site> = if home == reader { [] } else { sites()? }
     let to = Map.new<str, str>()
-    for r in rows { to.insert("${r.page} ${r.path}", r.slug.clone()) }
+    for r in rows { if r.slug is .Some(slug) { to.insert("${r.page} ${r.path}", address_from(all, reader, home, slug)) } }
     Moves { to }
 }
 
@@ -164,26 +167,30 @@ priv fn add_links(mut all: Vec<LinkTarget>, mut seen: Set<str>, links: Vec<LinkT
     for l in links { if seen.insert("${l.page} ${l.path}") { all.push(l.clone()) } }
 }
 
-/// Drafts with their links at the addresses the linked drafts have now, as editors see them.
-fn follow_pages(mut pages: Vec<Page>, templates: Vec<Template>, types: Vec<ComponentType>) -> () needs { sql.Db } fails { sql.Error } {
+/// Drafts of one site with their links at the addresses the linked drafts have now, as editors see them.
+fn follow_pages(mut pages: Vec<Page>, templates: Vec<Template>, types: Vec<ComponentType>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if pages.len() == 0 { return }
+    let site = pages[0].site.clone()
     let links: Vec<LinkTarget> = []
     let seen = Set.new<str>()
     for p in pages { add_links(mut links, mut seen, page_links(p, templates, types)) }
-    let moves = draft_moves(links)?
+    let moves = draft_moves(links, site, site)?
     for p in mut pages { moves.relink_page(mut p, templates, types) }
 }
 
-fn followed_page(page: Page, k: Known) -> Page needs { sql.Db } fails { sql.Error } {
+fn followed_page(page: Page, k: Known) -> Page needs { sql.Db } fails { sql.Error, Fault } {
     let one: Vec<Page> = [page.clone()]
     follow_pages(mut one, k.templates, k.component_types)?
     one[0].clone()
 }
 
-fn follow_items(mut items: Vec<Item>, types: Vec<ItemType>) -> () needs { sql.Db } fails { sql.Error } {
+fn follow_items(mut items: Vec<Item>, types: Vec<ItemType>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if items.len() == 0 { return }
+    let site = items[0].site.clone()
     let links: Vec<LinkTarget> = []
     let seen = Set.new<str>()
     for i in items { if types.find({ t => t.id == i.type_id }) is .Some(def) { add_links(mut links, mut seen, item_links(i, def)) } }
-    let moves = draft_moves(links)?
+    let moves = draft_moves(links, site, site)?
     if moves.to.len() == 0 { return }
     for i in mut items {
         let .Some(def) = types.find({ t => t.id == i.type_id }) else { continue }
@@ -196,18 +203,20 @@ fn follow_items(mut items: Vec<Item>, types: Vec<ItemType>) -> () needs { sql.Db
     }
 }
 
-fn followed_item(item: Item, types: Vec<ItemType>) -> Item needs { sql.Db } fails { sql.Error } {
+fn followed_item(item: Item, types: Vec<ItemType>) -> Item needs { sql.Db } fails { sql.Error, Fault } {
     let one: Vec<Item> = [item.clone()]
     follow_items(mut one, types)?
     one[0].clone()
 }
 
-/// Live pages with their links at the addresses the linked pages are live at, as sites get them.
-fn follow_live(mut snaps: Vec<Snapshot>) -> () needs { sql.Db } fails { sql.Error } {
+/// Live pages of one site with their links at the addresses the linked pages are live at, as sites get them.
+fn follow_live(mut snaps: Vec<Snapshot>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    if snaps.len() == 0 { return }
+    let site = snaps[0].page.site.clone()
     let links: Vec<LinkTarget> = []
     let seen = Set.new<str>()
     for s in snaps { add_links(mut links, mut seen, links_from(page_refs(s.page, s.template, s.component_types).paths, s.page.link_targets)) }
-    let moves = live_moves(links)?
+    let moves = live_moves(links, site, site)?
     for s in mut snaps {
         let types = s.component_types.clone()
         moves.relink_page(mut s.page, [s.template.clone()], types)
@@ -215,19 +224,27 @@ fn follow_live(mut snaps: Vec<Snapshot>) -> () needs { sql.Db } fails { sql.Erro
     }
 }
 
-/// The same for shared content. With `drafts`, links go where the linked drafts are.
-fn follow_published(mut items: Vec<PublishedItem>, drafts: bool) -> () needs { sql.Db } fails { sql.Error } {
-    let links: Vec<LinkTarget> = []
-    let seen = Set.new<str>()
-    for i in items {
-        let refs = Refs {}
-        collect_refs(i.definitions, i.fields, mut refs)
-        add_links(mut links, mut seen, links_from(refs.paths, i.link_targets))
+/// The same for shared content that someone reads on site `reader`, whichever sites it is from. With
+/// `drafts`, links go where the linked drafts are.
+fn follow_published(mut items: Vec<PublishedItem>, reader: str, drafts: bool) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let homes: Vec<str> = []
+    for i in items { if !homes.contains(i.home) { homes.push(i.home.clone()) } }
+    for home in homes {
+        let links: Vec<LinkTarget> = []
+        let seen = Set.new<str>()
+        for i in items {
+            if i.home != home { continue }
+            let refs = Refs {}
+            collect_refs(i.definitions, i.fields, mut refs)
+            add_links(mut links, mut seen, links_from(refs.paths, i.link_targets))
+        }
+        let moves = if drafts { draft_moves(links, home, reader)? } else { live_moves(links, home, reader)? }
+        if moves.to.len() == 0 { continue }
+        for i in mut items { if i.home == home { i.fields = moves.relink(i.definitions, i.fields, i.link_targets) } }
     }
-    let moves = if drafts { draft_moves(links)? } else { live_moves(links)? }
     for i in mut items {
-        if moves.to.len() > 0 { i.fields = moves.relink(i.definitions, i.fields, i.link_targets) }
         i.link_targets = []
+        i.home = ""
     }
 }
 
@@ -238,7 +255,7 @@ fn find_targets(links: Vec<LinkTarget>, before: Vec<LinkTarget>, k: Known) -> Ve
     let found: Vec<LinkTarget> = []
     if unknown.len() > 0 {
         let paths = std.json.encode<Vec<str>>(unknown)
-        for r in sql"SELECT path, page FROM (SELECT path, page_at_path(path) AS page FROM jsonb_array_elements_text($paths::jsonb) AS w(path)) f WHERE page IS NOT NULL".query_as<TargetRow>()? {
+        for r in sql"SELECT path, page FROM (SELECT path, page_at_path(${k.site}, path) AS page FROM jsonb_array_elements_text($paths::jsonb) AS w(path)) f WHERE page IS NOT NULL".query_as<TargetRow>()? {
             found.push(LinkTarget { path: r.path.clone(), page: r.page.clone() })
         }
     }
@@ -298,16 +315,16 @@ pub fn note_old_links() -> () needs { sql.Db } fails { sql.Error, Fault } {
 /// Remembers the address the page is live at, just before it leaves it for `next`, "" for none.
 fn remember_address(id: str, next: str) -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql"""
-        INSERT INTO old_addresses(path, page_id) SELECT slug, page_id FROM snapshots WHERE page_id = $id AND slug <> $next
-        ON CONFLICT (path) DO UPDATE SET page_id = excluded.page_id
+        INSERT INTO old_addresses(site, path, page_id) SELECT site, slug, page_id FROM snapshots WHERE page_id = $id AND slug <> $next
+        ON CONFLICT (site, path) DO UPDATE SET page_id = excluded.page_id
         """.exec()?
 }
 
 /// The addresses that lead to the page because it was live there, for its editor.
 fn old_addresses_of(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     sql.column<str>(sql"""
-        SELECT path FROM old_addresses o WHERE page_id = $id AND NOT EXISTS (SELECT 1 FROM snapshots WHERE slug = o.path)
-            AND NOT EXISTS (SELECT 1 FROM live_aliases WHERE path = o.path) AND NOT EXISTS (SELECT 1 FROM pages WHERE id = $id AND slug = o.path) ORDER BY path
+        SELECT path FROM old_addresses o WHERE page_id = $id AND NOT EXISTS (SELECT 1 FROM snapshots WHERE site = o.site AND slug = o.path)
+            AND NOT EXISTS (SELECT 1 FROM live_aliases WHERE site = o.site AND path = o.path) AND NOT EXISTS (SELECT 1 FROM pages WHERE id = $id AND slug = o.path) ORDER BY path
         """)?
 }
 
@@ -332,7 +349,7 @@ struct LinkDoc { id: str, name: str, slug: str, live: bool, doc: str }
 
 /// Everything that links to the page, in drafts and on the live site: pages by path, then shared content.
 pub fn links_to(page: Page) -> Vec<LinkUser> needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known()?
+    let k = known_on(page.site)?
     let paths = live_paths(page.id)?
     paths.push(page.slug.clone())
     for alias in page.aliases { paths.push(alias.clone()) }
@@ -342,11 +359,11 @@ pub fn links_to(page: Page) -> Vec<LinkUser> needs { sql.Db } fails { sql.Error,
     let needles = std.json.encode<Vec<str>>(words)
     let rows = sql"""
         SELECT id, name, slug, live, doc FROM (
-            SELECT id, title AS name, slug, false AS live, doc FROM pages
-            UNION ALL SELECT page_id, title, slug, true, doc FROM snapshots
-            UNION ALL SELECT id, name, '', false, doc FROM items
-            UNION ALL SELECT l.item_id, i.name, '', true, l.doc FROM live_items l JOIN items i ON i.id = l.item_id) d
-        WHERE id <> ${page.id} AND EXISTS (SELECT 1 FROM jsonb_array_elements_text($needles::jsonb) AS n(word) WHERE strpos(d.doc, n.word) > 0)
+            SELECT id, title AS name, slug, false AS live, doc, site FROM pages
+            UNION ALL SELECT page_id, title, slug, true, doc, site FROM snapshots
+            UNION ALL SELECT id, name, '', false, doc, site FROM items
+            UNION ALL SELECT l.item_id, i.name, '', true, l.doc, l.site FROM live_items l JOIN items i ON i.id = l.item_id) d
+        WHERE id <> ${page.id} AND site = ${page.site} AND EXISTS (SELECT 1 FROM jsonb_array_elements_text($needles::jsonb) AS n(word) WHERE strpos(d.doc, n.word) > 0)
         ORDER BY live, slug = '', slug, name
         """.query_as<LinkDoc>()?
     let out: Vec<LinkUser> = []

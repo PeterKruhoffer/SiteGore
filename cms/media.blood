@@ -19,17 +19,25 @@ fn media_by_ids(ids: Vec<str>) -> Vec<Media> needs { sql.Db } fails { sql.Error 
     media_of(sql"SELECT id, filename, content_type, size, alt, '' AS folder, uploaded_by, created_at FROM media WHERE id IN ${sql.list(ids)} ORDER BY id".query_as<MediaRow>()?)
 }
 
-pub fn list_media() -> Vec<Media> needs { sql.Db } fails { sql.Error } {
-    let all = media_of(sql"SELECT id, filename, content_type, size, alt, folder, uploaded_by, created_at FROM media ORDER BY created_at DESC, id".query_as<MediaRow>()?)
+/// The files of `site`, and those for every site.
+pub fn list_media(site: str) -> Vec<Media> needs { sql.Db } fails { sql.Error } {
+    let all = media_of(sql"SELECT id, filename, content_type, size, alt, folder, uploaded_by, created_at FROM media WHERE site = $site OR all_sites ORDER BY created_at DESC, id".query_as<MediaRow>()?)
     add_sizes(mut all)?
     all
 }
 
-/// The newest files with `words` in their name or description.
-pub fn find_media(words: str, limit: i64) -> Vec<Media> needs { sql.Db } fails { sql.Error } {
+/// The files for every site: ID to the site each belongs to.
+pub fn shared_media() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out = Map.new<str, str>()
+    for r in sql"SELECT id, site AS value FROM media WHERE all_sites".query_as<IdPair>()? { out.insert(r.id.clone(), r.value.clone()) }
+    out
+}
+
+/// The newest files that `site` can use with `words` in their name or description.
+pub fn find_media(site: str, words: str, limit: i64) -> Vec<Media> needs { sql.Db } fails { sql.Error } {
     media_of(sql"""
         SELECT id, filename, content_type, size, alt, folder, uploaded_by, created_at FROM media
-        WHERE strpos(lower(filename || ' ' || alt), lower($words)) > 0 ORDER BY created_at DESC LIMIT $limit
+        WHERE (site = $site OR all_sites) AND strpos(lower(filename || ' ' || alt), lower($words)) > 0 ORDER BY created_at DESC LIMIT $limit
         """.query_as<MediaRow>()?)
 }
 
@@ -44,12 +52,13 @@ pub fn sniff(bytes: [u8]) -> Option<str> {
     .None
 }
 
-/// Adds a file from another installation under its own ID, checked as an upload is. A file
+/// Adds a file from another installation to `site` under its own ID, checked as an upload is. A file
 /// with that ID already here must be the same bytes, because files never change.
-pub fn import_media(actor: Actor, m: Media, bytes: [u8]) -> bool needs { sql.Db, Files, std.sys.Clock } fails { sql.Error, Fault } {
+pub fn import_media(actor: Actor, site: str, m: Media, bytes: [u8], all_sites: bool = false) -> bool needs { sql.Db, Files, std.sys.Clock } fails { sql.Error, Fault } {
     check_import_id(m.id)?
     if bytes.len() > MAX_UPLOAD { fail .Bad { message: "${m.filename} is larger than 10 MB" } }
     let hash = std.enc.hex_str(std.crypto.sha256(bytes))
+    let _ = site_of(site)?
     if sql"SELECT sha256 FROM media WHERE id = ${m.id}".scalar_opt<str>()? is .Some(had) {
         if had != hash { fail .Conflict { message: "Another file already has the ID ${m.id}" } }
         return false
@@ -59,7 +68,7 @@ pub fn import_media(actor: Actor, m: Media, bytes: [u8]) -> bool needs { sql.Db,
     let name = clean_filename(m.filename)
     if content_type == "application/pdf" && !std.text.lower(name).ends_with(".pdf") { name.push(".pdf") }
     let at = now()
-    let _ = sql"INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at, sha256) VALUES(${m.id}, $name, $content_type, ${bytes.len().to_i64()}, ${m.alt.trim()}, ${m.folder.trim()}, ${actor.id}, $at, $hash)".exec()?
+    let _ = sql"INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at, sha256, site, all_sites) VALUES(${m.id}, $name, $content_type, ${bytes.len().to_i64()}, ${m.alt.trim()}, ${m.folder.trim()}, ${actor.id}, $at, $hash, $site, $all_sites)".exec()?
     store_file(m.id, content_type, bytes)?
     true
 }
@@ -74,13 +83,14 @@ pub fn check_import_id(id: str) -> () fails { Fault } {
     if !ok { fail .Bad { message: "\"$id\" is not a valid ID. IDs use letters, numbers, hyphens and underscores" } }
 }
 
-pub fn add_media(actor: Actor, filename: str, bytes: [u8]) -> Media needs { sql.Db, Files, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+pub fn add_media(actor: Actor, site: str, filename: str, bytes: [u8]) -> Media needs { sql.Db, Files, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    need_site(actor, site)?
     if bytes.len() == 0 { fail .Bad { message: "The file is empty" } }
     let .Some(content_type) = sniff(bytes) else { fail .Bad { message: "Upload a PNG, JPEG, GIF, WebP or AVIF image, or a PDF" } }
     let name = clean_filename(filename)
     if content_type == "application/pdf" && !std.text.lower(name).ends_with(".pdf") { name.push(".pdf") }
     let media = Media { id: random_hex(12), filename: name, content_type, size: bytes.len().to_i64(), alt: "", uploaded_by: actor.id.clone(), created_at: now() }
-    let _ = sql"INSERT INTO media(id, filename, content_type, size, uploaded_by, created_at, sha256) VALUES(${media.id}, ${media.filename}, ${media.content_type}, ${media.size}, ${media.uploaded_by}, ${media.created_at}, ${std.enc.hex_str(std.crypto.sha256(bytes))})".exec()?
+    let _ = sql"INSERT INTO media(id, filename, content_type, size, uploaded_by, created_at, sha256, site) VALUES(${media.id}, ${media.filename}, ${media.content_type}, ${media.size}, ${media.uploaded_by}, ${media.created_at}, ${std.enc.hex_str(std.crypto.sha256(bytes))}, $site)".exec()?
     store_file(media.id, media.content_type, bytes)?
     media
 }
@@ -97,14 +107,23 @@ priv fn clean_filename(raw: str) -> str {
 }
 
 /// Editors may describe a file only while every page that shows it, as a draft or live, is theirs.
-pub fn describe_media(actor: Actor, id: str, alt: str, folder: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+/// `all_sites` says whether every site may use it; without it, that stays as it is.
+pub fn describe_media(actor: Actor, id: str, alt: str, folder: str, all_sites: Option<bool> = .None) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(home) = sql"SELECT site FROM media WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
+    need_site(actor, home)?
+    let pages = if actor.role == .Editor || all_sites == .Some(false) { pages_with_media(id)? } else { [] }
     if actor.role == .Editor {
-        for path in media_page_paths(id)? {
-            if !actor.can_edit(path) { fail .Forbidden { message: "The page $path uses this file, and you have no access to it" } }
+        for p in pages {
+            if !actor.can_edit(p.site, p.slug) { fail .Forbidden { message: "The page ${path_name(p.site, p.slug)?} uses this file, and you have no access to it" } }
         }
     }
+    if all_sites == .Some(false) {
+        let elsewhere: Vec<str> = [p.site.clone() for p in pages if p.site != home]
+        for site in items_with_media(id)? { if site != home { elsewhere.push(site.clone()) } }
+        if elsewhere.len() > 0 { fail .Conflict { message: "It is still used on ${site_names(elsewhere)?}" } }
+    }
     if folder.trim().len() > 80 { fail .Bad { message: "A folder name has up to 80 characters" } }
-    if sql"UPDATE media SET alt = ${alt.trim()}, folder = ${folder.trim()} WHERE id = $id".exec()? == 0 { fail .Missing }
+    if sql"UPDATE media SET alt = ${alt.trim()}, folder = ${folder.trim()}, all_sites = coalesce($all_sites, all_sites) WHERE id = $id".exec()? == 0 { fail .Missing }
 }
 
 /// The paths and names of everything that uses the file: a draft, something live or on a schedule,
@@ -117,7 +136,7 @@ pub fn media_users(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Faul
     for t in k.item_types { if offers_icon(t.fields, id) { out.push("the kind ${t.name}") } }
     for row in sql"SELECT doc FROM snapshots UNION ALL SELECT doc FROM schedules UNION ALL SELECT doc FROM reviews WHERE status = 'submitted'".query_as<DocRow>()? {
         let snap = from_doc<Snapshot>(row.doc)?
-        if snap.media.any({ m => m.id == id }) && !out.contains(snap.page.slug) { out.push(snap.page.slug.clone()) }
+        if snap.media.any({ m => m.id == id }) && !out.contains(path_name(snap.page.site, snap.page.slug)?) { out.push(path_name(snap.page.site, snap.page.slug)?) }
     }
     for row in sql"SELECT doc FROM live_items UNION ALL SELECT doc FROM schedule_items".query_as<DocRow>()? {
         let snap = from_doc<ItemSnapshot>(row.doc)?
@@ -132,20 +151,30 @@ priv fn offers_icon(fields: Vec<Field>, media: str) -> bool {
     refs.media.contains(media)
 }
 
-/// The paths of the page drafts and live, scheduled or submitted pages that show the file.
-priv fn media_page_paths(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
+/// The page drafts and live, scheduled or submitted pages that show the file.
+priv fn pages_with_media(id: str) -> Vec<Page> needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    let out: Vec<str> = []
+    let out: Vec<Page> = []
     for row in sql"SELECT doc FROM pages".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?
         let .Some(template) = k.template(page.template_id) else { continue }
-        if page_refs(page, template, k.component_types).media.contains(id) { out.push(page.slug.clone()) }
+        if page_refs(page, template, k.component_types).media.contains(id) { out.push(page) }
     }
     for row in sql"SELECT doc FROM snapshots UNION ALL SELECT doc FROM schedules UNION ALL SELECT doc FROM reviews WHERE status = 'submitted'".query_as<DocRow>()? {
         let snap = from_doc<Snapshot>(row.doc)?
-        if snap.media.any({ m => m.id == id }) { out.push(snap.page.slug.clone()) }
+        if snap.media.any({ m => m.id == id }) { out.push(snap.page.clone()) }
     }
     out
+}
+
+/// The sites of the shared content, as drafted, live or on a schedule, that shows the file. An ID is
+/// random, so finding it quoted in a stored document means a reference.
+priv fn items_with_media(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let quoted = "%$id%"
+    sql.column<str>(sql"""
+        SELECT site FROM items WHERE doc LIKE $quoted UNION SELECT site FROM live_items WHERE doc LIKE $quoted
+        UNION SELECT i.site FROM schedule_items w JOIN items i ON i.id = w.item_id WHERE w.doc LIKE $quoted
+        """)?
 }
 
 pub fn delete_media(actor: Actor, id: str) -> () needs { sql.Db, Files } fails { sql.Error, Fault } {

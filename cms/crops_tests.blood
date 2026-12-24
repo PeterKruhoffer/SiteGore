@@ -61,7 +61,7 @@ test "one picture on two pages keeps two crops, which sites get beside its ID" {
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed()?
-            let m = add_media(boss(), "a.png", b"\x89PNG\r\n\x1a\nA")?
+            let m = add_media(boss(), "", "a.png", b"\x89PNG\r\n\x1a\nA")?
             for (slug, x) in [("/one", 0.1f64), ("/two", 0.4)] {
                 let p = page_at("P", slug)?
                 p.components = [Component { id: "c", type_id: "hero", slot: "main", fields: std.json.Value.parse("{\"title\":\"T\",\"image\":\"${m.id}\",\"image.crop\":{\"media\":\"${m.id}\",\"x\":$x,\"width\":0.5}}")? }]
@@ -69,7 +69,7 @@ test "one picture on two pages keeps two crops, which sites get beside its ID" {
                 publish_page(boss(), saved.id, saved.revision, .None, .None)?
             }
             for (slug, x) in [("/one", 0.1f64), ("/two", 0.4)] {
-                let .Some(content) = live_content(slug)? else { assert false; return }
+                let .Some(content) = live_content("", slug)? else { assert false; return }
                 let fields = content.page.components[0].fields
                 assert text_of(fields, "image") == m.id
                 let .Some(c) = kit.crop_of(fields, "image") else { assert false; return }

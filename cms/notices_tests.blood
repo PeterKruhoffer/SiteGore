@@ -44,7 +44,7 @@ test "reviewers get email about a submission, and the editor hears the answer wi
                 seed_newsroom()?
                 assert configure_mail(mail_server_for_tests()?, "https://cms.example.com/")? == ""
                 let ed = editor(["/news"])
-                let p = create_page(ed, "Launch", "/news/launch", "standard")?
+                let p = create_page(ed, "", "Launch", "/news/launch", "standard")?
                 submit_page(ed, p.id, 1, .None, .None)?
                 let asked = mail_for("rita")?
                 assert asked.starts_with("Review needed: Launch\nEddie sent “Launch” (/news/launch) for review.")
@@ -89,7 +89,7 @@ test "publishing past the queue answers the submission, and nobody hears about t
                 seed_newsroom()?
                 assert configure_mail(mail_server_for_tests()?, "https://cms.example.com")? == ""
                 let ed = editor(["/news"])
-                let p = create_page(ed, "Launch", "/news/launch", "standard")?
+                let p = create_page(ed, "", "Launch", "/news/launch", "standard")?
                 submit_page(ed, p.id, 1, .None, .None)?
                 publish_page(reviewer(), p.id, 1, .None, .None)?
                 // Answered before the email went out, so nobody is asked for a review any more.
@@ -106,7 +106,7 @@ test "publishing past the queue answers the submission, and nobody hears about t
                 assert unseen_decisions("admin")? == 0
 
                 put_definition<ItemType>(ITEM_TYPE, "author", ItemType { id: "author", name: "Author", fields: [text_field("role", "Role", .Text)] })?
-                let item = create_item(ed, "author", "Ottilie")?
+                let item = create_item(ed, "", "author", "Ottilie")?
                 submit_item(ed, item.id, 1)?
                 assert mail_for("rita")?.contains("Eddie sent “Ottilie” for review.\n\nApprove or ask for changes:\nhttps://cms.example.com/admin/items/${item.id}\n")
                 let .Some(ir) = item_review_of(item.id)? else { assert false; return }
@@ -188,7 +188,7 @@ test "without a mail server notices still show, and turning email on later sends
                 seed_newsroom()?
                 assert configure_mail(.None, "")? == ""
                 let ed = editor(["/news"])
-                let p = create_page(ed, "Launch", "/news/launch", "standard")?
+                let p = create_page(ed, "", "Launch", "/news/launch", "standard")?
                 submit_page(ed, p.id, 1, .None, .None)?
                 let .Some(r) = review_of(p.id)? else { assert false; return }
                 decide_review(reviewer(), p.id, r.submission_id, false, "No")?
@@ -253,7 +253,7 @@ test "the menu counts an editor's unread answers, which the Reviews screen shows
             defer drop_schema(schema)
             seed_newsroom()?
             let ed = editor(["/news"])
-            let p = create_page(ed, "Launch", "/news/launch", "standard")?
+            let p = create_page(ed, "", "Launch", "/news/launch", "standard")?
             submit_page(ed, p.id, 1, .None, .None)?
             let rita = visit("rita")?
             let eddie = visit("eddie")?

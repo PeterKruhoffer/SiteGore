@@ -4,6 +4,8 @@
 
 Templates, component types and kinds of shared content are the site's structure, which the site's code depends on, so they belong in Git. `sitegore status`, `pull` and `push` keep them there as one JSON file per definition. Pages, shared content and media stay out of it; move those with **Export and import**.
 
+An installation with [several sites](../README.md#several-sites) has one structure, which they share, so it needs one folder and one key. A template made for some of the sites names them in `sites`.
+
 ```sh
 sitegore status structure            # what changed in the CMS and in the files
 sitegore pull structure              # CMS changes → structure/

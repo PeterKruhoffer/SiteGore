@@ -1,4 +1,4 @@
-/// The API sites read content from. Every route needs an API key, so a site calls it from its server.
+/// The API sites read content from. A key belongs to a site and reads only what is on it. Every route needs an API key, so a site calls it from its server.
 namespace sitegore
 
 @derive(std.Json)
@@ -21,13 +21,18 @@ priv fn param(req: http.Request, name: str) -> str {
 pub fn headless(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let key = sha256_hex(req.bearer() ?? "")
     let version = kept.with({ mut a => a.refresh()? })
-    if !kept.with({ mut a => a.knows_key(key) }) {
-        if !is_key(key)? { return api_error(401, "send a valid API key as Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer") }
-        kept.with({ mut a => a.note_key(version, key) })
+    let site: str = match kept.with({ mut a => a.site_of_key(key) }) {
+        .Some(known) => known,
+        .None => {
+            let .Some(found) = key_site(key)? else { return api_error(401, "send a valid API key as Authorization: Bearer <key>").with_header("WWW-Authenticate", "Bearer") }
+            kept.with({ mut a => a.note_key(version, key, found) })
+            found
+        },
     }
-    let target = "${std.bytes.to_str(req.path()) ?? ""}?${std.bytes.to_str(req.query()) ?? ""}"
+    // Two sites have different answers at one address.
+    let target = "$site ${std.bytes.to_str(req.path()) ?? ""}?${std.bytes.to_str(req.query()) ?? ""}"
     if kept.with({ mut a => a.find(target) }) is .Some(answer) { return send(req, answer) }
-    let res = live(req, route, kept)?
+    let res = live(req, route, site, kept)?
     if res.status != 200 || is_draft(req, route) { return res.with_header("Cache-Control", "no-store") }
     let body = res.body.as_bytes().to_vec()
     let answer = Answer { etag: "\"${std.enc.hex_str(std.crypto.sha256(body)[..16])}\"", body }
@@ -45,56 +50,56 @@ priv fn send(req: http.Request, answer: Answer) -> http.Response {
     res.with_header("ETag", answer.etag).with_header("Cache-Control", "private, no-cache")
 }
 
-priv fn live(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+priv fn live(req: http.Request, route: str, site: str, kept: std.sync.Mutex<Answers>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let query = std.bytes.to_str(req.query()) ?? ""
     if route == "content" {
         let slug = param(req, "slug")
         let language = param(req, "language")
         if language.len() > 0 {
-            if live_content_in(slug, language)? is .Some(content) { return http.Response.json<Content>(200, content) }
-            return http.Response.json<ApiError>(404, ApiError { error: "nothing is published in $language for $slug", redirect: alias_target_in(slug, language)? })
+            if live_content_in(site, slug, language)? is .Some(content) { return http.Response.json<Content>(200, content) }
+            return http.Response.json<ApiError>(404, ApiError { error: "nothing is published in $language for $slug", redirect: alias_target_in(site, slug, language)? })
         }
-        if live_content(slug)? is .Some(content) { return http.Response.json<Content>(200, content) }
-        return http.Response.json<ApiError>(404, ApiError { error: "nothing is published at $slug", redirect: alias_target(slug)? })
+        if live_content(site, slug)? is .Some(content) { return http.Response.json<Content>(200, content) }
+        return http.Response.json<ApiError>(404, ApiError { error: "nothing is published at $slug", redirect: alias_target(site, slug)? })
     }
     if route == "pages" {
         let language = param(req, "language")
         let q = Query { limit: std.u64.MAX, sort: [], language: if language.len() > 0 { .Some(language) } else { .None } }
-        return http.Response.json<Vec<PageSummary>>(200, kept.with({ mut a => a.list(q)? }).pages)
+        return http.Response.json<Vec<PageSummary>>(200, kept.with({ mut a => a.list(site, q)? }).pages)
     }
     if route == "query" {
         let q = Query.parse(query, true)?
-        return http.Response.json<Listing>(200, kept.with({ mut a => a.list(q)? }))
+        return http.Response.json<Listing>(200, kept.with({ mut a => a.list(site, q)? }))
     }
-    if route == "search" { return http.Response.json<SearchAnswer>(200, search_live(query)?) }
+    if route == "search" { return http.Response.json<SearchAnswer>(200, search_live(site, query)?) }
     if route == "items" {
         let q = Query.parse(query, false)?
-        let drafts = item_drafts(q.token ?? "")?
-        return http.Response.json<ItemListing>(200, query_items(q, drafts)?)
+        let drafts = item_drafts(site, q.token ?? "")?
+        return http.Response.json<ItemListing>(200, query_items(site, q, drafts)?)
     }
     if route == "items/{id}" {
         let id = req.param(0) ?? ""
-        let drafts = item_drafts(param(req, "token"))?
+        let drafts = item_drafts(site, param(req, "token"))?
         let code = param(req, "language")
-        let language = if code.len() > 0 { stored_language(languages()?, code)? } else { "" }
-        let found = resolve_items([id.clone()], drafts, language)?
+        let v = audience(site, if code.len() > 0 { stored_language(languages(site)?, code)? } else { "" })?
+        let found = resolve_items([id.clone()], drafts, v)?
         let .Some(item) = found.find({ i => i.id == id }) else { return api_error(404, "no such item is live") }
         found.retain({ i => i.id != id })
         let refs = Refs {}
         collect_refs(item.definitions, item.fields, mut refs)
         for other in found { collect_refs(other.definitions, other.fields, mut refs) }
-        return http.Response.json<OneItem>(200, OneItem { item, related: found, links: live_links(refs.pages, language)? })
+        return http.Response.json<OneItem>(200, OneItem { item, related: found, links: live_links(refs.pages, v)? })
     }
     if route == "preview" {
-        let .Some(p) = read_preview_token(param(req, "token"))? else { return api_error(403, "the preview link is invalid or has expired") }
+        let .Some(p) = read_preview_token(site, param(req, "token"))? else { return api_error(403, "the preview link is invalid or has expired") }
         return http.Response.json<Content>(200, draft_content(p.page_id, p.editing)?)
     }
     api_error(404, "no such route")
 }
 
 /// Whether an item request may see drafts: only with an editing-preview token.
-priv fn item_drafts(token: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+priv fn item_drafts(site: str, token: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     if token.len() == 0 { return false }
-    let .Some(p) = read_preview_token(token)? else { fail .Forbidden { message: "the preview link is invalid or has expired" } }
+    let .Some(p) = read_preview_token(site, token)? else { fail .Forbidden { message: "the preview link is invalid or has expired" } }
     p.editing
 }

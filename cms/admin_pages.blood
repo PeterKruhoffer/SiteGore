@@ -39,12 +39,12 @@ priv fn places(pages: Vec<PageRow>) -> Vec<Place> {
 /// The page tree. With more pages than [[LIST_ROWS]], the pages below a page show once it is opened:
 /// `open` in the query names those, and `at` a page to have in view.
 fn pages_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let pages = list_pages(ctx.actor)?
+    let pages = list_pages(ctx.actor, ctx.site)?
     let many = ctx.languages.len() > 1
     // Each language has a tree of its own, below its own pages.
     if many { pages = by_language(ctx, pages) }
     let l = list_query(query)
-    let names = known()?
+    let names = known_on(ctx.site)?
     let rows: Vec<kit.html.Html> = []
     let end = kit.html.none()
     if l.q.len() > 0 {
@@ -120,12 +120,13 @@ priv fn fold_link(p: PageRow, is_open: bool, open: Vec<str>) -> kit.html.Html {
 }
 
 fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known()?
+    let k = known_on(ctx.site)?
     let places = places_to_pick(ctx)?
-    let chosen = if k.templates.len() > 0 { k.templates[0].id.clone() } else { "" }
+    let offered = [t.clone() for t in k.templates if t.serves(ctx.site)]
+    let chosen = if offered.len() > 0 { offered[0].id.clone() } else { "" }
     let at = if places.any({ p => p.value == below }) || places.len() == 0 { below.clone() } else { places[0].value.clone() }
     if places.find({ p => p.value == at }) is .Some(place) { if place.template.len() > 0 { chosen = place.template } }
-    let templates = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", t.id == chosen)}><b>${t.name}</b><span>${t.description}</span>${starts_with(t, k)}</label>" for t in k.templates]
+    let templates = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"template_id\" value=\"${t.id}\"${flag("checked", t.id == chosen)}><b>${t.name}</b><span>${t.description}</span>${starts_with(t, k)}</label>" for t in offered]
     screen(ctx, "New page", "/admin", false, kit.html"""
         <form class="narrow" method="post" action="/admin/pages/new">${token(ctx)}<h1>New page</h1>
         <label class="field"><span>Title</span><input name="title" required autofocus data-slug-source></label>
@@ -152,7 +153,7 @@ fn create_page_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sy
     let parent = f.get("parent")
     if segment.len() == 0 { fail .Bad { message: "Give the page an address, such as about-us" } }
     let slug = if parent == "/" || parent.len() == 0 { "/$segment" } else { "$parent/$segment" }
-    let page = create_page(ctx.actor, title, slug, f.get("template_id"))?
+    let page = create_page(ctx.actor, ctx.site, title, slug, f.get("template_id"))?
     redirect("/admin/pages/${page.id}")
 }
 
@@ -228,7 +229,7 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     let typed_revision = std.num.parse_i64(f.get("revision")) ?? page.revision
     if f.has("title") {
         if typed_revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
-        let k = known()?
+        let k = known_on(ctx.site)?
         page = followed_page(page, k)?
         let next = page_from_form(page, f, k)?
         let anchor = change_components(mut next, k, verb, parts)?
@@ -414,7 +415,7 @@ priv fn change_components(mut page: Page, k: Known, verb: str, parts: Vec<str>) 
 
 /// The site's preview of the draft, or `.None` when no site is connected.
 fn preview_link(actor: Actor, page: Page, editing: bool) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
-    let base = setting("preview_url")?
+    let base = preview_url(page.site)?
     if base.len() == 0 { return .None }
     let url = base.clone()
     let mark = if base.contains("?") { "&" } else { "?" }
@@ -544,9 +545,9 @@ priv fn tab(name: str, label: str, mark: kit.html.Html) -> kit.html.Html {
 }
 
 fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
-    let k = known()?
+    let k = known_on(ctx.site)?
     let page = followed_page(load_page(ctx.actor, id)?, k)?
-    let ch = choices()?
+    let ch = choices(ctx.site)?
     let problems = check_page(page, k)
     let template = k.template(page.template_id) ?? Template { id: "", name: "Missing template" }
     let live = live_page(id)?
@@ -555,7 +556,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
     let can_undo = sql"SELECT count(*) FROM undo WHERE page_id = $id".scalar<i64>()? > 0
 
     let regions: Vec<kit.html.Html> = []
-    let on_live = if ctx.actor.can_publish() {
+    let on_live = if ctx.actor.can_publish(ctx.site) {
         sql.column<str>(sql"SELECT c ->> 'id' FROM snapshots, jsonb_array_elements(doc::jsonb -> 'page' -> 'components') c WHERE page_id = $id")?
     } else { [] }
     let o = Outline { page: page.clone(), k: k.clone(), ch: ch.clone(), problems: problems.clone(), regions: template.regions.len(), live: on_live }
@@ -584,14 +585,14 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
             """,
         .None => kit.html"<div class=\"canvas-none\"><h2>No site is connected</h2><p>Give SiteGore the address of your site's preview page, and the draft shows here as your site renders it.</p><p><a class=\"button\" href=\"/admin/connect\">Connect your site</a></p></div>",
     }
-    let live_link = match live { .Some(l) => site_url(l.slug)?, .None => "" }
+    let live_link = match live { .Some(l) => site_url(page.site, l.slug)?, .None => "" }
     let view_live = kit.html.when(live_link.len() > 0, kit.html"<a class=\"button quiet view-live\" href=\"$live_link\" target=\"_blank\" rel=\"noopener\">${icon("open")}View live</a>")
-    let publisher = ctx.actor.can_publish()
+    let publisher = ctx.actor.can_publish(ctx.site)
     let main_action = if publisher { "Publish" } else { "Send for review" }
     screen(ctx, page.title, "/admin", true, kit.html"""
         <form id="editor" class="editor" method="post" action="/admin/pages/$id" data-autosave data-page="$id" data-saved-by="${saved_by(ctx, "pages", id)?}">${token(ctx)}
         <button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${page.revision}">
-        <header class="bar"><a class="back" href="/admin?at=$id#p-$id" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
+        <header class="bar"><a class="back" href="/admin?at=$id#p-$id" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}${ctx.on_site(page.site)}</span></div><span class="chips">$state</span>
         <span class="save-state" data-save-state>Saved</span>
         <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}<span>Undo</span></button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
         <div class="cols"><section class="panel">${version_bar(ctx, page)?}${outdated_banner(ctx, page)?}${banners(ctx, page, schedule, review, live)?}
@@ -605,8 +606,8 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         """)
 }
 
-fn site_url(slug: str) -> str needs { sql.Db } fails { sql.Error } {
-    let base = setting("preview_url")?
+fn site_url(site: str, slug: str) -> str needs { sql.Db } fails { sql.Error } {
+    let base = preview_url(site)?
     let u = std.url.parse(base) catch { std.Malformed { .. } => return "" }
     "${u.origin()}$slug"
 }
@@ -631,7 +632,7 @@ priv fn search_pane(page: Page, ch: Choices) -> kit.html.Html {
 
 priv fn page_tools(ctx: Ctx, page: Page, is_live: bool, live: Option<LiveRow>) -> kit.html.Html {
     let until = match live { .Some(l) => if l.unpublish_at is .Some(t) { "$t" } else { "" }, .None => "" }
-    let offline = kit.html.when(is_live && ctx.actor.can_publish(), kit.html"""
+    let offline = kit.html.when(is_live && ctx.actor.can_publish(ctx.site), kit.html"""
         <fieldset class="box"><legend>Live version</legend><label class="field"><span>Take offline at</span><input type="datetime-local" data-time="live_until"><input type="hidden" name="live_until" value="$until"></label>
         <div class="row"><button name="do" value="expiry" class="quiet">Save end date</button><button name="do" value="unpublish" class="quiet danger" data-confirm="Take ${page.title} offline now? The draft stays.">Take offline now</button></div></fieldset>
         """)
@@ -669,7 +670,7 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
         if r.status == "submitted" {
             let stale = r.revision != page.revision
             let wish = match r.publish_at { .Some(at) => kit.html", to go live ${when_html(at)}", .None => kit.html.none() }
-            let decide = if !ctx.actor.can_publish() { kit.html.none() }
+            let decide = if !ctx.actor.can_publish(ctx.site) { kit.html.none() }
                 else if stale { kit.html"<p>The page changed after that, so there is nothing to approve any more. Publish it as it is now, or ask for a new submission.</p>" }
                 else {
                     kit.html"""
@@ -685,7 +686,7 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
         }
     }
     if schedule is .Some(s) {
-        let cancel = kit.html.when(ctx.actor.can_publish(), kit.html"<button name=\"do\" value=\"cancel-schedule\" class=\"quiet\">${if s.error.len() > 0 { "Dismiss" } else { "Cancel the schedule" }}</button>")
+        let cancel = kit.html.when(ctx.actor.can_publish(ctx.site), kit.html"<button name=\"do\" value=\"cancel-schedule\" class=\"quiet\">${if s.error.len() > 0 { "Dismiss" } else { "Cancel the schedule" }}</button>")
         out.push(if s.error.len() > 0 { kit.html"<div class=\"banner warn\"><p>The page did not go live as scheduled. ${s.error}</p>$cancel</div>" }
             else { kit.html"<div class=\"banner\"><p>Revision ${s.revision} goes live ${when_html(s.publish_at)}. Later edits are not part of it.</p>${waiting_items(page.id)?}$cancel</div>" })
     }

@@ -13,23 +13,23 @@ test "preview tokens read one page until they expire, and refuse any change" {
                 seed()?
                 let p = page_at("Secret", "/secret")?
                 let token = preview_token(boss(), p.id, false)?
-                let .Some(ok) = read_preview_token(token)? else { assert false; return }
+                let .Some(ok) = read_preview_token("", token)? else { assert false; return }
                 assert ok.page_id == p.id
                 assert !ok.editing
                 let parts = std.text.split(token, ".")
-                assert read_preview_token("edit.${parts[1]}.${parts[2]}.${parts[3]}")? is .None
-                assert read_preview_token("view.${parts[1]}.home.${parts[3]}")? is .None
-                assert read_preview_token("view.${T0 + 99_999}.${parts[2]}.${parts[3]}")? is .None
+                assert read_preview_token("", "edit.${parts[1]}.${parts[2]}.${parts[3]}")? is .None
+                assert read_preview_token("", "view.${parts[1]}.home.${parts[3]}")? is .None
+                assert read_preview_token("", "view.${T0 + 99_999}.${parts[2]}.${parts[3]}")? is .None
                 let sig = parts[3].clone()
                 let flipped = if sig.ends_with("0") { "${sig[0..sig.len() - 1]}1" } else { "${sig[0..sig.len() - 1]}0" }
-                assert read_preview_token("view.${parts[1]}.${parts[2]}.$flipped")? is .None
-                assert read_preview_token("")? is .None
+                assert read_preview_token("", "view.${parts[1]}.${parts[2]}.$flipped")? is .None
+                assert read_preview_token("", "")? is .None
                 // An ordinary token does not show item drafts; an editing one does.
-                assert !item_drafts(token)?
-                assert item_drafts(preview_token(boss(), p.id, true)?)?
+                assert !item_drafts("", token)?
+                assert item_drafts("", preview_token(boss(), p.id, true)?)?
                 advance(3601)
-                assert read_preview_token(token)? is .None
-                let expired = try { let _ = item_drafts(token)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert read_preview_token("", token)? is .None
+                let expired = try { let _ = item_drafts("", token)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert expired
             }
         }
@@ -46,7 +46,7 @@ test "deliveries are signed over the timestamp and body, and retried with growin
             provide { std.sys.Clock.Test } {
                 start_clock()
                 seed()?
-                let secret = create_webhook(boss(), "https://hooks.example/cms")?
+                let secret = create_webhook(boss(), "", "https://hooks.example/cms")?
                 let p = page_at("Home", "/home")?
                 publish_now(p)?
                 provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -280,13 +280,13 @@ test "files are served so a browser never runs them" {
             defer drop_schema(schema)
             provide { std.sys.Clock.Test } {
                 start_clock()
-                let pdf = add_media(editor(["/blog"]), "price\"list\r\n.html", b"%PDF-1.7 hello")?
+                let pdf = add_media(editor(["/blog"]), "", "price\"list\r\n.html", b"%PDF-1.7 hello")?
                 assert pdf.content_type == "application/pdf"
                 assert pdf.filename == "pricelist.html.pdf"
                 let res = serve_media(pdf.id)?
                 assert res.header("content-disposition") == .Some("attachment; filename*=UTF-8''pricelist.html.pdf")
                 assert res.header("x-content-type-options") == .Some("nosniff")
-                let refused = try { let _ = add_media(boss(), "x.svg", b"<svg/>")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+                let refused = try { let _ = add_media(boss(), "", "x.svg", b"<svg/>")?; false } catch { Fault.Bad { .. } => true, _ => ? }
                 assert refused
                 let editor_delete = try { delete_media(editor(["/"]), pdf.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert editor_delete
@@ -312,7 +312,7 @@ test "large files come back byte for byte across read slices" {
                         bytes.push((i * 7 % 251).to_u8())
                         continue(i + 1)
                     }
-                    let m = add_media(boss(), "f.pdf", bytes)?
+                    let m = add_media(boss(), "", "f.pdf", bytes)?
                     let .Bytes(got) = serve_media(m.id)?.body else { assert false; return }
                     assert got.len() == size
                     assert got == bytes

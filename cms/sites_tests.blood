@@ -1,0 +1,309 @@
+/// Several sites in one installation: what each site's readers get, who works where, and what the
+/// sites share.
+namespace sitegore
+
+/// A site called Blog, with a start page and a published `/about`, beside the main one with its own.
+fn two_sites() -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    seed()?
+    let blog = create_site(boss(), "Blog", "standard")?.id
+    publish_now(page_at("Main about", "/about")?)?
+    publish_now(create_page(boss(), blog, "Blog about", "/about", "standard")?)?
+    blog
+}
+
+test "one address is another page on each site, and a key reads only its own" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            let blog = two_sites()?
+            person_types()?
+            let main_key = create_key(boss(), "", "main", "content")?
+            let blog_key = create_key(boss(), blog, "blog", "content")?
+            let only = create_page(boss(), blog, "Only here", "/only", "standard")?
+            publish_now(only)?
+            let ann = person("Ann", "")?
+            publish_item(boss(), ann.id, ann.revision)?
+            settle()
+
+            // Twice, as the second answer comes from memory.
+            for _ in 0u64..2 {
+                assert says(ask(main_key, "content?slug=/about"), "Main about")
+                assert says(ask(blog_key, "content?slug=/about"), "Blog about")
+                assert ask(main_key, "content?slug=/only").status == 404
+                assert says(ask(blog_key, "content?slug=/only"), "Only here")
+                for route in ["pages", "query?under=/", "search?q=about"] {
+                    assert says(ask(main_key, route), "Main about") && !says(ask(main_key, route), "Blog about")
+                    assert says(ask(blog_key, route), "Blog about") && !says(ask(blog_key, route), "Main about")
+                }
+                assert says(ask(main_key, "items"), "Ann") && !says(ask(blog_key, "items"), "Ann")
+                assert ask(main_key, "items/${ann.id}").status == 200
+                assert ask(blog_key, "items/${ann.id}").status == 404
+            }
+
+            // A preview token opens its page only next to a key of the page's site.
+            let token = preview_token(boss(), only.id, true)?
+            assert ask(blog_key, "preview?token=$token").status == 200
+            assert ask(main_key, "preview?token=$token").status == 403
+            assert ask(main_key, "items?token=$token").status == 403
+
+            // Each site has languages of its own.
+            save_languages(boss(), blog, [Language { code: "da", name: "Dansk" }, Language { code: "en", name: "English" }])?
+            settle()
+            assert says(ask(blog_key, "content?slug=/about"), "\"language\":\"da\"")
+            assert !says(ask(main_key, "content?slug=/about"), "\"language\"")
+            assert ask(main_key, "pages?language=da").status == 400
+        }
+    }
+}
+
+test "moves, old addresses and links stay on their site" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                let blog = two_sites()?
+                let its = sql"SELECT id FROM pages WHERE site = $blog AND slug = '/about'".scalar<str>()?
+                let below = create_page(boss(), "", "Team", "/about/team", "standard")?
+                move_to(its, "/who")?
+                // Pages below the same address on the other site do not move along.
+                assert load_page(boss(), below.id)?.slug == "/about/team"
+                publish_now(load_page(boss(), its)?)?
+                assert alias_target(blog, "/about")? == .Some("/who")
+                assert alias_target("", "/about")? == .Some("/about")
+                assert alias_target("", "/who")? is .None
+                assert live_title("/about")? == "Main about"
+                // The address is free on the main site, though it is taken on the blog.
+                let _ = page_at("Who", "/who")?
+                assert try { let _ = create_page(boss(), blog, "Again", "/who", "standard")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+            }
+        }
+    }
+}
+
+test "shared content and files belong to a site until every site may use them" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                let blog = two_sites()?
+                set_preview_url("", "https://main.example/preview")?
+                let url = Field { name: "url", label: "Link", kind: .Url }
+                save_item_type(boss(), ItemType { id: "promo", name: "Promo", fields: [url, Field { name: "picture", label: "Picture", kind: .Media }, Field { name: "next", label: "Next", kind: .Item, item_types: ["promo"] }] })?
+                save_template(boss(), Template { id: "landing", name: "Landing", fields: [Field { name: "promo", label: "Promo", kind: .Item, item_types: ["promo"] }] })?
+                let _ = create_webhook(boss(), "", "https://main.example/hook")?
+                let _ = create_webhook(boss(), blog, "https://blog.example/hook")?
+                let promo = create_item(boss(), "", "promo", "Promo")?
+                promo.fields = values([("url", "/about#a")])
+                let promo = save_item(boss(), move promo)?
+                let landing = create_page(boss(), blog, "Landing", "/landing", "landing")?
+                landing.fields = values([("promo", promo.id.clone())])
+                let early = landing.clone()
+                assert try { let _ = save_page(boss(), move early)?; false } catch { Fault.Bad { message } => message.contains("is not on this site"), _ => ? }
+
+                promo.all_sites = .Some(true)
+                let promo = save_item(boss(), move promo)?
+                let landing = save_page(boss(), move landing)?
+                publish_now(landing)?
+                let _ = sql"DELETE FROM deliveries".exec()?
+                publish_item(boss(), promo.id, promo.revision)?
+                // Both sites hear of it, each with its own paths.
+                let heard = sql.column<str>(sql"SELECT w.site || ' ' || (d.payload::jsonb ->> 'paths') FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id ORDER BY 1")?
+                assert heard == [" []", "$blog [\"/landing\"]"]
+                // Its links lead to the site it is from, though the blog has that address too.
+                let .Some(there) = live_content(blog, "/landing")? else { fail Fault.Missing }
+                assert text_of(there.items[0].fields, "url") == "https://main.example/about#a"
+                assert text_of(query_items("", Query.parse("", false)?, false)?.items[0].fields, "url") == "/about#a"
+
+                // It cannot be taken back while the blog shows it, nor show what the blog cannot get.
+                let back = load_item(promo.id)?
+                back.all_sites = .Some(false)
+                assert try { let _ = save_item(boss(), move back)?; false } catch { Fault.Conflict { message } => message.contains("Blog"), _ => ? }
+                assert try { delete_item(boss(), promo.id)?; false } catch { Fault.Conflict { message } => message.contains("/landing on Blog"), _ => ? }
+                let own = create_item(boss(), "", "promo", "Own")?
+                let mixed = load_item(promo.id)?
+                mixed.fields = values([("next", own.id.clone())])
+                assert try { let _ = save_item(boss(), move mixed)?; false } catch { Fault.Bad { .. } => true, _ => ? }
+
+                // A save that does not mention it keeps it shared, as clients from before sites do.
+                let old_client = load_item(promo.id)?
+                old_client.all_sites = .None
+                assert save_item(boss(), move old_client)?.all_sites == .Some(true)
+
+                // The same goes for files.
+                let pic = add_media(boss(), "", "a.png", b"\x89PNG\r\n\x1a\na")?
+                assert list_media("")?.len() == 1 && list_media(blog)?.len() == 0
+                describe_media(boss(), pic.id, "", "", .Some(true))?
+                assert list_media(blog)?.len() == 1
+                let shown = load_page(boss(), landing.id)?
+                shown.seo.image = .Some(pic.id.clone())
+                let _ = save_page(boss(), move shown)?
+                assert try { describe_media(boss(), pic.id, "", "", .Some(false))?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+            }
+        }
+    }
+}
+
+test "members work on the sites they were given, in the admin, through agents and in email" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            let blog = two_sites()?
+            person_types()?
+            let _ = ensure_admin("a-long-password")?
+            create_member(boss(), "eddie", "Eddie", "editor", ["$blog:/news"], "another-password")?
+            create_member(boss(), "rita", "Rita", "reviewer", [], "another-password", .Some([blog.clone()]))?
+            create_member(boss(), "roy", "Roy", "reviewer", [], "another-password", .Some([""]))?
+            assert try { create_member(boss(), "x", "X", "editor", ["shop:/news"], "another-password")?; false } catch { Fault.Bad { .. } => true, _ => ? }
+            let main_news = page_at("News", "/news")?
+            let blog_news = create_page(boss(), blog, "News", "/news", "standard")?
+            let ann = person("Ann", "")?
+            provide { Cms(Assets { files: [] }), http.Call.Loopback } {
+                let eddie = visit("eddie")?
+                assert get(eddie, "/admin/pages/${blog_news.id}").status == 200
+                assert get(eddie, "/admin/pages/${main_news.id}").status == 403
+                assert get(eddie, "/admin?site=main").status == 403
+                assert get(eddie, "/admin/items/${ann.id}").status == 403
+                assert !says(get(eddie, "/admin/items"), "Ann")
+                assert post(eddie, "/admin/pages/new", [("site", "main"), ("title", "X"), ("parent", "/news"), ("template_id", "standard")]).status == 403
+                assert post(eddie, "/admin/pages/new", [("title", "X"), ("parent", "/news"), ("template_id", "standard")]).status == 303
+                assert sql"SELECT site FROM pages WHERE slug = '/news/x'".scalar<str>()? == blog
+
+                let rita = visit("rita")?
+                assert get(rita, "/admin/pages/${blog_news.id}").status == 200
+                assert get(rita, "/admin/pages/${main_news.id}").status == 403
+                assert post(rita, "/admin/pages/${main_news.id}", [("do", "publish")]).status == 403
+                assert post(rita, "/admin/pages/${blog_news.id}", [("do", "publish")]).status == 303
+                // A group can widen that, from the next request.
+                let group = save_group(boss(), "", "Main too", [], [""])?
+                set_member_groups(boss(), "rita", [group])?
+                assert get(rita, "/admin/pages/${main_news.id}").status == 200
+                set_member_groups(boss(), "rita", [])?
+
+                // An agent has the reach of its member.
+                let token = create_agent_token(Actor { id: "rita", name: "Rita", role: .Reviewer, paths: [] }, "Claude", true, 30)?
+                let (site, _) = tool(token, "get_site", "{}")?
+                assert site.contains(blog_news.id) && !site.contains(main_news.id)
+                let (_, refused) = tool(token, "get_site", "{\"site\":\"main\"}")?
+                assert refused
+                let (_, no_page) = tool(token, "get_page", "{\"id\":\"${main_news.id}\"}")?
+                assert no_page
+                let (made, _) = tool(token, "create_page", "{\"title\":\"Agent\",\"path\":\"/agent\",\"template_id\":\"standard\"}")?
+                assert made.contains("\"site\":\"$blog\"")
+            }
+            // Only the reviewer of the site hears about a submission there, and it says where it is.
+            assert configure_mail(mail_server_for_tests()?, "https://cms.example")? == ""
+            let _ = sql"UPDATE members SET email = id || '@example.com' WHERE role = 'reviewer'".exec()?
+            submit_page(Actor { id: "eddie", name: "Eddie", role: .Editor, paths: ["$blog:/news"] }, blog_news.id, blog_news.revision, .None, .None)?
+            assert sql.column<str>(sql"SELECT member_id || ' ' || site_name FROM notices")? == ["rita Blog"]
+        }
+    }
+}
+
+test "the admin names the site only once there are several, and a form stays on the one it was opened on" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            let admin = visit("admin")?
+            for path in ["/admin", "/admin/items", "/admin/media", "/admin/members", "/admin/structure/template/standard", "/admin/account"] {
+                let res = get(admin, path)
+                assert res.status == 200 && !says(res, "Main site") && !says(res, "name=\"site\"") && !says(res, "Every site")
+            }
+            assert post(admin, "/admin/sites", [("do", "create"), ("name", "Blog"), ("template_id", "standard")]).header("Location") == .Some("/admin?site=blog&done=created")
+            assert says(get(admin, "/admin?site=blog"), "<title>Pages · Blog")
+            // Another tab moves on to the main site. The form from the first still says blog.
+            assert says(get(admin, "/admin?site=main"), "<title>Pages · Main site")
+            assert post(admin, "/admin/pages/new", [("site", "blog"), ("title", "X"), ("parent", "/"), ("template_id", "standard")]).status == 303
+            assert sql"SELECT site FROM pages WHERE slug = '/x'".scalar<str>()? == "blog"
+            for path in ["/admin/items", "/admin/media", "/admin/members", "/admin/members/eddie", "/admin/structure/template/standard", "/admin/account", "/admin/connect", "/admin/sites", "/admin/transfer", "/admin/trash", "/admin/reviews", "/admin/find?q=x"] {
+                assert get(admin, path).status == 200
+            }
+            assert get(admin, "/admin?site=nowhere").status == 400
+            // Searching finds the files of the site.
+            let _ = add_media(boss(), "blog", "harbour.png", b"\x89PNG\r\n\x1a\n")?
+            assert says(get(admin, "/admin/find?site=blog&q=harbour"), "harbour.png") && !says(get(admin, "/admin/find?site=main&q=harbour"), "harbour.png")
+            // What fields offer to choose from is on their site.
+            for kind in ["page", "place", "alone", "path", "built&template=standard"] {
+                assert says(get(admin, "/admin/pick?site=blog&kind=$kind"), "/x")
+                assert !says(get(admin, "/admin/pick?site=main&kind=$kind"), "/x\"") && !says(get(admin, "/admin/pick?site=main&kind=$kind"), "(/x)")
+            }
+            // Editors of the main site see no way to the other.
+            assert !says(get(visit("eddie")?, "/admin"), "?site=blog")
+
+            // Paths and sites as the forms send them.
+            assert post(admin, "/admin/members/eddie", [("do", "save"), ("name", "Eddie"), ("role", "editor"), ("paths", "/news"), ("paths.blog", "/")]).status == 303
+            assert sql"SELECT paths FROM members WHERE id = 'eddie'".scalar<str>()? == "[\"/news\",\"blog:/\"]"
+            assert post(admin, "/admin/members/eddie", [("do", "save"), ("name", "Eddie"), ("role", "reviewer"), ("sites-shown", "1"), ("sites", "blog")]).status == 303
+            assert sql"SELECT member_sites('eddie')".scalar<str>()? == "[\"blog\"]"
+        }
+    }
+}
+
+test "a site goes to another installation, and is deleted only once it is empty" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                let blog = two_sites()?
+                person_types()?
+                let ann = person("Ann", "")?
+                let bea = person("Bea", "")?
+                ann.all_sites = .Some(true)
+                let ann = save_item(boss(), move ann)?
+                let ours = create_page(boss(), blog, "Ann", "/ann", "profile")?
+                ours.fields = refers_to("person", ann.id)
+                let ours = save_page(boss(), move ours)?
+                let _ = add_media(boss(), "", "main.png", b"\x89PNG\r\n\x1a\nmain")?
+
+                let file = export_bundle(boss(), blog, parse_parts("")?, "")?
+                assert [p.slug.clone() for p in file.pages] == ["/", "/about", "/ann"]
+                // Its own content, and what it uses of the other site.
+                assert [i.id.clone() for i in file.items] == [ann.id.clone()] && file.media.len() == 0
+                let text = std.json.encode<Bundle>(file)
+                assert run_import(boss(), blog, read_bundle(text)?, true, false)?.changes.len() == 0
+                // The same pages cannot also be on the main site.
+                assert try { let _ = run_import(boss(), "", read_bundle(text)?, true, false)?; false } catch { Fault.Conflict { message } => message.contains("Blog"), _ => ? }
+
+                assert try { delete_site(boss(), blog)?; false } catch { Fault.Conflict { message } => message.contains("3 pages"), _ => ? }
+                assert try { delete_site(boss(), "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                create_member(boss(), "eddie", "Eddie", "editor", ["/news", "$blog:/news"], "another-password")?
+                let key = create_key(boss(), blog, "blog", "content")?
+                for id in sql.column<str>(sql"SELECT id FROM pages WHERE site = $blog ORDER BY slug DESC")? { delete_page(boss(), id)? }
+                delete_site(boss(), blog)?
+                assert key_site(sha256_hex(key))? is .None
+                assert sql"SELECT paths FROM members WHERE id = 'eddie'".scalar<str>()? == "[\"/news\"]"
+                assert load_item(bea.id)?.name == "Bea"
+
+                let target = fresh_schema()?
+                defer drop_schema(target)
+                seed()?
+                let _ = delete_page(boss(), "home")?
+                let _ = ensure_admin("the admin's password")?
+                let _ = run_import(boss(), "", read_bundle(text)?, true, false)?
+                assert load_page(boss(), ours.id)?.site == ""
+                assert load_item(ann.id)?.all_sites == .Some(true)
+            }
+        }
+    }
+}

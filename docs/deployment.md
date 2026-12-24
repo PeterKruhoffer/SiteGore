@@ -18,7 +18,7 @@ The defaults in `compose.yaml` suit a machine of your own. Before anyone else ca
 | --- | --- |
 | `POSTGRES_PASSWORD` | The database password. Use a URL-safe one, such as `openssl rand -hex 32`, because it goes into `DATABASE_URL`. |
 | `SITEGORE_ADMIN_PASSWORD` | Creates the first administrator, called `admin`. 10 characters or more. |
-| `SITEGORE_API_KEY` | The headless API key the site uses. 24 characters or more. |
+| `SITEGORE_API_KEY` | The headless API key the site uses. 24 characters or more. With [several sites](../README.md#several-sites), this is the first one's; make the others' in the admin. |
 | `SITEGORE_CMS_URL`, `SITEGORE_SITE_URL` | The addresses browsers use for the CMS and the site, when not localhost. |
 | `SITEGORE_DEMO` | `true` (the default here) for demo content. It goes only into a site nobody has worked on yet. |
 | `SITEGORE_WORKERS` | How many CMS worker processes answer requests. 4 by default. See [Workers](#workers). |

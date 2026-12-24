@@ -8,13 +8,6 @@ namespace sitegore
 @derive(Eq, std.Json)
 pub struct Language { code: str, name: str }
 
-/// The site's languages, main language first; empty while it has only one.
-pub fn languages() -> Vec<Language> needs { sql.Db } fails { sql.Error, Fault } {
-    let raw = setting("languages")?
-    if raw.len() == 0 { return [] }
-    from_doc<Vec<Language>>(raw)?
-}
-
 /// The code of a page whose stored language is `stored`; "" while the site has one language.
 pub fn language_code(all: Vec<Language>, stored: str) -> str {
     if stored.len() > 0 || all.len() == 0 { stored.clone() } else { all[0].code.clone() }
@@ -38,28 +31,26 @@ priv fn check_language(l: Language) -> () fails { Fault } {
     if l.name.trim().len() == 0 { fail .Bad { message: "Give the language ${l.code} a name" } }
 }
 
-/// Replaces the site's languages, main language first. A language that pages are written in cannot
+/// Replaces the languages of `site`, main language first. A language that pages are written in cannot
 /// go, nor can the main one change while pages in other languages exist.
-pub fn save_languages(actor: Actor, next: Vec<Language>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+pub fn save_languages(actor: Actor, site: str, next: Vec<Language>) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     for i in 0..next.len() {
         check_language(next[i])?
         for j in 0..i { if next[j].code.lower() == next[i].code.lower() { fail .Bad { message: "${next[i].code} is listed twice" } } }
     }
-    let used = sql.column<str>(sql"SELECT DISTINCT language FROM pages WHERE language <> ''")?
-    for row in sql"SELECT doc FROM items WHERE strpos(doc, '\"translations\"') > 0".query_as<DocRow>()? {
+    let used = sql.column<str>(sql"SELECT DISTINCT language FROM pages WHERE site = $site AND language <> ''")?
+    for row in sql"SELECT doc FROM items WHERE site = $site AND strpos(doc, '\"translations\"') > 0".query_as<DocRow>()? {
         for t in from_doc<Item>(row.doc)?.translations ?? [] { if !used.contains(t.language) { used.push(t.language.clone()) } }
     }
-    let before = languages()?
+    let before = languages(site)?
     if used.len() > 0 && (next.len() == 0 || next[0].code != before[0].code) {
         fail .Conflict { message: "The main language cannot change while there is content in other languages" }
     }
     for code in used {
         if !next.any({ l => l.code == code }) { fail .Conflict { message: "There is still content in the language $code. Delete it first" } }
     }
-    set_setting("languages", if next.len() == 0 { "" } else { std.json.encode<Vec<Language>>(next) })?
-    // Sites read the codes with their content.
-    let _ = sql"UPDATE live_version SET version = version + 1".exec()?
+    let _ = sql"UPDATE sites SET languages = ${if next.len() == 0 { "" } else { std.json.encode<Vec<Language>>(next) }} WHERE id = $site".exec()?
 }
 
 /// The group a page belongs to.
@@ -81,7 +72,8 @@ fn content_digest(page: Page, k: Known) -> str {
 priv fn translation_source(actor: Actor, id: str) -> Page needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
     let page = from_doc<Page>(doc)?
-    if actor.can_edit(page.slug) { return page }
+    if actor.can_edit(page.site, page.slug) { return page }
+    need_site(actor, page.site)?
     let .Some(live) = sql"SELECT doc FROM snapshots WHERE page_id = $id".scalar_opt<str>()? else {
         fail .Forbidden { message: "You have no access to ${page.slug}, and it is not live" }
     }
@@ -98,7 +90,7 @@ fn note_source(id: str, source: Page) -> () needs { sql.Db } fails { sql.Error }
 
 /// Refuses a page in a language the site does not have, and a second one in a language of its group.
 fn claim_language(page: Page) -> () needs { sql.Db } fails { sql.Error, Fault } {
-    if page.language.len() > 0 { let _ = stored_language(languages()?, page.language)? }
+    if page.language.len() > 0 { let _ = stored_language(languages(page.site)?, page.language)? }
     let taken = sql"SELECT slug FROM pages WHERE id <> ${page.id} AND translation_group = ${page.group()} AND language = ${page.language}".scalar_opt<str>()?
     if taken is .Some(slug) { fail .Conflict { message: "$slug is already the version in that language" } }
 }
@@ -111,7 +103,7 @@ pub fn suggest_path(source: Page, language: str, code: str, title: str) -> str n
     let above = parent_path(source.slug)
     while true {
         let found = sql"""
-            SELECT v.slug FROM pages p JOIN pages v ON v.translation_group = p.translation_group WHERE p.slug = $above AND v.language = $language
+            SELECT v.slug FROM pages p JOIN pages v ON v.translation_group = p.translation_group WHERE p.site = ${source.site} AND p.slug = $above AND v.language = $language
             """.scalar_opt<str>()?
         if found is .Some(slug) {
             root = if slug == "/" { "" } else { slug }
@@ -129,7 +121,7 @@ pub fn create_translation(actor: Actor, id: str, code: str, title: str, slug: st
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
     let source = translation_source(actor, id)?
-    let language = stored_language(languages()?, code)?
+    let language = stored_language(languages(source.site)?, code)?
     let name = if title.trim().len() > 0 { title.trim() } else { source.title.clone() }
     let page = source.clone()
     page.id = "${slug_or(name, "page")}-${random_hex(4)}"
@@ -141,7 +133,7 @@ pub fn create_translation(actor: Actor, id: str, code: str, title: str, slug: st
     page.language = language
     page.translation_group = source.group()
     claim_paths(actor, page, .None)?
-    store_page(actor, page, known()?)?
+    store_page(actor, page, known_on(page.site)?)?
     note_source(page.id, source)?
     page
 }
@@ -151,15 +143,16 @@ pub fn create_translation(actor: Actor, id: str, code: str, title: str, slug: st
 pub fn link_translation(actor: Actor, source_id: str, id: str, code: str) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let source = translation_source(actor, source_id)?
     let page = load_page(actor, id)?
+    if page.site != source.site { fail .Bad { message: "${page.slug} is on another site" } }
     if page.group() == source.group() { fail .Bad { message: "${page.slug} is already a version of this page" } }
     if sql"SELECT id FROM pages WHERE id <> $id AND translation_group = ${page.group()}".scalar_opt<str>()? is .Some(_) {
         fail .Conflict { message: "${page.slug} already has versions of its own" }
     }
-    page.language = stored_language(languages()?, code)?
+    page.language = stored_language(languages(page.site)?, code)?
     page.translation_group = source.group()
     page.revision += 1
     claim_language(page)?
-    store_page(actor, page, known()?)?
+    store_page(actor, page, known_on(page.site)?)?
     note_source(id, source)?
     page
 }
@@ -171,16 +164,16 @@ pub fn unlink_translation(actor: Actor, id: str) -> () needs { sql.Db, std.sys.C
     page.translation_group = ""
     page.revision += 1
     claim_language(page)?
-    store_page(actor, page, known()?)?
+    store_page(actor, page, known_on(page.site)?)?
     let _ = sql"DELETE FROM translation_sources WHERE page_id = $id".exec()?
 }
 
 /// The language of the nearest page above `path`, which a new page there is taken to be in.
-fn language_above(path: str) -> str needs { sql.Db } fails { sql.Error } {
+fn language_above(site: str, path: str) -> str needs { sql.Db } fails { sql.Error } {
     let above = path.clone()
     while above != "/" {
         above = parent_path(above)
-        if sql"SELECT language FROM pages WHERE slug = $above".scalar_opt<str>()? is .Some(language) { return language }
+        if sql"SELECT language FROM pages WHERE site = $site AND slug = $above".scalar_opt<str>()? is .Some(language) { return language }
     }
     ""
 }
@@ -236,7 +229,7 @@ fn version_paths(page: Page) -> Vec<str> needs { sql.Db } fails { sql.Error } {
         SELECT slug FROM snapshots WHERE translation_group = ${page.group()} AND page_id <> ${page.id}
         UNION SELECT a.path FROM live_aliases a JOIN snapshots s ON s.page_id = a.page_id WHERE s.translation_group = ${page.group()} AND s.page_id <> ${page.id}
         UNION SELECT o.path FROM old_addresses o JOIN snapshots s ON s.page_id = o.page_id
-            WHERE s.translation_group = ${page.group()} AND s.page_id <> ${page.id} AND live_page_at_path(o.path) = s.page_id
+            WHERE s.translation_group = ${page.group()} AND s.page_id <> ${page.id} AND live_page_at_path(o.site, o.path) = s.page_id
         """)?
 }
 
@@ -316,14 +309,14 @@ fn same_translations(sent: Vec<ItemTranslation>, stored: Vec<ItemTranslation>) -
 }
 
 /// Adds the languages an import names that the site does not have yet.
-fn import_languages(actor: Actor, sent: Vec<Language>) -> bool needs { sql.Db } fails { sql.Error, Fault } {
-    let all = languages()?
+fn import_languages(actor: Actor, site: str, sent: Vec<Language>) -> bool needs { sql.Db } fails { sql.Error, Fault } {
+    let all = languages(site)?
     if sent.len() == 0 { return false }
     if all.len() > 0 && all[0].code != sent[0].code { fail .Conflict { message: "The main language is ${all[0].code} here and ${sent[0].code} in the file" } }
     let next = all.clone()
     for l in sent { if !next.any({ x => x.code == l.code }) { next.push(l.clone()) } }
     if next == all { return false }
-    save_languages(actor, next)?
+    save_languages(actor, site, next)?
     true
 }
 

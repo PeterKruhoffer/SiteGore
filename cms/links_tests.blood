@@ -28,7 +28,7 @@ fn links_in(page: Page) -> Vec<str> {
 }
 
 fn live_links_in(slug: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
-    let .Some(c) = live_content(slug)? else { fail .Missing }
+    let .Some(c) = live_content("", slug)? else { fail .Missing }
     if c.page.link_targets.len() > 0 { fail .Bad { message: "a site got the CMS's own notes" } }
     links_in(c.page)
 }
@@ -54,36 +54,36 @@ test "old addresses of a moved page and the pages below it keep leading to them"
                 publish_now(b)?
                 move_to(a.id, "/x")?
                 publish_now(a)?
-                assert alias_target("/a")? == .Some("/x")
+                assert alias_target("", "/a")? == .Some("/x")
                 // The child is still live where it was, so its address answers and nothing redirects.
                 assert live_title("/a/b")? == "B"
                 publish_now(b)?
-                assert alias_target("/a/b")? == .Some("/x/b")
+                assert alias_target("", "/a/b")? == .Some("/x/b")
                 // Moved again and published as one section, every earlier address leads straight to the last one.
                 move_to(a.id, "/y")?
                 let below: Vec<Chosen> = [Chosen { id: b.id.clone(), revision: load_page(boss(), b.id)?.revision }]
                 publish_together(boss(), a.id, load_page(boss(), a.id)?.revision, below, [], .None, .None)?
-                assert alias_target("/a")? == .Some("/y") && alias_target("/x")? == .Some("/y")
-                assert alias_target("/a/b")? == .Some("/y/b") && alias_target("/x/b")? == .Some("/y/b")
+                assert alias_target("", "/a")? == .Some("/y") && alias_target("", "/x")? == .Some("/y")
+                assert alias_target("", "/a/b")? == .Some("/y/b") && alias_target("", "/x/b")? == .Some("/y/b")
                 assert old_addresses_of(a.id)? == ["/a", "/x"]
                 // An old address is free for a new page, which then answers there itself.
                 let fresh = page_at("New A", "/a")?
-                assert alias_target("/a")? == .Some("/y")
+                assert alias_target("", "/a")? == .Some("/y")
                 publish_now(fresh)?
                 assert live_title("/a")? == "New A"
                 assert old_addresses_of(a.id)? == ["/x"]
                 // Offline, a page answers nowhere; moved meanwhile, its last address leads on once it is back.
                 unpublish_page(boss(), b.id, "")?
-                assert alias_target("/x/b")? is .None
+                assert alias_target("", "/x/b")? is .None
                 move_to(b.id, "/b")?
                 publish_now(b)?
-                assert alias_target("/y/b")? == .Some("/b") && alias_target("/a/b")? == .Some("/b")
+                assert alias_target("", "/y/b")? == .Some("/b") && alias_target("", "/a/b")? == .Some("/b")
                 // Back from the trash, it has its addresses again.
                 delete_page(boss(), b.id)?
-                assert alias_target("/x/b")? is .None
+                assert alias_target("", "/x/b")? is .None
                 let _ = restore_from_trash(boss(), b.id)?
                 publish_now(b)?
-                assert alias_target("/x/b")? == .Some("/b")
+                assert alias_target("", "/x/b")? == .Some("/b")
             }
         }
     }
@@ -138,7 +138,7 @@ test "links in text and buttons follow the page, not the address" {
                 assert live_links_in("/linker")?[0] == "/sale-2024"
                 // Offline, the page has no address to give.
                 unpublish_page(boss(), sale.id, "")?
-                assert live_content("/linker")? is .Some(_)
+                assert live_content("", "/linker")? is .Some(_)
             }
         }
     }
@@ -198,37 +198,37 @@ test "links follow in shared content, listings and exports" {
                 save_template(boss(), Template { id: "landing", name: "Landing", fields: [url.clone(), Field { name: "promo", label: "Promo", kind: .Item, item_types: ["promo"] }] })?
                 let target = page_at("Target", "/target")?
                 publish_now(target)?
-                let promo = create_item(boss(), "promo", "Promo")?
+                let promo = create_item(boss(), "", "promo", "Promo")?
                 promo.fields = std.json.Value.parse("{\"rows\":[{\"url\":\"/target#a\"},{\"url\":\"https://example.com/target\"}]}")?
                 let promo = save_item(boss(), move promo)?
                 publish_item(boss(), promo.id, promo.revision)?
-                let landing = create_page(boss(), "Landing", "/landing", "landing")?
+                let landing = create_page(boss(), "", "Landing", "/landing", "landing")?
                 landing.fields = values([("url", "/target"), ("promo", promo.id.clone())])
                 let landing = save_page(boss(), move landing)?
                 publish_now(landing)?
                 move_to(target.id, "/moved")?
                 publish_now(target)?
 
-                let .Some(c) = live_content("/landing")? else { fail Fault.Missing }
+                let .Some(c) = live_content("", "/landing")? else { fail Fault.Missing }
                 let rows = "{\"rows\":[{\"url\":\"/moved#a\"},{\"url\":\"https://example.com/target\"}]}"
                 assert c.items[0].fields.encode() == rows
                 assert c.items[0].link_targets.len() == 0
-                let listed = query_pages(Query.parse("template=landing", true)?, live_summaries()?)?
+                let listed = query_pages("", Query.parse("template=landing", true)?, live_summaries("")?)?
                 assert text_of(listed.pages[0].fields, "url") == "/moved"
-                let items = query_items(Query.parse("type=promo", false)?, false)?
+                let items = query_items("", Query.parse("type=promo", false)?, false)?
                 assert items.items[0].fields.encode() == rows
-                assert text_of(search_live("q=landing")?.results[0].fields, "url") == "/moved"
+                assert text_of(search_live("", "q=landing")?.results[0].fields, "url") == "/moved"
 
                 // An export says where the page is now, and coming back in changes nothing.
-                let text = std.json.encode<Bundle>(export_bundle(boss(), parse_parts("")?, "")?)
+                let text = std.json.encode<Bundle>(export_bundle(boss(), "", parse_parts("")?, "")?)
                 assert !text.contains("link_targets") && !text.contains("\"/target")
-                assert run_import(boss(), read_bundle(text)?, true, false)?.changes.len() == 0
+                assert run_import(boss(), "", read_bundle(text)?, true, false)?.changes.len() == 0
                 // Elsewhere, imported links follow from then on.
                 let other = fresh_schema()?
                 defer drop_schema(other)
                 seed()?
                 let _ = ensure_admin("the admin's password")?
-                let _ = run_import(boss(), read_bundle(text)?, true, false)?
+                let _ = run_import(boss(), "", read_bundle(text)?, true, false)?
                 move_to(target.id, "/there")?
                 assert text_of(followed_page(load_page(boss(), landing.id)?, known()?)?.fields, "url") == "/there"
                 assert followed_item(load_item(promo.id)?, known()?.item_types)?.fields.encode().contains("/there#a")
@@ -298,7 +298,7 @@ test "deleting a page finds what links to it, in drafts and on the live site" {
                 let without = load_page(boss(), dropped.id)?
                 without.components = []
                 let _ = save_page(boss(), move without)?
-                let promo = create_item(boss(), "promo", "Promo")?
+                let promo = create_item(boss(), "", "promo", "Promo")?
                 promo.fields = values([("url", "/target")])
                 let promo = save_item(boss(), move promo)?
                 move_to(target.id, "/moved")?
@@ -313,7 +313,7 @@ test "deleting a page finds what links to it, in drafts and on the live site" {
                 // A page chosen in a field still cannot go.
                 save_template(boss(), Template { id: "chooser", name: "Chooser", fields: [Field { name: "page", label: "Page", kind: .Page }] })?
                 let chosen = page_at("Chosen", "/chosen")?
-                let chooser = create_page(boss(), "Chooser", "/chooser", "chooser")?
+                let chooser = create_page(boss(), "", "Chooser", "/chooser", "chooser")?
                 chooser.fields = refers_to("page", chosen.id)
                 let _ = save_page(boss(), move chooser)?
                 assert links_to(chosen)?[0].by_field

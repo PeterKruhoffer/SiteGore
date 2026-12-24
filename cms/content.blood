@@ -2,15 +2,28 @@
 /// are live right now.
 namespace sitegore
 
-/// Where links to the pages `ids` lead for a reader of `language`, as pages store it: to the live
-/// version in that language, or else to the page itself. Each keeps the ID that the field holds.
-pub fn live_links(ids: Vec<str>, language: str) -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
+/// Where links to the pages `ids` lead for `r`: to the live version in the reader's language, or
+/// else to the page itself. Each keeps the ID that the field holds. A page on another site, which
+/// shared content can name, comes with that site's address in front.
+pub fn live_links(ids: Vec<str>, r: Audience) -> Vec<PageLink> needs { sql.Db } fails { sql.Error, Fault } {
+    let out = links_on(ids, r.site, r.language)?
+    if out.len() == ids.len() { return out }
+    let all = sites()?
+    for home in all {
+        if home.id == r.site { continue }
+        for l in links_on(ids, home.id, r.language_on(home))? { out.push(PageLink { slug: address_from(all, r.site, home.id, l.slug), ..l.clone() }) }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn links_on(ids: Vec<str>, site: str, language: str) -> Vec<PageLink> needs { sql.Db } fails { sql.Error } {
     if ids.len() == 0 { return [] }
     sql"""
         SELECT p.id, coalesce(v.slug, s.slug) AS slug, coalesce(v.title, s.title) AS title FROM pages p
             LEFT JOIN snapshots s ON s.page_id = p.id
             LEFT JOIN snapshots v ON v.translation_group = p.translation_group AND v.language = $language
-        WHERE p.id IN ${sql.list(ids)} AND coalesce(v.slug, s.slug) IS NOT NULL ORDER BY p.id
+        WHERE p.id IN ${sql.list(ids)} AND p.site = $site AND coalesce(v.slug, s.slug) IS NOT NULL ORDER BY p.id
         """.query_as<PageLink>()?
 }
 
@@ -21,61 +34,65 @@ priv fn add_item_pages(items: Vec<PublishedItem>, mut into: Refs) {
 
 pub fn content_of(snap: Snapshot, drafts: bool) -> Content needs { sql.Db } fails { sql.Error, Fault } {
     let refs = page_refs(snap.page, snap.template, snap.component_types)
-    let items = resolve_items(refs.items, drafts, snap.page.language)?
+    let all = languages(snap.page.site)?
+    let code = language_code(all, snap.page.language)
+    let r = Audience { site: snap.page.site.clone(), language: snap.page.language.clone(), code: code.clone() }
+    let items = resolve_items(refs.items, drafts, r)?
     add_item_pages(items, mut refs)
     let media = snap.media.clone()
     add_sizes(mut media)?
-    let all = languages()?
     Content {
         page: snap.page.clone(), template: snap.template.clone(), component_types: snap.component_types.clone(),
-        media, links: live_links(refs.pages, snap.page.language)?, items,
-        language: language_code(all, snap.page.language), translations: if all.len() == 0 { [] } else { live_versions(all, snap.page)? },
+        media, links: live_links(refs.pages, r)?, items,
+        language: code, translations: if all.len() == 0 { [] } else { live_versions(all, snap.page)? },
     }
 }
 
-pub fn live_content(slug: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
-    let .Some(doc) = sql"SELECT doc FROM snapshots WHERE slug = $slug".scalar_opt<str>()? else { return .None }
+/// The page that is live at `slug` on `site`.
+pub fn live_content(site: str, slug: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(doc) = sql"SELECT doc FROM snapshots WHERE site = $site AND slug = $slug".scalar_opt<str>()? else { return .None }
     let one: Vec<Snapshot> = [from_doc<Snapshot>(doc)?]
     follow_live(mut one)?
     .Some(content_of(one[0], false)?)
 }
 
 /// The live version in the language `code` of the page that is live at `slug`.
-pub fn live_content_in(slug: str, code: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
-    let .Some(there) = version_at(slug, code)? else { return .None }
-    live_content(there)?
+pub fn live_content_in(site: str, slug: str, code: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(there) = version_at(site, slug, code)? else { return .None }
+    live_content(site, there)?
 }
 
-priv fn version_at(slug: str, code: str) -> Option<str> needs { sql.Db } fails { sql.Error, Fault } {
-    let language = stored_language(languages()?, code)?
+priv fn version_at(site: str, slug: str, code: str) -> Option<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let language = stored_language(languages(site)?, code)?
     sql"""
-        SELECT v.slug FROM snapshots s JOIN snapshots v ON v.translation_group = s.translation_group WHERE s.slug = $slug AND v.language = $language
+        SELECT v.slug FROM snapshots s JOIN snapshots v ON v.translation_group = s.translation_group WHERE s.site = $site AND s.slug = $slug AND v.language = $language
         """.scalar_opt<str>()?
 }
 
 /// Where an alias or an earlier address leads for a reader of the language `code`.
-pub fn alias_target_in(path: str, code: str) -> Option<str> needs { sql.Db } fails { sql.Error, Fault } {
-    let .Some(slug) = alias_target(path)? else { return .None }
+pub fn alias_target_in(site: str, path: str, code: str) -> Option<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(slug) = alias_target(site, path)? else { return .None }
     if slug == path { return .None }
-    version_at(slug, code)?
+    version_at(site, slug, code)?
 }
 
 /// The live page an alias or an earlier address leads to.
-pub fn alias_target(path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT slug FROM snapshots WHERE page_id = live_page_at_path($path)".scalar_opt<str>()?
+pub fn alias_target(site: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT slug FROM snapshots WHERE page_id = live_page_at_path($site, $path)".scalar_opt<str>()?
 }
 
 /// The saved draft of a page as it would look live, gaps included. With `drafts`, so are its items.
 pub fn draft_content(id: str, drafts: bool) -> Content needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
-    let k = known()?
-    let page = followed_page(from_doc<Page>(doc)?, k)?
+    let page = from_doc<Page>(doc)?
+    let k = known_on(page.site)?
+    page = followed_page(page, k)?
     page.link_targets = []
     content_of(snapshot_unchecked(move page, k)?, drafts)?
 }
 
-/// A preview token names one page and expires. It reads nothing without an API key next to it.
-/// An editing token also shows item drafts.
+/// A preview token names one page and expires. It reads nothing without an API key of the page's
+/// site next to it. An editing token also shows item drafts.
 pub fn preview_token(actor: Actor, page_id: str, editing: bool) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let _ = load_page(actor, page_id)?
     let head = "${if editing { "edit" } else { "view" }}.${now() + 3600}.$page_id"
@@ -89,11 +106,13 @@ priv fn preview_signature(head: str) -> str needs { sql.Db } fails { sql.Error }
 
 pub struct Preview { page_id: str, editing: bool }
 
-pub fn read_preview_token(token: str) -> Option<Preview> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// What the token shows on `site`, if anything.
+pub fn read_preview_token(site: str, token: str) -> Option<Preview> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let parts = std.text.split(token, ".")
     if parts.len() != 4 { return .None }
     let expected = preview_signature("${parts[0]}.${parts[1]}.${parts[2]}")?
     if !std.crypto.ct_eq(expected, parts[3]) { return .None }
     if (std.num.parse_i64(parts[1]) ?? 0) < now() { return .None }
+    if sql"SELECT site FROM pages WHERE id = ${parts[2]}".scalar_opt<str>()? is .Some(on) { if on != site { return .None } }
     .Some(Preview { page_id: parts[2].clone(), editing: parts[0] == "edit" })
 }

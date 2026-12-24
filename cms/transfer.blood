@@ -26,6 +26,8 @@ pub struct MediaFile {
     @std.Json(omit_empty: true) sha256: str = "",
     /// The bytes, base64, unless the files travel separately.
     @std.Json(omit_empty: true) data: str = "",
+    /// Whether every site may use it.
+    @std.Json(omit_empty: true) all_sites: Option<bool> = .None,
 }
 
 /// What an export holds. `parts` says which lists are complete, so an import knows that a
@@ -71,16 +73,18 @@ pub fn parse_parts(raw: str) -> Vec<str> fails { Fault } {
     out
 }
 
-/// Everything in `parts`. With `under`, content is the pages at and below that path and the
-/// items and media they reach, with the pictures of the structure's icons; without it, every page, item and file. Revisions stay behind,
+/// Everything in `parts` of `site`. With `under`, content is the pages at and below that path and the
+/// items and media they reach, with the pictures of the structure's icons; without it, every page, item and file of the site, and what they
+/// use of other sites. Revisions stay behind,
 /// because they belong to an installation.
-pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool = true) -> Bundle needs { Files, sql.Db } fails { sql.Error, Fault } {
+pub fn export_bundle(actor: Actor, site: str, parts: Vec<str>, under: str, file_bytes: bool = true) -> Bundle needs { Files, sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
+    let spoken = languages(site)?
     if under.len() > 0 { check_path(under)? }
     let out = Bundle { parts: parts.clone(), under: under.clone() }
     let k = known()?
     if parts.contains("structure") {
-        out.languages = languages()?
+        out.languages = spoken
         out.item_types = k.item_types.clone()
         out.component_types = k.component_types.clone()
         out.templates = k.templates.clone()
@@ -98,7 +102,7 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
         }
     }
     let pages: Vec<Page> = []
-    for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
+    for row in sql"SELECT doc FROM pages WHERE site = $site ORDER BY slug".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?
         if under.len() > 0 && !is_within(page.slug, under) { continue }
         if k.template(page.template_id) is .Some(t) {
@@ -112,12 +116,21 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
     }
     // Links leave at their page's present address, which means the same page elsewhere.
     follow_pages(mut pages, k.templates, k.component_types)?
-    for page in mut pages { page.link_targets = [] }
+    for page in mut pages {
+        page.link_targets = []
+        page.site = ""
+    }
     let items: Vec<Item> = []
-    for row in sql"SELECT doc FROM items ORDER BY id".query_as<DocRow>()? { items.push(from_doc<Item>(row.doc)?) }
-    follow_items(mut items, k.item_types)?
-    if under.len() > 0 {
-        // The items the pages reach, also through other items.
+    for home in sites()? {
+        let there: Vec<Item> = []
+        for row in sql"SELECT doc FROM items WHERE site = ${home.id} AND (site = $site OR all_sites) ORDER BY id".query_as<DocRow>()? { there.push(from_doc<Item>(row.doc)?) }
+        follow_items(mut there, k.item_types)?
+        for item in move there {
+            if under.len() == 0 && item.site == site && !refs.items.contains(item.id) { refs.items.push(item.id.clone()) }
+            items.push(item)
+        }
+    }
+        // The items the pages reach, also through other items, and without `under` all of the site's own.
         let reached: Vec<Item> = []
         loop (from: u64 = 0) {
             if from >= refs.items.len() { break }
@@ -134,15 +147,8 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
         }
         reached.sort_by { a, b => a.id.cmp(b.id) }
         items = reached
-    } else {
-        for item in items {
-            if k.item_type(item.type_id) is .Some(def) {
-                let r = item_refs(item, def)
-                for x in r.media { if !refs.media.contains(x) { refs.media.push(x.clone()) } }
-            }
-        }
-    }
     for item in mut items {
+        item.site = ""
         item.revision = 0
         item.published_revision = .None
         item.link_targets = []
@@ -152,34 +158,36 @@ pub fn export_bundle(actor: Actor, parts: Vec<str>, under: str, file_bytes: bool
         out.items = items
     }
     if parts.contains("media") {
-        let ids = if under.len() > 0 { refs.media } else { sql.column<str>(sql"SELECT id FROM media ORDER BY id")? }
+        let ids = refs.media
+        if under.len() == 0 { for id in sql.column<str>(sql"SELECT id FROM media WHERE site = $site")? { if !ids.contains(id) { ids.push(id.clone()) } } }
         let size: i64 = if file_bytes && ids.len() > 0 { sql"SELECT coalesce(sum(size), 0)::bigint FROM media WHERE id IN ${sql.list(ids)}".scalar<i64>()? } else { 0 }
         if size > MAX_EXPORT_FILES {
             fail .Bad { message: "The files hold ${size / (1024 * 1024)} MB, and one export carries at most ${MAX_EXPORT_FILES / (1024 * 1024)} MB of them. Export only the pages below a path, or use files=separate as described on the export screen. To back up a whole site, back up its database" }
         }
         for m in media_by_ids_full(ids)? {
             let data = if file_bytes { std.enc.base64_str(load_file(m.id)? ?? fail Fault.Bad { message: "The bytes of ${m.filename} are missing" }, .Standard) } else { "" }
-            out.media.push(MediaFile { id: m.id.clone(), filename: m.filename.clone(), alt: m.alt.clone(), folder: m.folder.clone(), content_type: m.content_type.clone(), sha256: m.sha256.clone(), data })
+            out.media.push(MediaFile { id: m.id.clone(), filename: m.filename.clone(), alt: m.alt.clone(), folder: m.folder.clone(), content_type: m.content_type.clone(), sha256: m.sha256.clone(), data, all_sites: if m.all_sites { .Some(true) } else { .None } })
         }
     }
     out
 }
 
 @derive(sql.Row)
-priv struct MediaMeta { id: str, filename: str, alt: str, folder: str, content_type: str, sha256: str }
+priv struct MediaMeta { id: str, filename: str, alt: str, folder: str, content_type: str, sha256: str, all_sites: bool }
 
 priv fn media_by_ids_full(ids: Vec<str>) -> Vec<MediaMeta> needs { sql.Db } fails { sql.Error } {
     if ids.len() == 0 { return [] }
     sql"""
-        SELECT id, filename, alt, folder, content_type, sha256 FROM media WHERE id IN ${sql.list(ids)} AND sha256 <> '' ORDER BY id
+        SELECT id, filename, alt, folder, content_type, sha256, all_sites FROM media WHERE id IN ${sql.list(ids)} AND sha256 <> '' ORDER BY id
         """.query_as<MediaMeta>()?
 }
 
-/// Brings `b` in. The caller holds a transaction under the lock and rolls it back when `apply`
+/// Brings `b` in, as content of `site`. An item that is here already stays on its own site. The caller holds a transaction under the lock and rolls it back when `apply`
 /// is false or this fails, so a check and an import see and do exactly the same.
-pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool) -> Plan needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     need_admin(actor)?
     if b.sitegore != 1 { fail .Bad { message: "This file comes from a newer SiteGore, version ${b.sitegore}" } }
+    let _ = site_of(site)?
     let changes: Vec<Change> = []
     let unchanged: u64 = 0
 
@@ -199,18 +207,18 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
                     // Stands in so that the content naming it can be checked. An import with
                     // files missing never commits, so this row never stays.
                     let kind = if f.content_type.len() > 0 { f.content_type.clone() } else if std.text.lower(f.filename).ends_with(".pdf") { "application/pdf" } else { "image/png" }
-                    let _ = sql"INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at) VALUES(${f.id}, ${f.filename}, $kind, 0, '', '', ${actor.id}, 0)".exec()?
+                    let _ = sql"INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at, site, all_sites) VALUES(${f.id}, ${f.filename}, $kind, 0, '', '', ${actor.id}, 0, $site, ${f.all_sites ?? false})".exec()?
                 },
             }
             continue
         }
         let bytes = std.enc.base64_decode_vec(std.bytes.of_str(f.data), .Standard) catch { _ => fail Fault.Bad { message: "The data of ${f.filename} is not base64" } }
         if f.sha256.len() > 0 && std.enc.hex_str(std.crypto.sha256(bytes)) != f.sha256 { fail .Bad { message: "The data of ${f.filename} does not match its sha256" } }
-        let added = import_media(actor, Media { id: f.id.clone(), filename: f.filename.clone(), content_type: "", size: 0, alt: f.alt.clone(), folder: f.folder.clone(), uploaded_by: "", created_at: 0 }, bytes)?
+        let added = import_media(actor, site, Media { id: f.id.clone(), filename: f.filename.clone(), content_type: "", size: 0, alt: f.alt.clone(), folder: f.folder.clone(), uploaded_by: "", created_at: 0 }, bytes, f.all_sites ?? false)?
         if added { changes.push(Change { kind: "media", id: f.id.clone(), name: f.filename.clone(), change: "add" }) } else { unchanged += 1 }
     }
 
-    if import_languages(actor, b.languages)? { changes.push(Change { kind: "languages", id: "languages", name: "Languages", change: "update" }) }
+    if import_languages(actor, site, b.languages)? { changes.push(Change { kind: "languages", id: "languages", name: "Languages", change: "update" }) }
 
     // Definitions go in as they are, so that they may accept each other; the admin's save
     // functions check each once everything is in place.
@@ -227,7 +235,7 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
     for i in 0..b.items.len() {
         if k_in.item_type(b.items[i].type_id) is .Some(t) { 
             b.items[i].fields = convert_markup(t.fields, b.items[i].fields)
-            if b.items[i].translations is .Some(_) { b.items[i].translations = kept_translations(b.items[i], b.items[i], t, languages()?)? }
+            if b.items[i].translations is .Some(_) { b.items[i].translations = kept_translations(b.items[i], b.items[i], t, languages(site)?)? }
         }
     }
     for i in 0..b.pages.len() { convert_page_markup(mut b.pages[i], k_in) }
@@ -240,19 +248,21 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
         match found {
             .Some(old) => {
                 if old.type_id != item.type_id { fail .Conflict { message: "${item.name} is a ${old.type_id} here and a ${item.type_id} in the file" } }
+                if old.site != site && old.all_sites is .None { fail .Conflict { message: "${item.name} is on ${site_of(old.site)?.name} here" } }
                 // A file from before languages says nothing about them.
+                let all_sites = if item.all_sites is .Some(_) { item.all_sites } else { old.all_sites }
                 let translations = if item.translations is .Some(t) { Option.Some(t.clone()) } else { old.translations.clone() }
                 let here = followed_item(old, k_in.item_types)?
-                if old.name == item.name && here.fields == item.fields && (item.translations is .None || same_translations(translations ?? [], here.translations ?? [])) {
+                if old.name == item.name && here.fields == item.fields && here.all_sites == all_sites && (item.translations is .None || same_translations(translations ?? [], here.translations ?? [])) {
                     unchanged += 1
                     continue
                 }
                 changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "update" })
-                store_item(actor, Item { revision: old.revision + 1, published_revision: old.published_revision, translations, ..item.clone() })?
+                store_item(actor, Item { revision: old.revision + 1, published_revision: old.published_revision, translations, site: old.site.clone(), all_sites, ..item.clone() })?
             },
             .None => {
                 changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "add" })
-                store_item(actor, Item { revision: 1, published_revision: .None, ..item.clone() })?
+                store_item(actor, Item { revision: 1, published_revision: .None, site: site.clone(), ..item.clone() })?
             },
         }
     }
@@ -261,8 +271,10 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
         check_import_id(page.id)?
         let old = match sql"SELECT doc FROM pages WHERE id = ${page.id}".scalar_opt<str>()? { .Some(doc) => Option.Some(from_doc<Page>(doc)?), .None => Option<Page>.None }
         let next = page.clone()
+        next.site = site.clone()
         match old {
             .Some(o) => {
+                if o.site != site { fail .Conflict { message: "The page ${page.slug} is on ${site_of(o.site)?.name} here" } }
                 next.revision = o.revision
                 next.published_revision = o.published_revision
                 next.link_targets = []
@@ -274,7 +286,7 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
                 next.revision = o.revision + 1
                 changes.push(Change { kind: "page", id: page.id.clone(), name: page.slug.clone(), change: if o.slug != page.slug { "move" } else { "update" } })
                 // Somebody's draft outside the actor's paths is not theirs to replace.
-                if !actor.can_edit(o.slug) { fail .Forbidden { message: "You have no access to ${o.slug}" } }
+                if !actor.can_edit(o.site, o.slug) { fail .Forbidden { message: "You have no access to ${o.slug}" } }
                 remember_draft(o)?
                 befores.push(.Some(o))
             },
@@ -294,7 +306,7 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
     for d in b.item_types { save_item_type(actor, d)? }
     for d in b.component_types { save_component_type(actor, d)? }
     for d in b.templates { save_template(actor, d)? }
-    let k2 = known()?
+    let k2 = known_on(site)?
     for i in 0..b.pages.len() {
         let page = b.pages[i].clone()
         let stored = from_doc<Page>(sql"SELECT doc FROM pages WHERE id = ${page.id}".scalar<str>()?)?
@@ -304,9 +316,11 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
     }
     note_imported(b.pages)?
     for item in b.items {
+        let item = load_item(item.id)?
+        let home = if item.site == site { k2.clone() } else { known_on(item.site)? }
         let .Some(def) = k2.item_type(item.type_id) else { fail .Bad { message: "${item.name}: its kind ${item.type_id} is neither here nor in the file" } }
-        for p in check_item(item, def, k2) { if !p.missing { fail .Bad { message: "${item.name}: ${p.message}" } } }
-        note_item_targets(item.id, k2)?
+        for p in check_item(item, def, home) { if !p.missing { fail .Bad { message: "${item.name}: ${p.message}" } } }
+        note_item_targets(item.id, home)?
     }
 
     // The saves above ran with every definition in place, so this compares with how it was before the import.
@@ -349,13 +363,13 @@ priv fn note_definition(mut changes: Vec<Change>, kind: str, id: str, name: str,
 }
 
 /// Runs an import in one transaction under the lock, keeping it only when `apply`.
-pub fn run_import(actor: Actor, move b: Bundle, apply: bool, prune: bool) -> Plan needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+pub fn run_import(actor: Actor, site: str, move b: Bundle, apply: bool, prune: bool) -> Plan needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let tx = sql.Db.begin(.Immediate)?
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
     let plan = provide { sql.InTx(tx) } {
         lock()?
-        import_bundle(actor, move b, prune)?
+        import_bundle(actor, site, move b, prune)?
     }
     if apply && plan.missing.len() > 0 {
         fail .Bad { message: "Send these files first: ${std.text.join([f.filename.clone() for f in plan.missing], ", ")}" }
