@@ -36,12 +36,12 @@ export function createClient({ url, key }) {
   };
   const q = encodeURIComponent;
   return {
-    /** The live page at `slug`. A 404 may carry `redirect`, for an alias: answer 301 to it. */
-    content: (slug) => get(`content?slug=${q(slug)}`),
+    /** The live page at `slug`, or its version in `language`, a code such as "da". A 404 may carry `redirect`, for an alias: answer 301 to it. */
+    content: (slug, language) => get(`content?slug=${q(slug)}${language ? `&language=${q(language)}` : ""}`),
     /** The draft a preview token names. Required fields may still be empty. */
     preview: async (token) => ({ ...(await get(`preview?token=${q(token)}`)), preview: true }),
-    /** Every live page without components, for menus, breadcrumbs and sitemaps. */
-    pages: () => get("pages"),
+    /** Every live page, or those in `language`, without components, for menus, breadcrumbs and sitemaps. */
+    pages: (language) => get(language ? `pages?language=${q(language)}` : "pages"),
     /** Live pages filtered, sorted and paged, as `{under: "/journal", sort: "-field.date", limit: 6}`. */
     query: (params) => get(`query?${new URLSearchParams(params)}`),
     /** Live shared items, with the parameters of `query` but `type` for the item type. */

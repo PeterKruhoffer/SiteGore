@@ -431,7 +431,7 @@ priv fn listing(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component) -> si
     let category = if fixed.len() > 0 { fixed.clone() } else if filters { param(v.query, "category") } else { "" }
     let page_no: u64 = if filters { std.num.max(1, std.num.parse_u64(param(v.query, "page")) ?? 1) } else { 1 }
     let sort = if template == "article" { "-field.date,title" } else { "field.order,title" }
-    let q = "parent=${sitegore.kit.encode(parent)}&sort=$sort&limit=$limit&offset=${(page_no - 1) * limit}"
+    let q = "parent=${sitegore.kit.encode(parent)}&sort=$sort&limit=$limit&offset=${(page_no - 1) * limit}${in_reader_language(v)}"
     if template.len() > 0 { q.push("&template=${sitegore.kit.encode(template)}") }
     if category.len() > 0 { q.push("&field.category=${sitegore.kit.encode(category)}") }
     let found = cms.query(q)?
@@ -443,7 +443,7 @@ priv fn listing(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component) -> si
     let chips = sitegore.kit.html.none()
     let category_name = ""
     if filters && fixed.len() == 0 {
-        let all = cms.items("type=category&sort=name&limit=100")?
+        let all = cms.items("type=category&sort=name&limit=100${in_reader_language(v)}")?
         let links: Vec<sitegore.kit.html.Html> = [html"<li><a href=\"$here\"${sitegore.kit.html.when(category.len() == 0, html" aria-current=\"true\"")}>All</a></li>"]
         for cat in all.items {
             if cat.id == category { category_name = cat.name.clone() }
@@ -474,4 +474,9 @@ priv fn listing(v: View, cms: sitegore.kit.Cms, c: sitegore.kit.Component) -> si
           $pager
         </section>
         """
+}
+
+/// Asks for pages and shared content in the page's language; nothing in a site with one language.
+fn in_reader_language(v: View) -> str {
+    if v.content.language.len() == 0 { "" } else { "&language=${sitegore.kit.encode(v.content.language)}" }
 }

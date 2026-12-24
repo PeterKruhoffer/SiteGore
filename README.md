@@ -79,6 +79,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-ch
 - **Deleted** pages and shared content can be restored for 30 days, or deleted for good before that.
 - **History** of every published version, compared with the draft, and restored into it.
 - **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
+- **Languages**: a page has a version per language, each with its own address, draft, review and publication. **Translations** lists what is missing, and what is outdated because the page it was translated from has been published with changes since. Shared content is translated field by field. A site with one language sees none of this. See [Languages](#languages).
 - **Shared content**, such as an author or product, written once and shown on many pages.
 - **Media** in the database, or in an S3-compatible bucket such as AWS S3, Cloudflare R2 or Railway Buckets: images and PDFs up to 10 MB, recognised by content, not by name. See [media storage](docs/deployment.md#media-storage).
 - **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field. A save made from an outdated copy is refused, so nobody overwrites a colleague. A rich-text field can limit which formats editors may use, and offer [icons](#icons-inside-text) to put in the text.
@@ -99,6 +100,18 @@ Every request carries `Authorization: Bearer` and an API key from **Connected si
 | `GET /api/headless/search?q=red+wine&under=/journal` | Live pages with every word, best first, with an excerpt and the page fields. |
 | `GET /api/headless/items`, `/api/headless/items/{id}` | Live shared content. |
 | `GET /api/headless/preview?token=…` | The draft a preview token names. Tokens last an hour. |
+
+### Languages
+
+An administrator lists the languages under **Connected site**, main language first. Everything written before is in the main language. From then on, the API also takes and gives languages:
+
+- `content` answers with the page's `language` and its other live versions in `translations`, each with `language`, `id`, `slug` and `title`: what `hreflang` links and a language switcher need.
+- `content?slug=/om-os&language=en` answers with the English version of the page at `/om-os`, or 404 when none is live.
+- `pages`, `query` and `search` take `language=en`, and without it list every language. A site that lists pages should start sending it **before** its editors publish a second language.
+- `items` and `items/{id}` take `language=en`. Shared content on a page comes in the page's language, and what is not translated in the main one.
+- A field that links to a page leads to the version in the reader's language when that is live. It keeps the ID that the field holds.
+
+A path does not decide a page's language, but a new page takes that of the page above it. Links typed as an address, also in rich text, stay as typed. When a page goes live or offline, its webhook's `paths` include its other versions, because their answers name it.
 
 Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
 

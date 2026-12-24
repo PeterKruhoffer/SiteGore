@@ -96,7 +96,7 @@ priv fn respond(config: Config, assets: Assets, cms: sitegore.kit.Cms, req: http
     let content = cms.content(path) catch {
         sitegore.kit.CmsError.NotFound { redirect } => {
             if redirect is .Some(to) { return moved(to, query) }
-            let pages = cms.pages()?
+            let pages = in_main_language(cms.pages()?)
             if path == "/" {
                 let title = if pages.len() == 0 { "Nothing is published yet" } else { "The start page is not published yet" }
                 return notice_page(config.asset_version, 404, title, "This site shows what SiteGore publishes. Open the CMS at ${config.public_url}/admin, choose Home, and press Publish. Then reload this page.")
@@ -105,15 +105,16 @@ priv fn respond(config: Config, assets: Assets, cms: sitegore.kit.Cms, req: http
         },
         e => fail e,
     }
+    let pages = in_language(cms.pages()?, content.language)
     let view = View {
-        config: config.clone(), content, pages: cms.pages()?, marks: sitegore.kit.Marks.live(), query: query.clone(), base: base.clone(),
+        config: config.clone(), content, pages, marks: sitegore.kit.Marks.live(), query: query.clone(), base: base.clone(),
     }
     page(view, cms)?.page(200).with_header("Cache-Control", "no-cache")
 }
 
 /// The site's search, over GET /api/headless/search. It is not indexed: it has no content of its own.
 priv fn search_page(config: Config, cms: sitegore.kit.Cms, q: str, offset: u64) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
-    let pages = cms.pages()?
+    let pages = in_main_language(cms.pages()?)
     let words = q.trim()
     let found: Vec<sitegore.kit.html.Html> = []
     let summary = sitegore.kit.html.none()
@@ -173,8 +174,10 @@ priv fn preview(config: Config, cms: sitegore.kit.Cms, token: str, base: str) ->
 
 priv fn preview_page(config: Config, cms: sitegore.kit.Cms, token: str, base: str) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
     if token.len() == 0 { fail .Refused { status: 403, message: "no token" } }
+    let content = cms.preview(token)?
+    let pages = in_language(cms.pages()?, content.language)
     let view = View {
-        config: config.clone(), content: cms.preview(token)?, pages: cms.pages()?, marks: sitegore.kit.Marks.preview(), query: "", base: base.clone(),
+        config: config.clone(), content, pages, marks: sitegore.kit.Marks.preview(), query: "", base: base.clone(),
     }
     page(view, cms)?
 }

@@ -383,3 +383,6 @@ a.tag:hover { background: var(--claret); color: var(--paper); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }
+
+.other-language { font-size: .9rem; text-decoration: none; }
+.other-language:hover { text-decoration: underline; text-underline-offset: .25em; }

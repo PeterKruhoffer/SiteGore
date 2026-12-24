@@ -66,6 +66,14 @@ export interface Page {
   seo: { title: string; description: string; image: string | null };
   fields: Fields;
 }
+/** Another live version of a page. */
+export interface PageVersion {
+  /** A language code, such as "da" or "en-GB". */
+  language: string;
+  id: string;
+  slug: string;
+  title: string;
+}
 export interface Content {
   page: Page;
   template: { id: string; name: string; regions: Region[]; fields: Field[] };
@@ -73,6 +81,10 @@ export interface Content {
   media: Media[];
   links: PageLink[] | null;
   items: SharedItem[];
+  /** The page's language. Left out in a site with one language. */
+  language?: string;
+  /** The page's other live versions, for `hreflang` links and a language switcher. */
+  translations?: PageVersion[];
   /** Set by `client.preview()`: the marks for editing on the page are on. */
   preview?: true;
 }
@@ -82,6 +94,8 @@ export interface PageSummary {
   slug: string;
   template_id: string;
   fields: Fields;
+  /** Left out in a site with one language. */
+  language?: string;
 }
 export interface Listing {
   pages: PageSummary[];
@@ -115,9 +129,9 @@ export class CmsError extends Error {
 }
 type Params = Record<string, string | number> | URLSearchParams;
 export interface Client {
-  content(slug: string): Promise<Content>;
+  content(slug: string, language?: string): Promise<Content>;
   preview(token: string): Promise<Content & { preview: true }>;
-  pages(): Promise<PageSummary[]>;
+  pages(language?: string): Promise<PageSummary[]>;
   query(params: Params): Promise<Listing>;
   items(params: Params): Promise<ItemListing>;
   item(id: string): Promise<{ item: SharedItem; related: SharedItem[]; links: PageLink[] }>;

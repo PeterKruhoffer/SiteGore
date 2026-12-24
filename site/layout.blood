@@ -32,6 +32,38 @@ struct Head {
     image: str,
     kind: str,
     robots: str = "",
+    /// The page's language and its other versions; empty in a site with one language.
+    language: str = "",
+    translations: Vec<sitegore.kit.PageVersion> = [],
+    base: str = "",
+}
+
+/// The pages in `language`; every page in a site with one language.
+fn in_language(pages: Vec<sitegore.kit.PageSummary>, language: str) -> Vec<sitegore.kit.PageSummary> {
+    [p.clone() for p in pages if language.len() == 0 || p.language == language]
+}
+
+/// The pages in the site's main language, which the start page is in.
+fn in_main_language(pages: Vec<sitegore.kit.PageSummary>) -> Vec<sitegore.kit.PageSummary> {
+    in_language(pages, match pages.find({ p => p.slug == "/" }) { .Some(home) => home.language, .None => "" })
+}
+
+/// The path that `pages`, all in one language, are below: `/`, or such as `/da` for another
+/// language, which is where the CMS suggests its start page goes.
+priv fn root_of(pages: Vec<sitegore.kit.PageSummary>) -> str {
+    if pages.len() == 0 || pages[0].language.len() == 0 || pages.any({ p => p.slug == "/" }) { "/" } else { "/${pages[0].language.lower()}" }
+}
+
+priv fn home_of(pages: Vec<sitegore.kit.PageSummary>) -> str {
+    let root = root_of(pages)
+    if pages.any({ p => p.slug == root }) { root } else { "/" }
+}
+
+/// A language by its own name, where this site knows it.
+priv fn language_label(code: str) -> str {
+    let names: [(str, str); 6] = [("da", "Dansk"), ("en", "English"), ("de", "Deutsch"), ("sv", "Svenska"), ("no", "Norsk"), ("fr", "Français")]
+    for n in names { if n.0 == code { return n.1.clone() } }
+    code.clone()
 }
 
 pub fn brand_mark() -> sitegore.kit.html.Html {
@@ -44,11 +76,12 @@ priv fn nav_title(p: sitegore.kit.PageSummary) -> str {
     if t.trim().len() > 0 { t.trim() } else { p.title.clone() }
 }
 
-/// The pages directly below `/` that ask to be in the menu, by their order and then title.
+/// The pages directly below the start page that ask to be in the menu, by their order and then title.
 priv fn menu_pages(pages: Vec<sitegore.kit.PageSummary>) -> Vec<sitegore.kit.PageSummary> {
     let out: Vec<sitegore.kit.PageSummary> = []
+    let root = root_of(pages)
     for p in pages {
-        if p.slug == "/" || p.slug[1..].contains("/") { continue }
+        if p.slug == root || parent_of(p.slug) != root { continue }
         if sitegore.kit.flag(p.fields, "hide_in_menu") { continue }
         out.push(p.clone())
     }
@@ -73,13 +106,16 @@ priv fn menu_links(pages: Vec<sitegore.kit.PageSummary>, current: str) -> Vec<si
 
 /// Home, then each live page above this one, then this page.
 priv fn breadcrumbs(pages: Vec<sitegore.kit.PageSummary>, slug: str, title: str) -> sitegore.kit.html.Html {
-    if slug == "/" { return sitegore.kit.html.none() }
-    let crumbs: Vec<sitegore.kit.html.Html> = [html"<li><a href=\"/\">Home</a></li>"]
+    let home = home_of(pages)
+    if slug == home || slug == "/" { return sitegore.kit.html.none() }
+    let start = match pages.find({ p => p.slug == home }) { .Some(p) => nav_title(p), .None => "Home" }
+    let crumbs: Vec<sitegore.kit.html.Html> = [html"<li><a href=\"$home\">$start</a></li>"]
     let parts = std.text.split(slug[1..].clone(), "/")
     let at = ""
     for i in 0..parts.len() {
         at.push("/${parts[i]}")
         if i + 1 == parts.len() { break }
+        if at == home { continue }
         if pages.find({ p => p.slug == at }) is .Some(p) { crumbs.push(html"<li><a href=\"$at\">${nav_title(p)}</a></li>") }
     }
     crumbs.push(html"<li><span aria-current=\"page\">$title</span></li>")
@@ -95,17 +131,23 @@ fn shell(config: Config, pages: Vec<sitegore.kit.PageSummary>, slug: str, head: 
         html"<meta property=\"og:image\" content=\"${head.image}\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n"
     } else { html"<meta name=\"twitter:card\" content=\"summary\">\n" }
     let robots = sitegore.kit.html.when(head.robots.len() > 0, html"<meta name=\"robots\" content=\"${head.robots}\">\n")
+    let home = home_of(pages)
+    let language = if head.language.len() > 0 { head.language.clone() } else { "en-GB" }
+    // Search engines want each version to name every version, itself included.
+    let versions = [html"<link rel=\"alternate\" hreflang=\"${t.language}\" href=\"${head.base}${t.slug}\">\n" for t in head.translations]
+    if versions.len() > 0 { versions.push(html"<link rel=\"alternate\" hreflang=\"$language\" href=\"${head.base}$slug\">\n") }
+    let others = [html"<a class=\"other-language\" href=\"${t.slug}\" hreflang=\"${t.language}\" lang=\"${t.language}\">${language_label(t.language)}</a>" for t in head.translations]
     let bridge = sitegore.kit.html.when(preview, sitegore.kit.bridge_script(config.public_url))
     let footer_links: Vec<sitegore.kit.html.Html> = [html"<li><a href=\"${p.slug}\">${nav_title(p)}</a></li>" for p in menu_pages(pages)]
     if pages.find({ p => p.slug == "/trade" }) is .Some(p) { footer_links.push(html"<li><a href=\"/trade\">${p.title}</a></li>") }
     html"""
         <!doctype html>
-        <html lang="en-GB">
+        <html lang="$language">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>${head.title}</title>
-        $description$canonical$image$robots<meta property="og:type" content="${head.kind}">
+        $description$canonical$versions$image$robots<meta property="og:type" content="${head.kind}">
         <meta property="og:title" content="${head.title}">
         <meta property="og:site_name" content="$BRAND">
         <meta name="theme-color" content="#7a0e1c">
@@ -118,8 +160,9 @@ fn shell(config: Config, pages: Vec<sitegore.kit.PageSummary>, slug: str, head: 
         <a class="skip" href="#main">Skip to the content</a>
         <header class="masthead">
           <div class="masthead__inner wrap">
-            <a class="brand" href="/" aria-label="$BRAND, home">${brand_mark()}<span class="brand__name">Claret <i>&amp;</i> Co.</span><span class="brand__est">Est. 1891</span></a>
+            <a class="brand" href="$home" aria-label="$BRAND, home">${brand_mark()}<span class="brand__name">Claret <i>&amp;</i> Co.</span><span class="brand__est">Est. 1891</span></a>
             <nav class="menu" aria-label="Main"><ul>$links</ul></nav>
+            $others
             <a class="find" href="/search" aria-label="Search"${sitegore.kit.html.when(slug == "/search", html" aria-current=\"page\"")}><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></a>
             <details class="menu-small">
               <summary><span class="menu-small__icon" aria-hidden="true"></span>Menu</summary>
@@ -133,7 +176,7 @@ fn shell(config: Config, pages: Vec<sitegore.kit.PageSummary>, slug: str, head: 
         <footer class="footer">
           <div class="footer__inner wrap">
             <div class="footer__brand">
-              <a class="brand brand--light" href="/">${brand_mark()}<span class="brand__name">Claret <i>&amp;</i> Co.</span></a>
+              <a class="brand brand--light" href="$home">${brand_mark()}<span class="brand__name">Claret <i>&amp;</i> Co.</span></a>
               <p>Purveyors of fine theatrical blood since 1891.<br>13 Cowcross Street, Smithfield, London EC1.</p>
             </div>
             <nav class="footer__links" aria-label="Footer"><ul>$footer_links</ul></nav>
@@ -170,6 +213,7 @@ fn page(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs { http.C
     let head = Head {
         title, description, canonical: if preview { "" } else { "${v.base}${p.slug}" }, image,
         kind: if template == "article" { "article" } else { "website" }, robots: if preview { "noindex" } else { "" },
+        language: v.content.language.clone(), translations: v.content.translations.clone(), base: v.base.clone(),
     }
     let crumbs = breadcrumbs(v.pages, p.slug, if p.title.len() > 0 { p.title.clone() } else { "Untitled" })
     let extra = sitegore.kit.html.none()
@@ -183,7 +227,7 @@ fn page(v: View, cms: sitegore.kit.Cms) -> sitegore.kit.html.Html needs { http.C
         let heading = sitegore.kit.html.when(!first_is_hero, html"<header class=\"page-head wrap\"><h1${v.marks.field("title")}>${p.title}</h1></header>")
         html"$crumbs$heading${components(v, cms, first_is_hero)?}"
     }
-    shell(v.config, v.pages, p.slug, head, if p.slug == "/" { "home" } else { template }, body, extra, preview)
+    shell(v.config, v.pages, p.slug, head, if p.slug == home_of(v.pages) { "home" } else { template }, body, extra, preview)
 }
 
 /// The components that sit directly on the page, in order; each draws what is inside it. The first gets the page's `h1` when `first_is_title`.
@@ -278,7 +322,7 @@ pub fn parent_of(slug: str) -> str {
 }
 
 priv fn more_articles(v: View, cms: sitegore.kit.Cms, parent: str) -> sitegore.kit.html.Html needs { http.Client } fails { sitegore.kit.CmsError } {
-    let listing = cms.query("parent=${sitegore.kit.encode(parent)}&template=article&sort=-field.date,title&limit=4")?
+    let listing = cms.query("parent=${sitegore.kit.encode(parent)}&template=article&sort=-field.date,title&limit=4${in_reader_language(v)}")?
     let refs = listing.refs()
     let cards: Vec<sitegore.kit.html.Html> = []
     for p in listing.pages {

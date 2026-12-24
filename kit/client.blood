@@ -53,6 +53,11 @@ pub fn Cms.content(c: Cms, slug: str) -> Content needs { http.Client } fails { C
     c.get<Content>("content?slug=${encode(slug)}")?
 }
 
+/// The live version of the page at `slug` in the language with the code `language`.
+pub fn Cms.content_in(c: Cms, slug: str, language: str) -> Content needs { http.Client } fails { CmsError } {
+    c.get<Content>("content?slug=${encode(slug)}&language=${encode(language)}")?
+}
+
 /// The draft a preview token names, gaps included.
 pub fn Cms.preview(c: Cms, token: str) -> Content needs { http.Client } fails { CmsError } {
     c.get<Content>("preview?token=${encode(token)}")?
