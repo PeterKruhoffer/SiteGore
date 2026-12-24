@@ -103,14 +103,15 @@ fn remember_draft(page: Page) -> () needs { sql.Db } fails { sql.Error } {
 }
 
 /// Puts the draft back to what it was before the last save.
-fn undo(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+fn undo(actor: Actor, id: str, revision: Option<i64>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let now_page = load_page(actor, id)?
+    if revision is .Some(r) { if r != now_page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version, before you undo it" } } }
     let .Some(row) = sql"DELETE FROM undo WHERE id = (SELECT max(id) FROM undo WHERE page_id = $id) RETURNING doc".returning_opt<DocRow>()? else {
         fail .Conflict { message: "There is nothing to undo" }
     }
     let old = from_doc<Page>(row.doc)?
     old.revision = now_page.revision
-    let _ = save_page(actor, move old)?
+    let _ = write_draft(actor, move old)?
 }
 
 /// The page as the form describes it: the draft with the form's values and component order.
@@ -153,7 +154,7 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     let to = "/admin/pages/$id"
     let actor = ctx.actor
     if verb == "undo" {
-        undo(actor, id)?
+        undo(actor, id, (try std.num.parse_i64(f.get("revision"))).ok())?
         return redirect("$to?done=undone")
     }
     if verb == "delete" {
@@ -171,7 +172,6 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
         let next = page_from_form(page, f, k)?
         let anchor = change_components(mut next, k, verb, parts)?
         if next != page {
-            remember_draft(page)?
             page = save_page(actor, move next)?
         }
         if anchor.len() > 0 { return redirect("$to#$anchor") }
@@ -206,7 +206,6 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
         return redirect("$to?done=unpublished")
     }
     if verb == "offline" {
-        remember_draft(page)?
         unpublish_component(actor, id, page.revision, what)?
         return redirect("$to?done=component-offline#c-$what")
     }

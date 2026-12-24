@@ -4,10 +4,11 @@ killed worker or a lost database connection loses nothing that was saved.
 
   scripts/process-test postgres://sitegore:sitegore@127.0.0.1:5432/process_test?sslmode=disable
 
-Runs build/sitegore on port 3490 (PORT changes it). It EMPTIES the database it is given, whose name
+Runs build/sitegore, or SITEGORE_BINARY, on port 3490 (PORT changes it). A second argument runs only
+the checks whose names contain it. It EMPTIES the database it is given, whose name
 must end in _test. Needs psql and nothing outside Python's standard library.
 """
-import http.client, json, os, re, signal, subprocess, sys, threading, time, urllib.parse
+import http.client, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.parse
 
 DB = sys.argv[1] if len(sys.argv) > 1 else sys.exit(__doc__)
 if not urllib.parse.urlparse(DB).path.endswith("_test"):
@@ -61,7 +62,7 @@ class Cms:
     def __enter__(self):
         env = dict(os.environ, DATABASE_URL=DB, PORT=str(PORT), SITEGORE_ADMIN_PASSWORD=PASSWORD, SITEGORE_API_KEY=KEY, SITEGORE_WORKERS="2")
         self.log = open("/tmp/process-test.log", "a")
-        self.process = subprocess.Popen(["build/sitegore"], env=env, stdout=self.log, stderr=self.log)
+        self.process = subprocess.Popen([os.environ.get("SITEGORE_BINARY", "build/sitegore")], env=env, stdout=self.log, stderr=self.log)
         self.wait()
         return self
 
@@ -166,6 +167,31 @@ def saves_survive(cms, interrupt):
     assert me.new_page(f"After {interrupt.__name__}")
 
 
+def a_silent_webhook_does_not_delay_a_schedule(cms):
+    me = Member()
+    silent = socket.create_server(("127.0.0.1", 0))  # Takes connections and never answers.
+    try:
+        status, _, page = me.post("/admin/connect", {"do": "create-webhook", "url": f"http://127.0.0.1:{silent.getsockname()[1]}/"})
+        assert sql("SELECT count(*) FROM webhooks") == "1", f"adding a webhook answered {status}: {page[:200]}"
+        for i in range(8):
+            assert me.new_page(f"Announced {i}")
+        for id in sql("SELECT id FROM pages WHERE title LIKE 'Announced%'").split():
+            me.post(f"/admin/pages/{id}", {"do": "publish"})
+        time.sleep(6)
+        assert me.new_page("On time")
+        id = sql("SELECT id FROM pages WHERE title = 'On time'")
+        me.post(f"/admin/pages/{id}", {"do": "publish", "when": "later", "publish_at": str(int(time.time()) + 3600)})
+        assert sql("SELECT count(*) FROM schedules") == "1", "the page was not scheduled"
+        sql(f"UPDATE schedules SET publish_at = {int(time.time())} WHERE page_id = '{id}'")
+        start = time.time()
+        while time.time() - start < 12 and sql(f"SELECT count(*) FROM snapshots WHERE page_id = '{id}'") == "0":
+            time.sleep(0.3)
+        assert time.time() - start < 10, "a page due now was not live after 12 seconds"
+    finally:
+        silent.close()
+        sql("DELETE FROM webhooks")
+
+
 def kill_a_worker(cms):
     workers = cms.workers()
     if workers:
@@ -179,10 +205,11 @@ def cut_connections(cms):
 CHECKS = [
     reading_goes_on_while_saves_wait,
     the_signed_out_do_not_wait_for_the_lock,
+    a_silent_webhook_does_not_delay_a_schedule,
     lambda cms: saves_survive(cms, kill_a_worker),
     lambda cms: saves_survive(cms, cut_connections),
 ]
-NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "killing workers loses no save", "losing the database connection loses no save"]
+NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "killing workers loses no save", "losing the database connection loses no save"]
 
 
 def main():
@@ -190,6 +217,8 @@ def main():
     failed = 0
     with Cms() as cms:
         for name, check in zip(NAMES, CHECKS):
+            if len(sys.argv) > 2 and sys.argv[2] not in name:
+                continue
             try:
                 check(cms)
                 print(f"ok: {name}", flush=True)

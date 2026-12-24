@@ -103,8 +103,6 @@ priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, 
     if pattern == "/admin/pages/new" { return create_page_action(ctx, f)? }
     if pattern == "/admin/pages/{id}" { return page_action(ctx, id, f, quick)? }
     if pattern == "/admin/pages/{id}/history/{entry}" {
-        let page = load_page(ctx.actor, id)?
-        remember_draft(page)?
         let _ = restore_page(ctx.actor, id, entry_id(req)?)?
         return redirect("/admin/pages/$id?done=restored")
     }

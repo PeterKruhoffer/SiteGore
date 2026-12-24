@@ -364,40 +364,56 @@ pub fn restore_page(actor: Actor, id: str, entry: i64) -> Page needs { sql.Db, s
     save_page(actor, move page)?
 }
 
-/// Publishes what is due and takes expired pages offline. A schedule that cannot go live keeps its
-/// reason and waits for a person.
-pub fn run_due() -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+/// Publishes what is due and takes expired pages offline. Each page changes completely or not at all,
+/// and one that fails does not hold up the others: a schedule keeps the reason and waits for a person,
+/// and an expiry is tried again next time.
+pub fn run_due() -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
     let t = now()
     let done: u64 = 0
     for id in sql.column<str>(sql"SELECT page_id FROM schedules WHERE publish_at <= $t AND error = '' ORDER BY publish_at")? {
-        let .Some(s) = schedule_of(id)? else { continue }
-        // An expiry that came before this publication happened first, while the server was down,
-        // and must not carry over to the new revision.
-        if sql"SELECT page_id FROM snapshots WHERE page_id = $id AND unpublish_at <= ${s.publish_at}".scalar_opt<str>()? is .Some(_) {
-            expire(id)?
-            done += 1
-        }
-        let doc = sql"SELECT doc FROM schedules WHERE page_id = $id".scalar<str>()?
-        let items = sql.column<str>(sql"SELECT doc FROM schedule_items WHERE page_id = $id ORDER BY item_id")?
-        let why = try {
-            // A page whose whole online period passed while the server was down is never shown.
-            if s.unpublish_at is .Some(end) { if end <= t { fail Fault.Bad { message: "Its time online has already passed" } } }
-            go_live(s.by_member, from_doc<Snapshot>(doc)?, s.unpublish_at, "schedule")?
-            for item in items { item_due(s.by_member, from_doc<ItemSnapshot>(item)?)? }
-            ""
-        } catch {
-            Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } => message,
-            Fault.Missing => "The page no longer exists",
-            _ => ?,
-        }
+        let why = why_not(id, t, true)?
         if why.len() > 0 { let _ = sql"UPDATE schedules SET error = $why WHERE page_id = $id".exec()? }
         done += 1
     }
     for id in sql.column<str>(sql"SELECT page_id FROM snapshots WHERE unpublish_at <= $t")? {
-        expire(id)?
+        let why = why_not(id, t, false)?
+        if why.len() > 0 { std.sys.Stdio.eprintln("error: page $id could not go offline at its time; trying again in 5 seconds: $why") }
         done += 1
     }
     done
+}
+
+/// Publishes page `id` as scheduled, or takes it offline, and returns why that failed, or "". A failure
+/// leaves nothing behind. A lost connection is the caller's to handle, as nothing else would work either.
+priv fn why_not(id: str, t: i64, publish: bool) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    try {
+        let part = sql.Db.begin(.Immediate)?
+        let done = false
+        defer { if !done { let _ = (try sql.Db.rollback(part)).ok() } }
+        provide { sql.InTx(part) } { if publish { publish_due(id, t)? } else { expire(id)? } }
+        sql.Db.commit(part)?
+        done = true
+        ""
+    } catch {
+        Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => message,
+        Fault.Missing => "The page no longer exists",
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Decode | sql.Error.NotFound
+            | sql.Error.Transaction | sql.Error.Internal => "The database refused it",
+        _ => ?,
+    }
+}
+
+priv fn publish_due(id: str, t: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let .Some(s) = schedule_of(id)? else { return }
+    // An expiry that came before this publication happened first, while the server was down,
+    // and must not carry over to the new revision.
+    if sql"SELECT page_id FROM snapshots WHERE page_id = $id AND unpublish_at <= ${s.publish_at}".scalar_opt<str>()? is .Some(_) { expire(id)? }
+    // A page whose whole online period passed while the server was down is never shown.
+    if s.unpublish_at is .Some(end) { if end <= t { fail .Bad { message: "Its time online has already passed" } } }
+    let doc = sql"SELECT doc FROM schedules WHERE page_id = $id".scalar<str>()?
+    let items = sql.column<str>(sql"SELECT doc FROM schedule_items WHERE page_id = $id ORDER BY item_id")?
+    go_live(s.by_member, from_doc<Snapshot>(doc)?, s.unpublish_at, "schedule")?
+    for item in items { item_due(s.by_member, from_doc<ItemSnapshot>(item)?)? }
 }
 
 priv fn expire(id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {

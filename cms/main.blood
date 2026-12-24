@@ -126,9 +126,10 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
     configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
 }
 
-/// Publishes scheduled pages, expires others and sends webhooks, every few seconds, on its own
-/// connections so that a slow webhook never holds up an editor.
-priv fn background(database_url: str, store: Option<Store>) needs {
+/// Publishes scheduled pages and expires others, or with `sending` sends webhooks and moves files into
+/// the store, every few seconds, on its own connections. The two run apart, so that an endpoint or a
+/// store that does not answer holds up neither an editor nor a page's time to go live.
+priv fn background(database_url: str, store: Option<Store>, sending: bool) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client, std.tasks.Tasks, std.sys.Fs
 } {
     while true {
@@ -137,9 +138,12 @@ priv fn background(database_url: str, store: Option<Store>) needs {
             defer pool.close()
             provide { sql.pg.Pooled(pool) } {
                 while true {
-                    due_in_transaction()?
-                    let _ = deliver_due()?
-                    if store is .Some(s) { move_files(s)? }
+                    if sending {
+                        // While there is more to send, the next round starts at once.
+                        while deliver_due()? > 0 { std.tasks.sleep(std.time.millis(10))? }
+                        forget_deliveries()?
+                        if store is .Some(s) { move_files(s)? }
+                    } else { due_in_transaction()? }
                     std.tasks.sleep(std.time.seconds(5))?
                 }
             }
@@ -185,7 +189,7 @@ priv fn move_files(s: Store) needs { sql.Db, http.Client, std.sys.Clock, std.sys
     std.sys.Stdio.eprintln("SiteGore moved $moved files from PostgreSQL into the media ${s.name()}; $left to go")
 }
 
-priv fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Fault } {
     let id = sql.Db.begin(.Immediate)?
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
@@ -225,8 +229,10 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, m
             provide { http.WorkerLane.FromPool(files), http.Exchange.FromApp, http.Ticker.None, http.PipeLane.None } {
                 if n > 0 { server.run_on_signals(signals)? } else {
                     scope {
-                        let work = fork { background(url, store.clone()) }
-                        defer std.tasks.Task.cancel(move work)
+                        let due = fork { background(url, store.clone(), false) }
+                        defer std.tasks.Task.cancel(move due)
+                        let sending = fork { background(url, store.clone(), true) }
+                        defer std.tasks.Task.cancel(move sending)
                         let post = fork { if mail is .Some(m) { send_mail(url, m) } }
                         defer std.tasks.Task.cancel(move post)
                         server.run_on_signals(signals)?

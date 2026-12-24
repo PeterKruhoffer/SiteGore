@@ -125,8 +125,15 @@ fn draft_holding(id: str, path: str) -> Option<str> needs { sql.Db } fails { sql
 }
 
 /// Saves an edited draft. `page.revision` is the revision the edit started from. A changed path
-/// takes every page below it along.
+/// takes every page below it along. Undo brings back the draft it replaces, whoever saves.
 pub fn save_page(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let old = load_page(actor, page.id)?
+    let saved = write_draft(actor, move page)?
+    remember_draft(old)?
+    saved
+}
+
+fn write_draft(actor: Actor, move page: Page) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let old = load_page(actor, page.id)?
     if old.revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
     let k = known()?
