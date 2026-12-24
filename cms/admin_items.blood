@@ -54,19 +54,25 @@ fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.
     let publish = if ctx.actor.can_publish() { kit.html"<button name=\"do\" value=\"publish\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Publish</button>" }
         else { kit.html"<button name=\"do\" value=\"submit\" class=\"primary\" data-publish${flag("disabled", problems.len() > 0)}>Send for review</button>" }
     let review = item_review_of(id)?
+    let events = list_item_history(id)?
+    // The newest version kept is the live one while the item is live.
+    let changes = match events.find({ e => e.has_doc }) {
+        .Some(e) => kit.html.when(item.published_revision is .Some(_), kit.html" <a href=\"/admin/items/$id/history/${e.id}\">See what changes</a>"),
+        .None => kit.html.none(),
+    }
     let offline = kit.html.when(ctx.actor.can_publish() && item.published_revision is .Some(_), kit.html"<button name=\"do\" value=\"unpublish\" class=\"quiet danger\" data-confirm=\"Take ${item.name} offline? Pages that show it will leave it out.\">Take offline</button>")
     let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${item.name}? You can restore the draft for $TRASH_DAYS days, but not its history.\">${icon("trash")}Delete</button>")
     screen(ctx, item.name, "/admin/items", false, kit.html"""
         <form class="item-form" method="post" action="/admin/items/$id" data-autosave data-saved-by="${saved_by(ctx, "items", id)?}">${token(ctx)}<button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${item.revision}">
         <header class="head"><a class="back" href="/admin/items" aria-label="All shared content">${icon("back")}</a><h1 data-title>${item.name}</h1><span class="chips">${live_chips(item.revision, item.published_revision)}</span><span class="save-state" data-save-state>Saved</span>$publish</header>
-        ${review_banner(ctx, review, item.revision)}${waits_with(id)?}<div class="split"><div class="sheet"><label class="field"><span>Name</span><input name="name" value="${item.name}" data-title-input></label>${inputs(def.fields, item.fields, "f.", ch)}${item_translations(ctx, item, def, ch)}</div>
-        <aside><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Before you can publish:</p><ul>$problems</ul></div><h2>Shown on</h2>$users<div class="row tools">$offline$remove</div></aside></div>
-        ${paths_list(ch.pages)}</form><h2>History</h2>${history_list(ctx, list_item_history(id)?, "/admin/items/$id")}
+        ${review_banner(ctx, review, item.revision, changes)}${waits_with(id)?}<div class="split"><div class="sheet"><label class="field"><span>Name</span><input name="name" value="${item.name}" data-title-input></label>${inputs(def.fields, item.fields, "f.", ch)}${item_translations(ctx, item, def, ch)}</div>
+        <aside><div class="issues" data-issues${flag("hidden", problems.len() == 0)}><p>Fix these first:</p><ul>$problems</ul></div><h2>Shown on</h2>$users<div class="row tools">$offline$remove</div></aside></div>
+        ${paths_list(ch.pages)}</form><h2>History</h2>${history_list(ctx, events, "/admin/items/$id")}
         """)
 }
 
 /// Where the last submission stands, with a reviewer's decision when one is due.
-priv fn review_banner(ctx: Ctx, review: Option<ItemReview>, revision: i64) -> kit.html.Html {
+priv fn review_banner(ctx: Ctx, review: Option<ItemReview>, revision: i64, changes: kit.html.Html) -> kit.html.Html {
     let .Some(r) = review else { return kit.html.none() }
     if r.status == "changes_requested" { return kit.html"<div class=\"banner warn\"><p><b>${who(ctx, r.reviewed_by ?? "")}</b> asked for changes: ${r.feedback}</p></div>" }
     if r.status != "submitted" { return kit.html.none() }
@@ -78,7 +84,7 @@ priv fn review_banner(ctx: Ctx, review: Option<ItemReview>, revision: i64) -> ki
                 <div class="row"><button name="do" value="approve:${r.submission_id}" class="primary">Approve and publish</button><button name="do" value="reject:${r.submission_id}">Request changes</button></div>
                 """
         }
-    kit.html"<div class=\"banner\"><p><b>${who(ctx, r.submitted_by)}</b> asked for a review ${when_html(r.submitted_at)}.</p>$decide</div>"
+    kit.html"<div class=\"banner\"><p><b>${who(ctx, r.submitted_by)}</b> asked for a review ${when_html(r.submitted_at)}.$changes</p>$decide</div>"
 }
 
 fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {

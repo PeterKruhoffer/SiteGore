@@ -170,7 +170,16 @@
     toast("You are signed out. What you typed is still here, and is saved once you", true, el("a", { href: "/admin/login", target: "_blank", textContent: "sign in again" }));
   };
 
+  /** Whether each time asked for in the publish dialog is filled in. The browser points at one that is not. */
+  const timesFilled = (dialog) => $$("label:has(:checked) [data-time]", dialog).every((time) => {
+    time.required = true;
+    const filled = time.reportValidity();
+    time.required = false;
+    return filled;
+  });
+
   const submit = async (form, button) => {
+    if (button?.matches("#publish [data-publish]") && !timesFilled(button.closest("dialog"))) return;
     if (button?.dataset.confirm && !(await ask(button.dataset.confirm, button.textContent.trim()))) return;
     if (form.matches("[data-autosave]")) {
       if (!button || button.value === "save") { dirty = true; return save(); }
@@ -1164,7 +1173,8 @@
     }
     const items = $$('[name="item"]:checked:enabled', dialog).length;
     const extra = [pages.length > 1 && `${pages.length} pages`, items && `${items} shared`].filter(Boolean).join(" and ");
-    $("[data-publish]", dialog).textContent = dialog.dataset.action + (extra && `: ${pages.length > 1 ? extra : `this page and ${extra}`}`);
+    const later = $('[name="when"][value="later"]', dialog).checked && $("[data-publish]", dialog).value === "publish";
+    $("[data-publish]", dialog).textContent = (later ? "Schedule" : dialog.dataset.action) + (extra && `: ${pages.length > 1 ? extra : `this page and ${extra}`}`);
   };
 
   // ---- Lists the CMS finds the rows of ----
@@ -1273,6 +1283,7 @@
       if (target.matches("[data-tick-all]")) for (const tick of $$('[name="below"]', together)) tick.checked = target.checked;
       return countTogether(together.closest("dialog"));
     }
+    if (target.matches('#publish [name="when"]')) return countTogether(target.closest("dialog"));
     if (target.matches("[data-block]")) return richEdit($(".rich-body", target.closest(".rich")), "formatBlock", target.value);
     if (target.matches("form[data-live] select")) return liveForm(target.form);
     // The template pages below the chosen one use, until somebody picks another.
@@ -1288,6 +1299,7 @@
       target.nextElementSibling.value = target.value ? Math.floor(new Date(target.value).getTime() / 1000) : "";
       const choice = target.closest("label")?.querySelector('input[type="radio"], input[type="checkbox"]');
       if (choice && target.value) choice.checked = true;
+      if (target.closest("#publish")) countTogether(target.closest("dialog"));
       return;
     }
     if (target.matches("[data-add-item]") && target.value) {

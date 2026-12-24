@@ -685,7 +685,7 @@ priv fn banners(ctx: Ctx, page: Page, schedule: Option<Schedule>, review: Option
         }
     }
     if schedule is .Some(s) {
-        let cancel = kit.html.when(ctx.actor.can_publish(), kit.html"<button name=\"do\" value=\"cancel-schedule\" class=\"quiet\">Cancel</button>")
+        let cancel = kit.html.when(ctx.actor.can_publish(), kit.html"<button name=\"do\" value=\"cancel-schedule\" class=\"quiet\">${if s.error.len() > 0 { "Dismiss" } else { "Cancel the schedule" }}</button>")
         out.push(if s.error.len() > 0 { kit.html"<div class=\"banner warn\"><p>The page did not go live as scheduled. ${s.error}</p>$cancel</div>" }
             else { kit.html"<div class=\"banner\"><p>Revision ${s.revision} goes live ${when_html(s.publish_at)}. Later edits are not part of it.</p>${waiting_items(page.id)?}$cancel</div>" })
     }

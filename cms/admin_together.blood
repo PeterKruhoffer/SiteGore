@@ -47,10 +47,12 @@ priv fn page_choices(plan: Together, publisher: bool) -> kit.html.Html {
     if plan.below.len() == 0 { return kit.html.none() }
     let rows: Vec<kit.html.Html> = []
     let ready: u64 = 0
+    let moving: u64 = 0
     for b in plan.below {
         let moved = match b.row.live_slug { .Some(old) => if old != b.row.slug && b.why.len() == 0 { "Moves from $old" } else { "" }, .None => "" }
         let label = kit.html"<b>${b.row.title}</b><span class=\"path\">${b.row.slug}</span><span class=\"chips\">${state_chips(b.row)}</span>"
         let from = kit.html.when(moved.len() > 0, kit.html"<small>$moved</small>")
+        if moved.len() > 0 { moving += 1 }
         if b.why.len() == 0 { ready += 1 }
         rows.push(kit.html"<li>${choice_line("below", "${b.row.id}:${b.row.revision}", "/admin/pages/${b.row.id}", label, b.why)}$from</li>")
     }
@@ -61,7 +63,7 @@ priv fn page_choices(plan: Together, publisher: bool) -> kit.html.Html {
     let later = if publisher { kit.html"<p class=\"hint only-later\">If a page cannot go live when the time comes, the others still do. Reviews shows the reason.</p>" }
         else { kit.html"<p class=\"hint only-later\">Shared content has no time of its own: it goes live as soon as it is approved.</p>" }
     kit.html"""
-        <details class="along below"${flag("open", rows.len() <= 5)}><summary>${if publisher { "Publish pages below too" } else { "Send pages below for review too" }}<span class="meta">${if rows.len() == 1 { "1 has changes" } else { "${rows.len()} have changes" }}</span></summary>$all<ul class="many">$rows</ul>
+        <details class="along below"${flag("open", rows.len() <= 5)}><summary>${if publisher { "Publish pages below too" } else { "Send pages below for review too" }}<span class="meta">${if rows.len() == 1 { "1 has changes" } else { "${rows.len()} have changes" }}${if moving > 0 { ", $moving with a new address" } else { "" }}</span></summary>$all<ul class="many">$rows</ul>
         <p class="hint">$rule The time and end date below count for every page you tick.$current</p>$later</details>
         """
 }
