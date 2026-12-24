@@ -22,17 +22,17 @@ priv fn transfer_screen(ctx: Ctx, plan: Option<Plan>) -> http.Response {
     }
     screen(ctx, "Export and import", "/admin/connect", false, kit.html"""
         <header class="head"><a class="back" href="/admin/connect" aria-label="Connected site">${icon("back")}</a><h1>Export and import</h1></header>$result
-        <section class="box"><h2>Export</h2><p class="hint">One JSON file. Structure is component types, templates and shared content types, to keep in Git. Content is page drafts and shared items. Files are the images and PDFs they use, with their bytes, up to 20 MB of them. To back up a whole site, back up its database.</p>
+        <section class="box"><h2>Export</h2><p class="hint">One JSON file. Structure is component types, templates and kinds of shared content, to keep in Git. Content is the drafts of pages and shared content. Files are the images and PDFs they use, with their bytes, up to 20 MB of them. To back up a whole site, back up its database.</p>
         <form method="get" action="/admin/transfer"><input type="hidden" name="export" value="1">
         <label class="pick"><input type="checkbox" name="structure" checked><b>Structure</b></label><label class="pick"><input type="checkbox" name="content" checked><b>Content</b></label><label class="pick"><input type="checkbox" name="media"><b>Files</b></label>
         <label class="field"><span>Only pages at and below</span><input name="under" placeholder="/news"><small>Leave empty for the whole site.</small></label><button class="primary">Download</button></form></section>
-        <section class="box"><h2>Import</h2><p class="hint">Pages, items and definitions merge by ID, and nothing is published or deleted. The whole file goes in, or none of it.</p>
+        <section class="box"><h2>Import</h2><p class="hint">What has the same ID here is replaced by what the file holds. Nothing is published, and nothing is deleted unless you tick the box below. The whole file goes in, or none of it.</p>
         <form id="import" method="post" action="/admin/transfer" enctype="multipart/form-data">${token(ctx)}<label class="field"><span>Export file</span><input type="file" name="file" accept="application/json,.json" required></label>
-        <label class="pick"><input type="checkbox" name="prune"><b>Delete definitions the file leaves out</b><span>Only when the file holds structure, and only those nothing uses</span></label>
+        <label class="pick"><input type="checkbox" name="prune"><b>Delete structure the file leaves out</b><span>Only when the file holds structure, and only those nothing uses</span></label>
         <div class="row"><button name="do" value="check">Show what would change</button><button name="do" value="apply" class="primary">Import</button></div>
         <p class="hint" id="import-status" role="status"></p></form><script>${kit.html.Html.trusted(IMPORT_SCRIPT.clone())}</script>
-        <p class="hint">From a script, with an administrator's agent token from your account page: <code>curl -H "Authorization: Bearer $$TOKEN" "$$CMS/api/export?parts=structure" &gt; structure.json</code>, then <code>curl -H "Authorization: Bearer $$TOKEN" --data-binary @structure.json "$$CMS/api/import?prune=true"</code> shows the changes and <code>&amp;apply=true</code> makes them.
-        For a site with many files, export with <code>&amp;files=separate</code>, which names each file without its bytes, and send each file first with <code>curl -H "Authorization: Bearer $$TOKEN" --data-binary @photo.jpg "$$CMS/api/import/media/ID?filename=photo.jpg"</code>. The import lists files it still needs.</p></section>
+        <details class="guide"><summary>Do this from a script</summary><p class="hint">With an administrator's agent token from your account page: <code>curl -H "Authorization: Bearer $$TOKEN" "$$CMS/api/export?parts=structure" &gt; structure.json</code>, then <code>curl -H "Authorization: Bearer $$TOKEN" --data-binary @structure.json "$$CMS/api/import?prune=true"</code> shows the changes and <code>&amp;apply=true</code> makes them.
+        For a site with many files, export with <code>&amp;files=separate</code>, which names each file without its bytes, and send each file first with <code>curl -H "Authorization: Bearer $$TOKEN" --data-binary @photo.jpg "$$CMS/api/import/media/ID?filename=photo.jpg"</code>. The import lists files it still needs.</p></details></section>
         """)
 }
 

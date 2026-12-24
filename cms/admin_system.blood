@@ -83,7 +83,7 @@ priv fn role_inputs(role: str) -> kit.html.Html {
 }
 
 priv fn paths_input(paths: Vec<str>) -> kit.html.Html {
-    kit.html"<label class=\"field\"><span>Paths an editor may edit</span><textarea name=\"paths\" rows=\"3\" placeholder=\"/news\">${std.text.join(paths, "\n")}</textarea><small>One per line. Each includes the pages below it, and / means the whole site.</small></label>"
+    kit.html"<label class=\"field only-editor\"><span>Paths an editor may edit</span><textarea name=\"paths\" rows=\"3\" placeholder=\"/news\">${std.text.join(paths, "\n")}</textarea><small>One per line. Each includes the pages below it, and / means the whole site.</small></label>"
 }
 
 fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -139,7 +139,7 @@ fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sq
     let all_groups = list_groups(ctx.actor)?
     let mine = groups_of(m.id)?
     let boxes = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"groups\" value=\"${g.id}\"${flag("checked", mine.contains(g.id))}><span>${g.name}</span></label>" for g in all_groups]
-    let group_boxes = kit.html.when(all_groups.len() > 0, kit.html"<fieldset class=\"checks\"><legend>Groups</legend><input type=\"hidden\" name=\"in-groups\" value=\"1\">$boxes</fieldset><small class=\"meta\">An editor may also edit their groups' paths.</small>")
+    let group_boxes = kit.html.when(all_groups.len() > 0, kit.html"<div class=\"only-editor\"><fieldset class=\"checks\"><legend>Groups</legend><input type=\"hidden\" name=\"in-groups\" value=\"1\">$boxes</fieldset><small class=\"meta\">An editor may also edit their groups' paths.</small></div>")
     let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
     screen(ctx, m.name, "/admin/members", false, kit.html"""
         <header class="head"><a class="back" href="/admin/members" aria-label="All members">${icon("back")}</a><h1>${m.name}</h1><span class="meta">${m.id}</span></header>

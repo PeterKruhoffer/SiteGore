@@ -10,6 +10,7 @@ fn structure_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Erro
     let none = kit.html.when(kinds.len() == 0, kit.html"<p class=\"empty\">None yet. Add one for things that appear on many pages, such as authors or products.</p>")
     screen(ctx, "Structure", "/admin/structure", false, kit.html"""
         <header class="head"><h1>Structure</h1></header>
+        <p class="lead">Every page is built on a template. The template's regions hold components, which editors add, fill in and put in order. Shared content is written once and shown on many pages.</p>
         <section><header class="head"><h2>Component types</h2><a class="button" href="/admin/structure/component/new">New component type</a></header><ul class="lines">$components</ul></section>
         <section><header class="head"><h2>Templates</h2><a class="button" href="/admin/structure/template/new">New template</a></header><ul class="lines">$templates</ul></section>
         <section><header class="head"><h2>Kinds of shared content</h2><a class="button" href="/admin/structure/item/new">New kind</a></header>$none<ul class="lines">$kinds</ul></section>
@@ -234,10 +235,19 @@ fn component_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fa
     show_component_type(ctx, id, def, k, definition_revision<ComponentType>(def))?
 }
 
+priv fn allowed_in(regions: Vec<Region>, id: str) -> bool { regions.any({ r => r.allowed_component_types.contains(id) }) }
+
+/// Says that editors cannot add a component yet, which is so until a region allows it.
+priv fn unused_note(id: str, k: Known) -> kit.html.Html {
+    if id == "new" || k.templates.any({ t => allowed_in(t.regions, id) }) || k.component_types.any({ c => allowed_in(c.regions, id) }) { return kit.html.none() }
+    let links = [kit.html"<li><a href=\"/admin/structure/template/${t.id}\">${t.name}</a></li>" for t in k.templates]
+    kit.html"<div class=\"banner\"><p>Editors cannot add this component yet. Tick it under Allowed components in a template:</p><ul>$links</ul></div>"
+}
+
 priv fn show_component_type(ctx: Ctx, id: str, def: ComponentType, k: Known, seen: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     let renderer = kit.html"<label class=\"field short\"><span>Renderer</span><input name=\"renderer\" value=\"${def.renderer}\"><small>What your site calls the code that draws it.</small></label>"
     let extra = kit.html"""
-        $renderer<h2>Regions inside it</h2><p class="hint">Give it a region to let it hold other components, such as the panels of an accordion or the columns of a row. Most components have none. Components nest at most $MAX_NESTING levels deep.</p>${region_rows(def.regions, k)}
+        ${unused_note(id, k)}$renderer<h2>Regions inside it</h2><p class="hint">Give it a region to let it hold other components, such as the panels of an accordion or the columns of a row. Most components have none. Components nest at most $MAX_NESTING levels deep.</p>${region_rows(def.regions, k)}
         """
     definition_screen(ctx, "component", id, seen, "New component type", def.name, def.description, extra, field_rows(def.fields, "d", k, site_origin()?, false))
 }
@@ -270,7 +280,8 @@ fn item_type_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails {
 }
 
 priv fn show_item_type(ctx: Ctx, id: str, def: ItemType, k: Known, seen: str) -> http.Response needs { sql.Db } fails { sql.Error } {
-    definition_screen(ctx, "item", id, seen, "New kind of shared content", def.name, def.description, kit.html.none(), field_rows(def.fields, "d", k, site_origin()?, false))
+    let hint = kit.html.when(def.fields.len() == 0, kit.html"<p class=\"hint\">Everything of this kind has a name. Add fields for what else pages show about it, such as a description or an image.</p>")
+    definition_screen(ctx, "item", id, seen, "New kind of shared content", def.name, def.description, hint, field_rows(def.fields, "d", k, site_origin()?, false))
 }
 
 fn item_type_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {

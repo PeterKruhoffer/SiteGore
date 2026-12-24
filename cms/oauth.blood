@@ -275,7 +275,7 @@ priv fn approval_page(ask: Ask, client: OAuthClient, session: Session) -> http.R
         .Reviewer => "every page, as a reviewer",
         .Editor => "pages under ${std.text.join(a.paths, ", ")}",
     }
-    let structure = kit.html.when(a.is_admin(), kit.html" Because you are an administrator, it can also change templates, component types and shared content types.")
+    let structure = kit.html.when(a.is_admin(), kit.html" Because you are an administrator, it can also change templates, component types and kinds of shared content.")
     oauth_page(200, "Connect ${client.name}?", kit.html"""
         <p><strong>${client.name}</strong> asks to use SiteGore as you, <strong>${a.name}</strong>, on $reach. The app chose this name itself.</p>
         <p>When you choose, your browser goes to <strong>${destination(ask.redirect_uri)}</strong>:<br><code>${ask.redirect_uri}</code><br>

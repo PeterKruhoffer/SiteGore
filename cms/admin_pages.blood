@@ -593,7 +593,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         <button name="do" value="save" hidden></button><input type="hidden" name="revision" value="${page.revision}">
         <header class="bar"><a class="back" href="/admin?at=$id#p-$id" aria-label="All pages">${icon("back")}</a><div class="who"><h1 data-title>${page.title}</h1><span class="path">${page.slug}</span></div><span class="chips">$state</span>
         <span class="save-state" data-save-state>Saved</span>
-        <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}Undo</button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
+        <button name="do" value="undo" class="quiet" data-undo${flag("disabled", !can_undo)}>${icon("undo")}<span>Undo</span></button>$view_live<button type="button" class="primary" data-open="publish">$main_action…</button></header>
         <div class="cols"><section class="panel">${version_bar(ctx, page)?}${outdated_banner(ctx, page)?}${banners(ctx, page, schedule, review, live)?}
         <div class="tabs"><div role="tablist" aria-label="Parts of the page">${tab("content", "Content", kit.html.none())}${tab("details", "Page", kit.html"<span class=\"dot\" data-page-dot role=\"img\" aria-label=\"Something is missing\" title=\"Something is missing\"${flag("hidden", !problems.any({ p => p.at.len() == 0 }))}></span>")}${tab("search", "Search", kit.html.none())}${tab("preview", "Preview", kit.html.none())}</div><a href="/admin/pages/$id/history">History</a></div>
         <div data-pane="content" id="pane-content" role="tabpanel" aria-labelledby="tab-content">$regions</div>

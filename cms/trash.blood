@@ -46,7 +46,7 @@ pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.
         "/admin/pages/$id"
     } else {
         let item = from_doc<Item>(doc)?
-        if k.item_type(item.type_id) is .None { fail .Conflict { message: "Its content type, ${item.type_id}, no longer exists. Create one with that ID, then restore it" } }
+        if k.item_type(item.type_id) is .None { fail .Conflict { message: "Its kind, ${item.type_id}, no longer exists. Add a kind of shared content with that ID, then restore it" } }
         item.revision += 1
         item.published_revision = .None
         store_item(actor, item)?

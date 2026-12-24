@@ -12,7 +12,8 @@ fn items_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { 
     let rows = [kit.html"<li class=\"line\"><a href=\"/admin/items/${i.id}\"><b>${i.name}</b><span class=\"path\">${kinds.get_view(i.type_id) ?? "Missing type"}</span></a><span class=\"chips\">${live_chips(i.revision, i.published_revision)}</span><span class=\"meta\">${when_html(i.updated_at)}, ${who(ctx, i.updated_by)}</span></li>" for i in shown]
     let types = [option(t.id, t.name, false) for t in k.item_types]
     let create = if k.item_types.len() == 0 {
-        kit.html"<p class=\"empty\">There are no kinds of shared content yet, such as an author or a product. An administrator adds them under Structure.</p>"
+        let next = if ctx.actor.is_admin() { kit.html"<a class=\"button\" href=\"/admin/structure/item/new\">New kind of shared content</a>" } else { kit.html"An administrator adds them." }
+        kit.html"<p class=\"empty\">There are no kinds of shared content yet, such as authors or products.</p>$next"
     } else {
         kit.html"""
             <form class="inline-form" method="post" action="/admin/items">${token(ctx)}<label class="field"><span>Name</span><input name="name" required></label>
@@ -89,7 +90,7 @@ fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     }
     let k = known()?
     let item = followed_item(load_item(id)?, k.item_types)?
-    let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
+    let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its kind no longer exists" } }
     if (std.num.parse_i64(f.get("revision")) ?? 0) != item.revision { fail .Conflict { message: "Someone else saved this after you opened it. Reload to see their version" } }
     let parts = std.text.split(act, ":")
     let next = item.clone()

@@ -304,7 +304,7 @@ pub fn import_bundle(actor: Actor, move b: Bundle, prune: bool) -> Plan needs { 
     }
     note_imported(b.pages)?
     for item in b.items {
-        let .Some(def) = k2.item_type(item.type_id) else { fail .Bad { message: "${item.name}: its content type ${item.type_id} is neither here nor in the file" } }
+        let .Some(def) = k2.item_type(item.type_id) else { fail .Bad { message: "${item.name}: its kind ${item.type_id} is neither here nor in the file" } }
         for p in check_item(item, def, k2) { if !p.missing { fail .Bad { message: "${item.name}: ${p.message}" } } }
         note_item_targets(item.id, k2)?
     }

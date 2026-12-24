@@ -94,7 +94,7 @@ pub fn media_users(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Faul
     let out = draft_users(k, { refs => refs.media.contains(id) })?
     for t in k.component_types { if offers_icon(t.fields, id) { out.push("the component type ${t.name}") } }
     for t in k.templates { if offers_icon(t.fields, id) { out.push("the template ${t.name}") } }
-    for t in k.item_types { if offers_icon(t.fields, id) { out.push("the shared content type ${t.name}") } }
+    for t in k.item_types { if offers_icon(t.fields, id) { out.push("the kind ${t.name}") } }
     for row in sql"SELECT doc FROM snapshots UNION ALL SELECT doc FROM schedules UNION ALL SELECT doc FROM reviews WHERE status = 'submitted'".query_as<DocRow>()? {
         let snap = from_doc<Snapshot>(row.doc)?
         if snap.media.any({ m => m.id == id }) && !out.contains(snap.page.slug) { out.push(snap.page.slug.clone()) }
@@ -131,7 +131,7 @@ priv fn media_page_paths(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error
 pub fn delete_media(actor: Actor, id: str) -> () needs { sql.Db, Files } fails { sql.Error, Fault } {
     need_admin(actor)?
     let users = media_users(id)?
-    if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
+    if users.len() > 0 { fail .Conflict { message: "Still used by ${some_of(users)}" } }
     if sql"DELETE FROM media WHERE id = $id".exec()? == 0 { fail .Missing }
 }
 

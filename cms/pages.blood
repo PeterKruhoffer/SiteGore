@@ -202,7 +202,7 @@ pub fn delete_page(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, s
         fail .Conflict { message: "Move or delete the pages below ${page.slug} first" }
     }
     let users: Vec<str> = [if u.slug.len() > 0 { u.slug.clone() } else { u.name.clone() } for u in links_to(page)? if u.by_field]
-    if users.len() > 0 { fail .Conflict { message: "Still linked from ${std.text.join(users, ", ")}" } }
+    if users.len() > 0 { fail .Conflict { message: "Still linked from ${some_of(users)}" } }
     if page.published_revision is .Some(_) { unpublish_page(actor, id, "")? }
     put_in_trash(actor, "page", id, page.title, page.slug, std.json.encode<Page>(page))?
     let _ = sql"DELETE FROM pages WHERE id = $id".exec()?

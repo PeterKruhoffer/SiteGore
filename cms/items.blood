@@ -54,7 +54,7 @@ pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.
     let old = load_item(item.id)?
     if old.revision != item.revision { fail .Conflict { message: "Someone else saved this after you opened it. Reload to see their version" } }
     let k = known()?
-    let .Some(def) = k.item_type(old.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
+    let .Some(def) = k.item_type(old.type_id) else { fail .Bad { message: "Its kind no longer exists" } }
     item.fields = convert_markup(def.fields, item.fields)
     item.translations = kept_translations(item, old, def, languages()?)?
     for p in check_item(item, def, k) { if !p.missing { fail .Bad { message: p.message.clone() } } }
@@ -115,7 +115,7 @@ priv fn reviewed_item(item: Item) -> Reviewed { Reviewed { item_id: .Some(item.i
 /// The item's type, once nothing required is missing.
 priv fn ready_type(item: Item) -> ItemType needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
-    let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its content type no longer exists" } }
+    let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its kind no longer exists" } }
     let problems = check_item(item, def, k)
     if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
     def
@@ -192,12 +192,12 @@ pub fn delete_item(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, s
     let item = load_item(id)?
     let k = known()?
     let users = draft_users(k, { refs => refs.items.contains(id) })?
-    if users.len() > 0 { fail .Conflict { message: "Still used by ${std.text.join(users, ", ")}" } }
+    if users.len() > 0 { fail .Conflict { message: "Still used by ${some_of(users)}" } }
     // The live site may still show it where the draft no longer does.
     let shown = [p.slug.clone() for p in pages_showing(id)?]
     let quoted = "\"$id\""
     for slug in sql.column<str>(sql"SELECT p.slug FROM schedules s JOIN pages p ON p.id = s.page_id WHERE strpos(s.doc, $quoted) > 0 ORDER BY 1")? { if !shown.contains(slug) { shown.push(slug.clone()) } }
-    if shown.len() > 0 { fail .Conflict { message: "The live or scheduled version of ${std.text.join(shown, ", ")} still shows it. Publish the draft there first" } }
+    if shown.len() > 0 { fail .Conflict { message: "The live or scheduled version of ${some_of(shown)} still shows it. Publish the draft there first" } }
     unpublish_item(actor, id)?
     put_in_trash(actor, "item", id, item.name, "", std.json.encode<Item>(item))?
     let _ = sql"DELETE FROM items WHERE id = $id".exec()?

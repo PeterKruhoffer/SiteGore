@@ -295,7 +295,7 @@ test "an administrator gives a field icons, editors use them, and their pictures
             let again = load_item(saved.id)?
             again.fields = demo_jobj([("text", demo_js("Words"))])
             let words = save_item(boss(), again)?
-            assert try { delete_media(boss(), drop.id)?; false } catch { Fault.Conflict { message } => message.contains("the shared content type Note"), _ => ? }
+            assert try { delete_media(boss(), drop.id)?; false } catch { Fault.Conflict { message } => message.contains("the kind Note"), _ => ? }
             save_item_type(boss(), without)?
             assert try { delete_media(boss(), drop.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
             publish_item(boss(), words.id, words.revision)?

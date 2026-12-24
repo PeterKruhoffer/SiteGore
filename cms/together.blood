@@ -114,7 +114,7 @@ priv fn related_items(actor: Actor, pages: Vec<Page>, k: Known) -> Vec<RelatedIt
             let def = k.item_type(node.item.type_id)
             let why = match def {
                 .Some(d) => std.text.join([p.message.clone() for p in check_item(node.item, d, k)], ". "),
-                .None => "Its content type no longer exists",
+                .None => "Its kind no longer exists",
             }
             if why.len() == 0 { why = held_by_review(actor, node.decided) }
             out.push(RelatedItem {

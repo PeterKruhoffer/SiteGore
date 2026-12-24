@@ -26,6 +26,12 @@ pub fn sha256_hex(text: str) -> str {
     std.enc.hex_str(digest)
 }
 
+/// The first five of `names` and how many more there are, which keeps a message readable on a large site.
+pub fn some_of(names: Vec<str>) -> str {
+    if names.len() <= 5 { return std.text.join(names, ", ") }
+    "${std.text.join(names.slice(0, 5), ", ")} and ${names.len() - 5} more"
+}
+
 pub fn bad(move message: str) -> Fault { .Bad { message } }
 pub fn conflict(move message: str) -> Fault { .Conflict { message } }
 pub fn forbidden(move message: str) -> Fault { .Forbidden { message } }

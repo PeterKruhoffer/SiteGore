@@ -212,11 +212,11 @@ fn group_input(def: Field, values: std.json.Value, name: str, label: kit.html.Ht
             let .Some(entry) = list.at_view(i) else { break }
             let title = entry_title(def.fields, entry, i)
             entries.push(kit.html"""
-                <details class="entry" id="$name.$i" data-entry><summary>${icon("drag")}<span class="entry-title">$title</span>
-                <button name="do" value="entry-up:$name.$i" class="icon" aria-label="Move up"${flag("disabled", i == 0)}>${icon("up")}</button>
-                <button name="do" value="entry-down:$name.$i" class="icon" aria-label="Move down"${flag("disabled", i + 1 == count)}>${icon("down")}</button>
-                <button name="do" value="entry-remove:$name.$i" class="icon" aria-label="Remove">${icon("trash")}</button></summary>
+                <div class="entry"><details id="$name.$i"><summary><span class="entry-title">$title</span></summary>
                 <input type="hidden" name="$name.entry" value="$i"><div class="entry-body">${inputs(def.fields, entry, "$name.$i.", ch)}</div></details>
+                <span class="entry-tools"><button name="do" value="entry-up:$name.$i" class="icon" aria-label="Move $title up"${flag("disabled", i == 0)}>${icon("up")}</button>
+                <button name="do" value="entry-down:$name.$i" class="icon" aria-label="Move $title down"${flag("disabled", i + 1 == count)}>${icon("down")}</button>
+                <button name="do" value="entry-remove:$name.$i" class="icon" aria-label="Remove $title">${icon("trash")}</button></span></div>
                 """)
         }
     }
