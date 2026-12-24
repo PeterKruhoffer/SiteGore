@@ -157,6 +157,7 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
         return redirect("$to?done=undone")
     }
     if verb == "delete" {
+        if what != "anyway" && links_to(load_page(actor, id)?)?.len() > 0 { return redirect("$to/delete") }
         delete_page(actor, id)?
         return redirect("/admin?done=deleted")
     }
@@ -166,6 +167,7 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     if f.has("title") {
         if typed_revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
         let k = known()?
+        page = followed_page(page, k)?
         let next = page_from_form(page, f, k)?
         let anchor = change_components(mut next, k, verb, parts)?
         if next != page {
@@ -474,8 +476,8 @@ priv fn region_block(o: Outline, r: Region, parent: Option<Component>, depth: u6
 }
 
 fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
-    let page = load_page(ctx.actor, id)?
     let k = known()?
+    let page = followed_page(load_page(ctx.actor, id)?, k)?
     let ch = choices()?
     let problems = check_page(page, k)
     let template = k.template(page.template_id) ?? Template { id: "", name: "Missing template" }
@@ -527,7 +529,7 @@ fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock
         <div class="cols"><section class="panel">${version_bar(ctx, page)?}${outdated_banner(ctx, page)?}${banners(ctx, page, schedule, review, live)?}
         <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="content" aria-selected="true">Content</button><button type="button" role="tab" data-tab="details" aria-selected="false">Page<span class="dot" data-page-dot title="Something is missing"${flag("hidden", !problems.any({ p => p.at.len() == 0 }))}></span></button><button type="button" role="tab" data-tab="search" aria-selected="false">Search</button><button type="button" role="tab" class="only-small" data-tab="preview" aria-selected="false">Preview</button><a href="/admin/pages/$id/history">History</a></div>
         <div data-pane="content">$regions</div>
-        <div data-pane="details" hidden>${details_pane(page, template, ch)}${page_tools(ctx, page, has_live, live)}</div>
+        <div data-pane="details" hidden>${details_pane(page, template, ch, old_addresses_of(id)?)}${page_tools(ctx, page, has_live, live)}</div>
         <div data-pane="search" hidden>${search_pane(page, ch)}</div></section>
         <section class="canvas">$canvas</section></div>
         ${publish_dialog(page, problems, publisher, main_action)}
@@ -546,11 +548,12 @@ fn paths_list(ch: Choices) -> kit.html.Html {
     kit.html"<datalist id=\"site-paths\">$paths</datalist>"
 }
 
-priv fn details_pane(page: Page, template: Template, ch: Choices) -> kit.html.Html {
+priv fn details_pane(page: Page, template: Template, ch: Choices, earlier: Vec<str>) -> kit.html.Html {
+    let from_moves = kit.html.when(earlier.len() > 0, kit.html"<small>From earlier moves, these lead here too: ${std.text.join(earlier, ", ")}</small>")
     kit.html"""
         <label class="field" data-field="title"><span>Title</span><input name="title" value="${page.title}" data-title-input></label>
-        <label class="field" data-field="slug"><span>Address</span><input name="slug" value="${page.slug}"${flag("readonly", page.slug == "/")}><small>Changing it also moves the pages below. The live address changes when you publish.</small></label>
-        <label class="field"><span>Old addresses that lead here</span><textarea name="aliases" rows="2" placeholder="/summer-sale">${std.text.join(page.aliases, "\n")}</textarea><small>One per line. Visitors are redirected once you publish.</small></label>
+        <label class="field" data-field="slug"><span>Address</span><input name="slug" value="${page.slug}"${flag("readonly", page.slug == "/")}><small>Changing it also moves the pages below. The live address changes when you publish. After that the old one leads here, and links to this page follow.</small></label>
+        <label class="field"><span>Other addresses that lead here</span><textarea name="aliases" rows="2" placeholder="/summer-sale">${std.text.join(page.aliases, "\n")}</textarea><small>One per line. Visitors are redirected once you publish.</small>$from_moves</label>
         ${inputs(template.fields, page.fields, "f.", ch)}<p class="hint">Template: ${template.name}</p>
         """
 }
@@ -572,6 +575,28 @@ priv fn page_tools(ctx: Ctx, page: Page, is_live: bool, live: Option<LiveRow>) -
     let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${page.title}? You can restore the draft for $TRASH_DAYS days, but not its history.\">${icon("trash")}Delete page</button>")
     let unlink = kit.html.when(ctx.languages.len() > 1 && page.translation_group.len() > 0, kit.html"<button name=\"do\" value=\"unlink\" class=\"quiet\" data-confirm=\"Unlink ${page.title} from its other languages? The page itself stays.\">Unlink from other languages</button>")
     kit.html"$offline<div class=\"row tools\"><button name=\"do\" value=\"duplicate\" class=\"quiet\">${icon("copy")}Duplicate page</button>$unlink$remove</div>"
+}
+
+/// Asks before deleting a page that other content links to, and says where the links are.
+fn delete_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(ctx.actor)?
+    let page = load_page(ctx.actor, id)?
+    let users = links_to(page)?
+    let blocked = users.any({ u => u.by_field })
+    let rows: Vec<kit.html.Html> = []
+    for u in users {
+        let to = if u.slug.len() == 0 { "/admin/items/${u.id}" } else { "/admin/pages/${u.id}" }
+        let chip = if u.by_field { kit.html"<span class=\"chip back\">Chosen in a field</span>" } else { kit.html.when(u.live_only, kit.html"<span class=\"chip live\">Only on the live site</span>") }
+        rows.push(kit.html"<li class=\"line\"><a href=\"$to\"><b>${u.name}</b><span class=\"path\">${if u.slug.len() == 0 { "Shared content" } else { u.slug }}</span></a>$chip</li>")
+    }
+    let lead = if users.len() == 0 { kit.html"<p class=\"lead\">Nothing links to this page.</p>" }
+        else if blocked { kit.html"<p class=\"lead\">These link to it. Where the page is chosen in a field, choose another page or empty the field first.</p>" }
+        else { kit.html"<p class=\"lead\">These link to it. Their links will lead to a page that is not found.</p>" }
+    let remove = kit.html.when(!blocked, kit.html"<form method=\"post\" action=\"/admin/pages/$id\">${token(ctx)}<button name=\"do\" value=\"delete:anyway\" class=\"primary\">${icon("trash")}Delete anyway</button></form>")
+    screen(ctx, "Delete ${page.title}", "/admin", false, kit.html"""
+        <header class="head"><a class="back" href="/admin/pages/$id" aria-label="Back to the page">${icon("back")}</a><h1>Delete ${page.title}?</h1></header>
+        $lead<ul class="lines">$rows</ul><div class="row">$remove<a class="button quiet" href="/admin/pages/$id">Keep the page</a></div>
+        """)
 }
 
 /// What a person needs to know before editing: a pending review, a request for changes, a schedule.

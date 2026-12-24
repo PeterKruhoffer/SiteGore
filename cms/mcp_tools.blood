@@ -99,7 +99,7 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
         let type_id = text_of(args, "type_id")
         return std.json.encode<Vec<ItemView>>([ItemView { id: i.id.clone(), type_id: i.type_id.clone(), name: i.name.clone(), revision: i.revision, published_revision: i.published_revision } for i in list_items()? if type_id.len() == 0 || i.type_id == type_id])
     }
-    if name == "get_item" { return std.json.encode<Item>(load_item(text_of(args, "id"))?) }
+    if name == "get_item" { return std.json.encode<Item>(shown_item(load_item(text_of(args, "id"))?)?) }
     if name == "preview_link" {
         let id = text_of(args, "page_id")
         let page = load_page(actor, id)?
@@ -120,15 +120,15 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
         return std.json.encode<Page>(create_page(actor, text_of(args, "title"), text_of(args, "path"), text_of(args, "template_id"))?)
     }
     if name == "create_translation" {
-        return std.json.encode<Page>(create_translation(actor, text_of(args, "page_id"), text_of(args, "language"), text_of(args, "title"), text_of(args, "path"))?)
+        return std.json.encode<Page>(shown_page(create_translation(actor, text_of(args, "page_id"), text_of(args, "language"), text_of(args, "title"), text_of(args, "path"))?)?)
     }
     if name == "mark_translated" {
         mark_translated(actor, text_of(args, "page_id"))?
         return std.json.encode<Done>(Done { done: "Marked as up to date" })
     }
-    if name == "save_page" { return std.json.encode<Page>(save_page(actor, arg_as<Page>(args, "page")?)?) }
+    if name == "save_page" { return std.json.encode<Page>(shown_page(save_page(actor, arg_as<Page>(args, "page")?)?)?) }
     if name == "set_fields" {
-        let page = load_page(actor, text_of(args, "page_id"))?
+        let page = followed_page(load_page(actor, text_of(args, "page_id"))?, known()?)?
         page.revision = arg_revision(args)?
         let changes = args.get_view("fields") ?? std.json.Value.Null
         let component = text_of(args, "component_id")
@@ -139,7 +139,7 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
             page.components[i].fields = merge_fields(page.components[i].fields, changes)
         }
         if args.get_view("title") is .Some(_) { page.title = text_of(args, "title") }
-        return std.json.encode<Page>(save_page(actor, move page)?)
+        return std.json.encode<Page>(shown_page(save_page(actor, move page)?)?)
     }
     if name == "submit_for_review" {
         submit_page(actor, text_of(args, "page_id"), arg_revision(args)?, arg_time(args, "publish_at"), arg_time(args, "unpublish_at"))?
@@ -150,7 +150,7 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
         submit_item(actor, text_of(args, "id"), arg_revision(args)?)?
         return std.json.encode<Done>(Done { done: "Submitted. A reviewer decides whether it goes live" })
     }
-    if name == "save_item" { return std.json.encode<Item>(save_item(actor, arg_as<Item>(args, "item")?)?) }
+    if name == "save_item" { return std.json.encode<Item>(shown_item(save_item(actor, arg_as<Item>(args, "item")?)?)?) }
     if name == "save_component_type" {
         let def = arg_as<ComponentType>(args, "definition")?
         def.fields = convert_starting_values(def.fields)
@@ -176,6 +176,15 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
     fail .Bad { message: "Unknown tool: $name" }
 }
 
+/// A draft as agents get it: links at their pages' present addresses, and nothing only the CMS uses.
+priv fn shown_page(page: Page) -> Page needs { sql.Db } fails { sql.Error, Fault } {
+    Page { link_targets: [], ..followed_page(page, known()?)? }
+}
+
+priv fn shown_item(item: Item) -> Item needs { sql.Db } fails { sql.Error, Fault } {
+    Item { link_targets: [], ..followed_item(item, known()?.item_types)? }
+}
+
 priv fn page_id_of(args: std.json.Value) -> str needs { sql.Db } fails { sql.Error, Fault } {
     let id = text_of(args, "id")
     if id.len() > 0 { return id }
@@ -199,7 +208,7 @@ fn page_detail(actor: Actor, id: str) -> PageDetail needs { sql.Db } fails { sql
         .None => .None,
     }
     let problems = [if p.at.len() > 0 { "${p.message} (component ${p.at})" } else { p.message.clone() } for p in check_page(page, known()?)]
-    PageDetail { page, live, review, schedule, problems }
+    PageDetail { page: shown_page(page)?, live, review, schedule, problems }
 }
 
 priv fn search(actor: Actor, query: str, args: std.json.Value) -> Vec<Found> needs { sql.Db } fails { sql.Error, Fault } {

@@ -2,12 +2,12 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 30] = [
+const ADMIN_PATHS: [str; 31] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
-    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/pages/{id}/together", "/admin/transfer", "/admin/find", "/admin/trash",
+    "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/pages/{id}/together", "/admin/transfer", "/admin/find", "/admin/trash", "/admin/pages/{id}/delete",
     "/admin/translations", "/admin/pages/{id}/translate", "/admin/pages/{id}/changes",
 ]
 
@@ -58,6 +58,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/pages/{id}" { return page_editor(ctx, id)? }
     if pattern == "/admin/pages/{id}/preview" { return open_preview(ctx, id)? }
     if pattern == "/admin/pages/{id}/together" { return together_choices(ctx, id)? }
+    if pattern == "/admin/pages/{id}/delete" { return delete_screen(ctx, id)? }
     if pattern == "/admin/pages/{id}/history" { return history_screen(ctx, id)? }
     if pattern == "/admin/pages/{id}/history/{entry}" { return history_entry_screen(ctx, id, entry_id(req)?)? }
     if pattern == "/admin/pages/{id}/translate" { return translate_screen(ctx, id, std.url.query_param(query, "language") ?? "")? }

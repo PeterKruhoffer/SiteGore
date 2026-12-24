@@ -138,16 +138,21 @@ fn page_changes(old: Snapshot, page: Page, k: Known, ch: Choices, then: str, cur
 }
 
 fn history_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let page = load_page(ctx.actor, id)?
+    let k = known()?
+    let page = followed_page(load_page(ctx.actor, id)?, k)?
     let old = history_snapshot(ctx.actor, id, entry)?
-    let sections = page_changes(old, page, known()?, choices()?, "In this version", "In the draft now")
+    let then: Vec<Page> = [old.page.clone()]
+    follow_pages(mut then, [old.template.clone()], old.component_types)?
+    old.page = then[0].clone()
+    let sections = page_changes(old, page, k, choices()?, "In this version", "In the draft now")
     version_screen(ctx, "Earlier version of ${page.title}", "/admin", "/admin/pages/$id/history", old.page.revision, sections)
 }
 
 fn item_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let item = load_item(id)?
+    let item = followed_item(load_item(id)?, known()?.item_types)?
     let .Some(doc) = sql"SELECT doc FROM history WHERE id = $entry AND item_id = $id".scalar_opt<str>()? else { fail .Missing }
     let old = from_doc<ItemSnapshot>(doc)?
+    old.item = followed_item(old.item, [old.item_type.clone()])?
     let rows: Vec<kit.html.Html> = [change_row("Name", old.item.name, item.name)]
     for r in change_rows(old.item_type.fields, old.item.fields, item.fields, choices()?) { rows.push(r.clone()) }
     version_screen(ctx, "Earlier version of ${item.name}", "/admin/items", "/admin/items/$id", old.item.revision, [change_section(old.item_type.name, rows)])

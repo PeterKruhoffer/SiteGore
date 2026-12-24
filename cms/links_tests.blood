@@ -1,0 +1,325 @@
+/// Moved pages: their old addresses, the links that follow them, and who still links to a page
+/// that is about to go. Against PostgreSQL.
+namespace sitegore
+
+/// Changes a page's address in its draft.
+fn move_to(id: str, slug: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let page = load_page(boss(), id)?
+    page.slug = slug.clone()
+    let _ = save_page(boss(), move page)?
+}
+
+/// A page with a button to `url` and a text that links to `url` and names it.
+fn linking_page(slug: str, url: str) -> Page needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let page = page_at("Linker", slug)?
+    let body = markdown_to_rich("See [this]($url) at $url.", ["link"])
+    page.components = [
+        Component { id: "a", type_id: "callout", slot: "main", fields: values([("title", url.clone()), ("button_url", url.clone())]) },
+        Component { id: "b", type_id: "text", slot: "main", fields: values([("body", body)]) },
+    ]
+    save_page(boss(), move page)?
+}
+
+/// The button, the link in the text, and the callout's title, which is text and must never change.
+fn links_in(page: Page) -> Vec<str> {
+    let refs = Refs {}
+    collect_refs([Field { name: "body", label: "", kind: .Richtext }], page.components[1].fields, mut refs)
+    [text_of(page.components[0].fields, "button_url"), std.text.join(refs.paths, ","), text_of(page.components[0].fields, "title")]
+}
+
+fn live_links_in(slug: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(c) = live_content(slug)? else { fail .Missing }
+    if c.page.link_targets.len() > 0 { fail .Bad { message: "a site got the CMS's own notes" } }
+    links_in(c.page)
+}
+
+/// The links as the editor's form shows them.
+fn draft_links_in(id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } {
+    links_in(followed_page(load_page(boss(), id)?, known()?)?)
+}
+
+test "old addresses of a moved page and the pages below it keep leading to them" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let a = page_at("A", "/a")?
+                let b = page_at("B", "/a/b")?
+                publish_now(a)?
+                publish_now(b)?
+                move_to(a.id, "/x")?
+                publish_now(a)?
+                assert alias_target("/a")? == .Some("/x")
+                // The child is still live where it was, so its address answers and nothing redirects.
+                assert live_title("/a/b")? == "B"
+                publish_now(b)?
+                assert alias_target("/a/b")? == .Some("/x/b")
+                // Moved again and published as one section, every earlier address leads straight to the last one.
+                move_to(a.id, "/y")?
+                let below: Vec<Chosen> = [Chosen { id: b.id.clone(), revision: load_page(boss(), b.id)?.revision }]
+                publish_together(boss(), a.id, load_page(boss(), a.id)?.revision, below, [], .None, .None)?
+                assert alias_target("/a")? == .Some("/y") && alias_target("/x")? == .Some("/y")
+                assert alias_target("/a/b")? == .Some("/y/b") && alias_target("/x/b")? == .Some("/y/b")
+                assert old_addresses_of(a.id)? == ["/a", "/x"]
+                // An old address is free for a new page, which then answers there itself.
+                let fresh = page_at("New A", "/a")?
+                assert alias_target("/a")? == .Some("/y")
+                publish_now(fresh)?
+                assert live_title("/a")? == "New A"
+                assert old_addresses_of(a.id)? == ["/x"]
+                // Offline, a page answers nowhere; moved meanwhile, its last address leads on once it is back.
+                unpublish_page(boss(), b.id, "")?
+                assert alias_target("/x/b")? is .None
+                move_to(b.id, "/b")?
+                publish_now(b)?
+                assert alias_target("/y/b")? == .Some("/b") && alias_target("/a/b")? == .Some("/b")
+                // Back from the trash, it has its addresses again.
+                delete_page(boss(), b.id)?
+                assert alias_target("/x/b")? is .None
+                let _ = restore_from_trash(boss(), b.id)?
+                publish_now(b)?
+                assert alias_target("/x/b")? == .Some("/b")
+            }
+        }
+    }
+}
+
+test "links in text and buttons follow the page, not the address" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let sale = page_at("Sale", "/sale")?
+                let l = linking_page("/linker", "/sale")?
+                let q = linking_page("/query", "/sale/?from=mail#prices")?
+                publish_now(sale)?
+                publish_now(l)?
+                publish_now(q)?
+                // The draft moved: editors see the new address, the live site keeps the one that works.
+                move_to(sale.id, "/sale-2024")?
+                assert draft_links_in(l.id)? == ["/sale-2024", "/sale-2024", "/sale"]
+                assert live_links_in("/linker")? == ["/sale", "/sale", "/sale"]
+                assert load_page(boss(), l.id)?.revision == l.revision
+                publish_now(sale)?
+                assert live_links_in("/linker")? == ["/sale-2024", "/sale-2024", "/sale"]
+                assert live_links_in("/query")?[0] == "/sale-2024?from=mail#prices"
+                // Another page takes the old address. The link still means the first page.
+                let next = page_at("Sale again", "/sale")?
+                publish_now(next)?
+                assert live_links_in("/linker")? == ["/sale-2024", "/sale-2024", "/sale"]
+                // Saved and published again from the form, and from the document as stored.
+                let form = followed_page(load_page(boss(), l.id)?, known()?)?
+                form.title = "Edited"
+                let _ = save_page(boss(), move form)?
+                let raw = load_page(boss(), q.id)?
+                raw.title = "Edited"
+                let _ = save_page(boss(), move raw)?
+                publish_now(l)?
+                publish_now(q)?
+                assert live_links_in("/linker")? == ["/sale-2024", "/sale-2024", "/sale"]
+                assert live_links_in("/query")?[0] == "/sale-2024?from=mail#prices"
+                // A link typed now to the old address means the page that is there now.
+                let typed = linking_page("/typed", "/sale")?
+                publish_now(typed)?
+                assert live_links_in("/typed")? == ["/sale", "/sale", "/sale"]
+                move_to(next.id, "/sale-2025")?
+                publish_now(next)?
+                assert live_links_in("/typed")? == ["/sale-2025", "/sale-2025", "/sale"]
+                assert live_links_in("/linker")?[0] == "/sale-2024"
+                // Offline, the page has no address to give.
+                unpublish_page(boss(), sale.id, "")?
+                assert live_content("/linker")? is .Some(_)
+            }
+        }
+    }
+}
+
+test "links follow pages that were never live, and pages that trade addresses" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let one = page_at("One", "/one")?
+                let two = page_at("Two", "/two")?
+                let to_one = linking_page("/to-one", "/one")?
+                let to_two = linking_page("/to-two", "/two")?
+                // A page that starts with a link from its template, too.
+                save_template(boss(), Template { starting_components: to_one.components.clone(), ..known()?.template("standard") ?? fail Fault.Missing })?
+                let started = page_at("Started", "/started")?
+                move_to(one.id, "/spare")?
+                move_to(two.id, "/one")?
+                move_to(one.id, "/two")?
+                assert draft_links_in(to_one.id)?[0] == "/two"
+                assert draft_links_in(to_two.id)?[0] == "/one"
+                assert draft_links_in(started.id)?[0] == "/two"
+                for p in [one.clone(), two.clone(), to_one.clone(), to_two.clone()] { publish_now(p)? }
+                assert live_links_in("/to-one")? == ["/two", "/two", "/one"]
+                assert live_links_in("/to-two")? == ["/one", "/one", "/two"]
+                // A submission is still what the reviewer saw when a page it links to moves.
+                let draft = load_page(boss(), to_one.id)?
+                submit_page(boss(), to_one.id, draft.revision, .None, .None)?
+                move_to(one.id, "/three")?
+                publish_now(one)?
+                let .Some(review) = review_of(to_one.id)? else { fail Fault.Missing }
+                decide_review(boss(), to_one.id, review.submission_id, true, "")?
+                assert live_links_in("/to-one")?[0] == "/three"
+            }
+        }
+    }
+}
+
+test "links follow in shared content, listings and exports" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let url = Field { name: "url", label: "Link", kind: .Url }
+                save_item_type(boss(), ItemType { id: "promo", name: "Promo", fields: [Field { name: "rows", label: "Rows", kind: .Group, fields: [url.clone()] }] })?
+                save_template(boss(), Template { id: "landing", name: "Landing", fields: [url.clone(), Field { name: "promo", label: "Promo", kind: .Item, item_types: ["promo"] }] })?
+                let target = page_at("Target", "/target")?
+                publish_now(target)?
+                let promo = create_item(boss(), "promo", "Promo")?
+                promo.fields = std.json.Value.parse("{\"rows\":[{\"url\":\"/target#a\"},{\"url\":\"https://example.com/target\"}]}")?
+                let promo = save_item(boss(), move promo)?
+                publish_item(boss(), promo.id, promo.revision)?
+                let landing = create_page(boss(), "Landing", "/landing", "landing")?
+                landing.fields = values([("url", "/target"), ("promo", promo.id.clone())])
+                let landing = save_page(boss(), move landing)?
+                publish_now(landing)?
+                move_to(target.id, "/moved")?
+                publish_now(target)?
+
+                let .Some(c) = live_content("/landing")? else { fail Fault.Missing }
+                let rows = "{\"rows\":[{\"url\":\"/moved#a\"},{\"url\":\"https://example.com/target\"}]}"
+                assert c.items[0].fields.encode() == rows
+                assert c.items[0].link_targets.len() == 0
+                let listed = query_pages(Query.parse("template=landing", true)?, live_summaries()?)?
+                assert text_of(listed.pages[0].fields, "url") == "/moved"
+                let items = query_items(Query.parse("type=promo", false)?, false)?
+                assert items.items[0].fields.encode() == rows
+                assert text_of(search_live("q=landing")?.results[0].fields, "url") == "/moved"
+
+                // An export says where the page is now, and coming back in changes nothing.
+                let text = std.json.encode<Bundle>(export_bundle(boss(), parse_parts("")?, "")?)
+                assert !text.contains("link_targets") && !text.contains("\"/target")
+                assert run_import(boss(), read_bundle(text)?, true, false)?.changes.len() == 0
+                // Elsewhere, imported links follow from then on.
+                let other = fresh_schema()?
+                defer drop_schema(other)
+                seed()?
+                let _ = ensure_admin("the admin's password")?
+                let _ = run_import(boss(), read_bundle(text)?, true, false)?
+                move_to(target.id, "/there")?
+                assert text_of(followed_page(load_page(boss(), landing.id)?, known()?)?.fields, "url") == "/there"
+                assert followed_item(load_item(promo.id)?, known()?.item_types)?.fields.encode().contains("/there#a")
+            }
+        }
+    }
+}
+
+test "content from before links followed their pages is noted once, without an edit" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let target = page_at("Target", "/target")?
+                let l = linking_page("/linker", "/target")?
+                publish_now(target)?
+                publish_now(l)?
+                // As an older version stored it.
+                for table in ["pages", "snapshots"] {
+                    let _ = sql"UPDATE ${sql.ident(table)} SET doc = regexp_replace(doc, ',\"link_targets\":\\[[^]]*\\]', '')".exec()?
+                }
+                assert load_page(boss(), l.id)?.link_targets.len() == 0
+                let at = sql"SELECT updated_at FROM pages WHERE id = ${l.id}".scalar<i64>()?
+                advance(100)
+                note_old_links()?
+                assert sql"SELECT updated_at FROM pages WHERE id = ${l.id}".scalar<i64>()? == at
+                assert load_page(boss(), l.id)?.revision == l.revision
+                move_to(target.id, "/moved")?
+                publish_now(target)?
+                publish_now(page_at("Other", "/target")?)?
+                assert draft_links_in(l.id)?[0] == "/moved"
+                assert live_links_in("/linker")?[0] == "/moved"
+            }
+        }
+    }
+}
+
+test "deleting a page finds what links to it, in drafts and on the live site" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                save_item_type(boss(), ItemType { id: "promo", name: "Promo", fields: [Field { name: "url", label: "Link", kind: .Url }] })?
+                let target = page_at("Target", "/target")?
+                publish_now(target)?
+                // Neither a longer address nor the address as plain text is a link.
+                let _ = page_at("Longer", "/target-2")?
+                let _ = linking_page("/near", "/target-2")?
+                let plain = page_at("Plain", "/plain")?
+                plain.seo.description = "Look at /target"
+                let _ = save_page(boss(), move plain)?
+                assert links_to(target)?.len() == 0
+
+                let drafted = linking_page("/drafted", "/target#a")?
+                let dropped = linking_page("/dropped", "/target")?
+                publish_now(dropped)?
+                let without = load_page(boss(), dropped.id)?
+                without.components = []
+                let _ = save_page(boss(), move without)?
+                let promo = create_item(boss(), "promo", "Promo")?
+                promo.fields = values([("url", "/target")])
+                let promo = save_item(boss(), move promo)?
+                move_to(target.id, "/moved")?
+                let found = links_to(load_page(boss(), target.id)?)?
+                assert [u.id.clone() for u in found] == [drafted.id.clone(), promo.id.clone(), dropped.id.clone()]
+                assert [u.live_only for u in found] == [false, false, true]
+                assert !found.any({ u => u.by_field })
+                delete_page(boss(), target.id)?
+                // Without the page, what linked to it stays as it was written.
+                assert live_links_in("/dropped")?[0] == "/target"
+
+                // A page chosen in a field still cannot go.
+                save_template(boss(), Template { id: "chooser", name: "Chooser", fields: [Field { name: "page", label: "Page", kind: .Page }] })?
+                let chosen = page_at("Chosen", "/chosen")?
+                let chooser = create_page(boss(), "Chooser", "/chooser", "chooser")?
+                chooser.fields = refers_to("page", chosen.id)
+                let _ = save_page(boss(), move chooser)?
+                assert links_to(chosen)?[0].by_field
+                let refused = try { delete_page(boss(), chosen.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
+                assert refused
+            }
+        }
+    }
+}

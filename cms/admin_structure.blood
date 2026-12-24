@@ -357,7 +357,7 @@ fn template_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db }
     // "keep", "" for nothing, or the page whose components new pages start with.
     let start = f.get("start")
     if start == "keep" { if k.template(id) is .Some(old) { def.starting_components = old.starting_components.clone() } }
-    else if start.len() > 0 { def.starting_components = load_page(ctx.actor, start)?.components }
+    else if start.len() > 0 { def.starting_components = followed_page(load_page(ctx.actor, start)?, k)?.components }
     if act != "save" {
         change_regions(mut def.regions, act)
         change_fields(mut def.fields, act)

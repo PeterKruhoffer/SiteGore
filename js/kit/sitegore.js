@@ -5,7 +5,7 @@
 //
 // The client handles the API key: use it on the server only.
 
-/** Why the CMS gave no content. `redirect` is set when a missing path is an alias of a page. */
+/** Why the CMS gave no content. `redirect` is set when a missing path is an alias or an earlier address of a page. */
 export class CmsError extends Error {
   constructor(message, status, redirect) {
     super(message);
@@ -36,7 +36,7 @@ export function createClient({ url, key }) {
   };
   const q = encodeURIComponent;
   return {
-    /** The live page at `slug`, or its version in `language`, a code such as "da". A 404 may carry `redirect`, for an alias: answer 301 to it. */
+    /** The live page at `slug`, or its version in `language`, a code such as "da". A 404 may carry `redirect`, for an alias or an earlier address: answer 301 to it. */
     content: (slug, language) => get(`content?slug=${q(slug)}${language ? `&language=${q(language)}` : ""}`),
     /** The draft a preview token names. Required fields may still be empty. */
     preview: async (token) => ({ ...(await get(`preview?token=${q(token)}`)), preview: true }),

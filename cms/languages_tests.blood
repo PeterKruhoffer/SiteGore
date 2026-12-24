@@ -133,6 +133,71 @@ test "sites find a page's other versions and links lead to the reader's language
     }
 }
 
+test "links follow moved pages without making translations outdated" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                danish_and_english()?
+                let contact = page_at("Kontakt", "/kontakt")?
+                publish_now(contact)?
+                let other = page_at("Andet", "/andet")?
+                publish_now(other)?
+                let source = linking_page("/om-os", "/kontakt")?
+                publish_now(source)?
+                let en = create_translation(boss(), source.id, "en", "About us", "")?
+                publish_now(en)?
+                save_item_type(boss(), ItemType { id: "tip", name: "Tip", fields: [text_field("text", "Text", .Text), text_field("to", "To", .Url)] })?
+                let tip = create_item(boss(), "tip", "Tip")?
+                tip.fields = values([("text", "Skriv"), ("to", "/kontakt")])
+                tip.translations = .Some([ItemTranslation { language: "en", fields: values([("text", "Write"), ("to", "/kontakt?lang=en")]) }])
+                tip = save_item(boss(), tip)?
+                publish_item(boss(), tip.id, tip.revision)?
+                assert links_to(contact)?.any({ u => u.id == tip.id })
+
+                move_to(contact.id, "/skriv-til-os")?
+                publish_now(contact)?
+                assert live_links_in("/en/about-us")?[0] == "/skriv-til-os"
+                assert text_of(resolve_items([tip.id.clone()], false, "en")?[0].fields, "to") == "/skriv-til-os?lang=en"
+
+                // The editor saves the addresses the form showed, which are new; the text is not.
+                let shown = followed_page(load_page(boss(), source.id)?, known()?)?
+                assert links_in(shown)[0] == "/skriv-til-os"
+                let _ = save_page(boss(), shown)?
+                publish_now(source)?
+                assert !outdated_translations()?.contains(en.id)
+                let item = followed_item(load_item(tip.id)?, known()?.item_types)?
+                assert text_of((item.translations ?? [])[0].fields, "to") == "/skriv-til-os?lang=en"
+                let .Some(def) = known()?.item_type("tip") else { fail Fault.Missing }
+                let resaved = save_item(boss(), item)?
+                assert (resaved.translations ?? [])[0].source == item_digest(resaved, def)
+
+                // Another destination is a change to translate.
+                let changed = load_page(boss(), source.id)?
+                changed.components[0].fields = with_value(changed.components[0].fields, "button_url", std.json.Value.Str("/andet"))
+                let _ = save_page(boss(), changed)?
+                publish_now(source)?
+                assert outdated_translations()?.contains(en.id)
+                resaved.fields = with_value(resaved.fields, "to", std.json.Value.Str("/andet"))
+                let moved = save_item(boss(), resaved)?
+                assert (moved.translations ?? [])[0].source != item_digest(moved, def)
+
+                // An old address leads to the version asked for, and other versions' answers change with it.
+                move_to(source.id, "/om")?
+                publish_now(source)?
+                assert alias_target_in("/om-os", "en")? == .Some("/en/about-us")
+                assert alias_target_in("/om-os", "da")? == .Some("/om")
+                assert version_paths(en)?.contains("/om-os")
+            }
+        }
+    }
+}
+
 test "shared content shows in the reader's language, and otherwise in the main one" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?

@@ -130,6 +130,8 @@ pub struct Page {
     /// The ID of the page its language versions started from; empty on that page itself. See
     /// languages.blood.
     @std.Json(omit_empty: true) translation_group: str = "",
+    /// Which pages the addresses in links lead to. Only stored; see links.blood.
+    @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
 }
 
 @derive(Eq, std.Json)
@@ -142,6 +144,7 @@ pub struct Item {
     published_revision: Option<i64> = .None,
     /// Its text in the site's other languages. A save without this keeps what is stored.
     @std.Json(omit_empty: true) translations: Option<Vec<ItemTranslation>> = .None,
+    @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
 }
 
 /// An item's name and texts in another language. What is empty here shows as in the main language.
@@ -200,6 +203,8 @@ pub struct PublishedItem {
     definitions: Vec<Field> = [],
     media: Vec<Media> = [],
     @std.Json(omit_empty: true) unpublished: Option<bool> = .None,
+    /// Empty by the time a site gets the item.
+    @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
 }
 
 /// Another language version of a page, as it is live.

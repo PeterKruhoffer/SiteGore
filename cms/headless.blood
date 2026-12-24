@@ -52,7 +52,7 @@ priv fn live(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) -> ht
         let language = param(req, "language")
         if language.len() > 0 {
             if live_content_in(slug, language)? is .Some(content) { return http.Response.json<Content>(200, content) }
-            return api_error(404, "nothing is published in $language for $slug")
+            return http.Response.json<ApiError>(404, ApiError { error: "nothing is published in $language for $slug", redirect: alias_target_in(slug, language)? })
         }
         if live_content(slug)? is .Some(content) { return http.Response.json<Content>(200, content) }
         return http.Response.json<ApiError>(404, ApiError { error: "nothing is published at $slug", redirect: alias_target(slug)? })

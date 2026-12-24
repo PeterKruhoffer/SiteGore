@@ -71,13 +71,13 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-ch
 
 ## What it does
 
-- **Pages** in a tree of paths, with templates, regions and components. Components can hold other components, up to five levels deep. Drafts save while you type, with undo. Moving a page moves the pages below it, and old addresses can redirect.
+- **Pages** in a tree of paths, with templates, regions and components. Components can hold other components, up to five levels deep. Drafts save while you type, with undo. Moving a page moves the pages below it. Once each is published, its old address redirects to the new one, and links to it in text and buttons lead to the new one too.
 - **Publishing** now or later, with an optional end date. Publishing stores a complete snapshot, so later edits to drafts, templates or components never change the live site. One component can go offline at once without publishing the rest of the draft.
 - **Publishing together**: the publish dialog lists the pages below with changes, and the shared content that is not live or has newer edits. Tick what goes along. A page that is not ready is left out with the reason, and if anything ticked is refused, nothing goes live. Shared content ticked for later goes live with its page, as it was when you scheduled it.
 - **Editing on the page**: the draft shows in your own site inside the editor. Click a text and type, format rich text, and add, duplicate, hide or remove components there. Drag a component by its name to move it, also into and out of other components. Click a picture to change it, or shared content to open it. The form beside it stays in step.
 - **Single sign-on**, optional, through an OpenID Connect provider such as Google Workspace, Microsoft Entra or Keycloak, for members an administrator has added. See [Sign in through a provider](docs/deployment.md#sign-in-through-a-provider).
 - **Review**: editors work under the paths they are given, directly or through groups, and submit pages and shared content; reviewers approve them or ask for changes. The queue also shows what goes live or offline by itself next.
-- **Deleted** pages and shared content can be restored for 30 days, or deleted for good before that.
+- **Deleted** pages and shared content can be restored for 30 days, or deleted for good before that. Before a page goes, the editor lists the pages and shared content that link to it.
 - **History** of every published version, compared with the draft, and restored into it.
 - **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
 - **Languages**: a page has a version per language, each with its own address, draft, review and publication. **Translations** lists what is missing, and what is outdated because the page it was translated from has been published with changes since. Shared content is translated field by field. A site with one language sees none of this. See [Languages](#languages).
@@ -96,7 +96,7 @@ Every request carries `Authorization: Bearer` and an API key from **Connected si
 
 | Request | Answer |
 | --- | --- |
-| `GET /api/headless/content?slug=/about` | One live page with its template, component types, media, links and shared items. An old address answers 404 with `redirect`. |
+| `GET /api/headless/content?slug=/about` | One live page with its template, component types, media, links and shared items. An old address, from a move or typed in as an alias, answers 404 with `redirect`. Links in the page's text and link fields come with the address their page is live at. |
 | `GET /api/headless/pages` | Every live page. |
 | `GET /api/headless/query?under=/journal&sort=-field.date&limit=10` | A sorted listing, 1 to 100 at a time. `template=` and `field.<name>=` filter it, and `field.<name>.gt`, `.gte`, `.lt` and `.lte` give ranges. |
 | `GET /api/headless/search?q=red+wine&under=/journal` | Live pages with every word, best first, with an excerpt and the page fields. |
@@ -108,12 +108,12 @@ Every request carries `Authorization: Bearer` and an API key from **Connected si
 An administrator lists the languages under **Connected site**, main language first. Everything written before is in the main language. From then on, the API also takes and gives languages:
 
 - `content` answers with the page's `language` and its other live versions in `translations`, each with `language`, `id`, `slug` and `title`: what `hreflang` links and a language switcher need.
-- `content?slug=/om-os&language=en` answers with the English version of the page at `/om-os`, or 404 when none is live.
+- `content?slug=/om-os&language=en` answers with the English version of the page at `/om-os`, or 404 when none is live. For an old address of a page, the 404 has a `redirect` to that version.
 - `pages`, `query` and `search` take `language=en`, and without it list every language. A site that lists pages should start sending it **before** its editors publish a second language.
 - `items` and `items/{id}` take `language=en`. Shared content on a page comes in the page's language, and what is not translated in the main one.
 - A field that links to a page leads to the version in the reader's language when that is live. It keeps the ID that the field holds.
 
-A path does not decide a page's language, but a new page takes that of the page above it. Links typed as an address, also in rich text, stay as typed. When a page goes live or offline, its webhook's `paths` include its other versions, because their answers name it.
+A path does not decide a page's language, but a new page takes that of the page above it. A link typed as an address, also in rich text, leads to the page it names even when that is in another language, and follows it when it moves. When a page goes live or offline, its webhook's `paths` include its other versions, because their answers name it.
 
 Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
 

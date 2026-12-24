@@ -65,13 +65,15 @@ pub fn save_languages(actor: Actor, next: Vec<Language>) -> () needs { sql.Db } 
 /// The group a page belongs to.
 pub fn Page.group(p: Page) -> str { if p.translation_group.len() > 0 { p.translation_group.clone() } else { p.id.clone() } }
 
-/// Names what a page says, apart from where it is, so that moving a page or publishing it again
-/// unchanged does not make its translations outdated.
-fn content_digest(page: Page) -> str {
+/// Names what a page says, apart from where it and the pages it links to are, so that moving a page
+/// or publishing it again unchanged does not make translations outdated.
+fn content_digest(page: Page, k: Known) -> str {
     let bare = Page {
         id: "", slug: "", aliases: [], revision: 0, published_revision: .None, language: "", translation_group: "",
         components: visible_components(page.components), ..page.clone()
     }
+    page_names(page.link_targets).relink_page(mut bare, k.templates, k.component_types)
+    bare.link_targets = []
     sha256_hex(std.json.encode<Page>(bare))
 }
 
@@ -205,11 +207,12 @@ struct SourceRow { page_id: str, before: str, doc: str }
 /// last marked up to date. Only sources published since are read.
 pub fn outdated_translations() -> Set<str> needs { sql.Db } fails { sql.Error, Fault } {
     let out: Set<str> = Set.new<str>()
+    let k = known()?
     for row in sql"""
         SELECT t.page_id, t.doc AS before, s.doc FROM translation_sources t JOIN snapshots s ON s.page_id = t.source_id WHERE s.revision > t.revision
         """.query_as<SourceRow>()?
     {
-        if content_digest(from_doc<Snapshot>(row.doc)?.page) != content_digest(from_doc<Page>(row.before)?) { let _ = out.insert(row.page_id.clone()) }
+        if content_digest(from_doc<Snapshot>(row.doc)?.page, k) != content_digest(from_doc<Page>(row.before)?, k) { let _ = out.insert(row.page_id.clone()) }
     }
     out
 }
@@ -232,6 +235,8 @@ fn version_paths(page: Page) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     sql.column<str>(sql"""
         SELECT slug FROM snapshots WHERE translation_group = ${page.group()} AND page_id <> ${page.id}
         UNION SELECT a.path FROM live_aliases a JOIN snapshots s ON s.page_id = a.page_id WHERE s.translation_group = ${page.group()} AND s.page_id <> ${page.id}
+        UNION SELECT o.path FROM old_addresses o JOIN snapshots s ON s.page_id = o.page_id
+            WHERE s.translation_group = ${page.group()} AND s.page_id <> ${page.id} AND live_page_at_path(o.path) = s.page_id
         """)?
 }
 
@@ -269,12 +274,13 @@ fn add_item_refs(item: Item, def: ItemType, mut refs: Refs) {
 pub fn item_digest(item: Item, def: ItemType) -> str {
     let texts = std.json.object()
     texts.push("name", std.json.Value.Str(item.name.clone()))
-    for f in translatable(def.fields) { if item.fields.get_view(f.name) is .Some(v) { texts.push("f.${f.name}", v.to_owned()) } }
+    let fields = page_names(item.link_targets).relink(def.fields, item.fields, item.link_targets)
+    for f in translatable(def.fields) { if fields.get_view(f.name) is .Some(v) { texts.push("f.${f.name}", v.to_owned()) } }
     sha256_hex(texts.finish().encode())
 }
 
-/// The translations a save of `item` stores: those it sends, or without any the ones it had. A new
-/// one starts in step with the main language as it is now.
+/// The translations a save of `item` stores: those it sends, or without any the ones it had.
+/// [[with_sources]] completes them.
 fn kept_translations(item: Item, old: Item, def: ItemType, all: Vec<Language>) -> Option<Vec<ItemTranslation>> fails { Fault } {
     let .Some(sent) = item.translations else { return old.translations.clone() }
     let out: Vec<ItemTranslation> = []
@@ -282,11 +288,29 @@ fn kept_translations(item: Item, old: Item, def: ItemType, all: Vec<Language>) -
         if stored_language(all, t.language)?.len() == 0 { fail .Bad { message: "The main language is the item itself, not a translation" } }
         if out.any({ x => x.language == t.language }) { fail .Bad { message: "${t.language} is listed twice" } }
         out.push(ItemTranslation {
-            language: t.language.clone(), name: t.name.trim(), fields: convert_markup(def.fields, t.fields),
-            source: if t.source.len() > 0 { t.source.clone() } else { item_digest(item, def) },
+            language: t.language.clone(), name: t.name.trim(), fields: convert_markup(def.fields, t.fields), source: t.source.clone(),
         })
     }
     if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// The item's translations, with each that names no source in step with the main language as it is
+/// now. That needs the item's `link_targets`.
+fn with_sources(item: Item, def: ItemType) -> Option<Vec<ItemTranslation>> {
+    let .Some(all) = item.translations else { return .None }
+    let digest = item_digest(item, def)
+    .Some([ItemTranslation { source: if t.source.len() > 0 { t.source.clone() } else { digest.clone() }, ..t.clone() } for t in all])
+}
+
+/// Whether a file's translations of an item say what is stored. One without a source leaves it open.
+fn same_translations(sent: Vec<ItemTranslation>, stored: Vec<ItemTranslation>) -> bool {
+    if sent.len() != stored.len() { return false }
+    for i in 0..sent.len() {
+        let source = if sent[i].source.len() > 0 { sent[i].source.clone() } else { stored[i].source.clone() }
+        let wanted = ItemTranslation { source, ..sent[i].clone() }
+        if wanted != stored[i] { return false }
+    }
+    true
 }
 
 /// Adds the languages an import names that the site does not have yet.

@@ -70,7 +70,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 11, name: "draft aliases", up: DRAFT_ALIASES },
         sql.Migration { version: 12, name: "groups", up: GROUPS },
         sql.Migration { version: 13, name: "scheduled items", up: SCHEDULE_ITEMS },
-        sql.Migration { version: 14, name: "languages", up: LANGUAGES }])?
+        sql.Migration { version: 14, name: "old addresses", up: OLD_ADDRESSES },
+        sql.Migration { version: 15, name: "languages", up: LANGUAGES }])?
 }
 
 /// Shared content that goes live with a scheduled page, as it was when the page was scheduled.
@@ -185,6 +186,22 @@ const GROUPS: str = """
             SELECT jsonb_array_elements_text(paths::jsonb) AS p FROM members WHERE id = member
             UNION
             SELECT jsonb_array_elements_text(g.paths::jsonb) FROM member_groups mg JOIN groups g ON g.id = mg.group_id WHERE mg.member_id = member) x';
+    """
+
+/// Where pages were live before, and who a path leads to. `page_id` has no foreign key, so that a page
+/// back from the trash has its addresses again. History tells where pages were until now. See links.blood.
+const OLD_ADDRESSES: str = """
+    CREATE TABLE old_addresses(path TEXT PRIMARY KEY, page_id TEXT NOT NULL);
+    CREATE INDEX old_addresses_page ON old_addresses(page_id);
+    INSERT INTO old_addresses(path, page_id)
+        SELECT DISTINCT ON (slug) slug, page_id FROM history WHERE event = 'published' AND page_id IS NOT NULL ORDER BY slug, id DESC;
+    CREATE FUNCTION live_page_at_path(wanted TEXT) RETURNS TEXT LANGUAGE sql STABLE AS
+        'SELECT coalesce((SELECT page_id FROM snapshots WHERE slug = wanted), (SELECT page_id FROM live_aliases WHERE path = wanted),
+            (SELECT o.page_id FROM old_addresses o JOIN snapshots s ON s.page_id = o.page_id WHERE o.path = wanted))';
+    CREATE FUNCTION page_at_path(wanted TEXT) RETURNS TEXT LANGUAGE sql STABLE AS
+        'SELECT coalesce((SELECT id FROM pages WHERE slug = wanted), live_page_at_path(wanted),
+            (SELECT id FROM pages WHERE aliases @> to_jsonb(wanted) LIMIT 1),
+            (SELECT o.page_id FROM old_addresses o JOIN pages p ON p.id = o.page_id WHERE o.path = wanted))';
     """
 
 /// Which language each page is in and which pages are versions of one another, read from their

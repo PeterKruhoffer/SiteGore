@@ -33,27 +33,43 @@ pub fn content_of(snap: Snapshot, drafts: bool) -> Content needs { sql.Db } fail
 
 pub fn live_content(slug: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM snapshots WHERE slug = $slug".scalar_opt<str>()? else { return .None }
-    .Some(content_of(from_doc<Snapshot>(doc)?, false)?)
+    let one: Vec<Snapshot> = [from_doc<Snapshot>(doc)?]
+    follow_live(mut one)?
+    .Some(content_of(one[0], false)?)
 }
 
 /// The live version in the language `code` of the page that is live at `slug`.
 pub fn live_content_in(slug: str, code: str) -> Option<Content> needs { sql.Db } fails { sql.Error, Fault } {
-    let language = stored_language(languages()?, code)?
-    let .Some(there) = sql"""
-        SELECT v.slug FROM snapshots s JOIN snapshots v ON v.translation_group = s.translation_group WHERE s.slug = $slug AND v.language = $language
-        """.scalar_opt<str>()? else { return .None }
+    let .Some(there) = version_at(slug, code)? else { return .None }
     live_content(there)?
 }
 
-/// Where a live alias leads.
+priv fn version_at(slug: str, code: str) -> Option<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let language = stored_language(languages()?, code)?
+    sql"""
+        SELECT v.slug FROM snapshots s JOIN snapshots v ON v.translation_group = s.translation_group WHERE s.slug = $slug AND v.language = $language
+        """.scalar_opt<str>()?
+}
+
+/// Where an alias or an earlier address leads for a reader of the language `code`.
+pub fn alias_target_in(path: str, code: str) -> Option<str> needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(slug) = alias_target(path)? else { return .None }
+    if slug == path { return .None }
+    version_at(slug, code)?
+}
+
+/// The live page an alias or an earlier address leads to.
 pub fn alias_target(path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT s.slug FROM live_aliases a JOIN snapshots s ON s.page_id = a.page_id WHERE a.path = $path".scalar_opt<str>()?
+    sql"SELECT slug FROM snapshots WHERE page_id = live_page_at_path($path)".scalar_opt<str>()?
 }
 
 /// The saved draft of a page as it would look live, gaps included. With `drafts`, so are its items.
 pub fn draft_content(id: str, drafts: bool) -> Content needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
-    content_of(snapshot_unchecked(from_doc<Page>(doc)?, known()?)?, drafts)?
+    let k = known()?
+    let page = followed_page(from_doc<Page>(doc)?, k)?
+    page.link_targets = []
+    content_of(snapshot_unchecked(move page, k)?, drafts)?
 }
 
 /// A preview token names one page and expires. It reads nothing without an API key next to it.

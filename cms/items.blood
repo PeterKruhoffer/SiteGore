@@ -45,6 +45,7 @@ pub fn create_item(actor: Actor, type_id: str, name: str) -> Item needs { sql.Db
     let k = known()?
     let .Some(def) = k.item_type(type_id) else { fail .Bad { message: "Choose what kind of content it is" } }
     item.fields = starting_fields(def.fields, k)
+    item.link_targets = find_targets(item_links(item, def), [], k)?
     store_item(actor, item)?
     item
 }
@@ -60,6 +61,8 @@ pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.
     item.type_id = old.type_id.clone()
     item.revision = old.revision + 1
     item.published_revision = old.published_revision
+    item.link_targets = find_targets(item_links(item, def), old.link_targets, k)?
+    item.translations = with_sources(item, def)
     store_item(actor, item)?
     item
 }
@@ -174,6 +177,7 @@ pub fn restore_item(actor: Actor, id: str, entry: i64) -> Item needs { sql.Db, s
     item.name = old.name.clone()
     item.fields = old.fields.clone()
     item.translations = .Some(old.translations ?? [])
+    item.link_targets = old.link_targets.clone()
     save_item(actor, move item)?
 }
 
@@ -227,6 +231,7 @@ pub fn resolve_items(ids: Vec<str>, drafts: bool, language: str = "") -> Vec<Pub
             out.push(item)
         }
     }
+    follow_published(mut out, drafts)?
     out.sort_by { a, b => a.id.cmp(b.id) }
     out
 }
@@ -236,6 +241,7 @@ pub fn published_item(s: ItemSnapshot, language: str = "") -> PublishedItem {
     PublishedItem {
         id: s.item.id.clone(), type_id: s.item.type_id.clone(), name, fields,
         revision: s.item.revision, definitions: site_fields(s.item_type.fields), media: s.media.clone(),
+        link_targets: s.item.link_targets.clone(),
     }
 }
 

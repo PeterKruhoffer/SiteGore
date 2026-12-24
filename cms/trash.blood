@@ -10,6 +10,7 @@ pub struct TrashRow { id: str, kind: str, title: str, slug: str, deleted_by: str
 fn put_in_trash(actor: Actor, kind: str, id: str, title: str, slug: str, doc: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let t = now()
     let _ = sql"DELETE FROM trash WHERE deleted_at < ${t - TRASH_DAYS * 24 * 3600}".exec()?
+    forget_addresses()?
     let _ = sql"""
         INSERT INTO trash(id, kind, title, slug, doc, deleted_by, deleted_at) VALUES($id, $kind, $title, $slug, $doc, ${actor.id}, $t)
         ON CONFLICT (id) DO UPDATE SET title = excluded.title, slug = excluded.slug, doc = excluded.doc, deleted_by = excluded.deleted_by, deleted_at = excluded.deleted_at
@@ -52,6 +53,7 @@ pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.
 pub fn purge_from_trash(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     if sql"DELETE FROM trash WHERE id = $id".exec()? == 0 { fail .Missing }
+    forget_addresses()?
 }
 
 fn trash_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
