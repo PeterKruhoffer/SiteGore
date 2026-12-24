@@ -529,7 +529,7 @@ pub fn slug_or(text: str, fallback: str) -> str {
 pub fn check_definition_fields(fields: Vec<Field>, known: Known, in_group: bool) -> () fails { Fault } {
     let seen: Vec<str> = []
     for f in fields {
-        if !is_field_name(f.name) { fail .Bad { message: "\"${f.name}\" is not a valid field name. Use lowercase letters, numbers and underscores, starting with a letter" } }
+        if !is_field_name(f.name) { fail .Bad { message: "\"${f.name}\" is not a valid field name. Use letters, numbers, underscores and hyphens, starting with a letter" } }
         if seen.contains(f.name) { fail .Bad { message: "Two fields are called ${f.name}" } }
         seen.push(f.name.clone())
         if f.label.trim().len() == 0 { fail .Bad { message: "Field ${f.name} needs a label" } }
@@ -672,10 +672,10 @@ pub fn site_fields(fields: Vec<Field>) -> Vec<Field> {
 }
 
 priv fn is_field_name(name: str) -> bool {
-    if name.len() == 0 || name.len() > 64 || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    if name.len() == 0 || name.len() > 64 || !std.text.is_ascii_alnum(name.byte(0)) || std.text.is_ascii_digit(name.byte(0)) { return false }
     for i in 0..name.len() {
         let b = name.byte(i)
-        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_') { return false }
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false }
     }
     true
 }

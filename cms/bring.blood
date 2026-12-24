@@ -1,0 +1,740 @@
+/// Brings a whole site over from BaddieCore, the CMS that SiteGore is modelled on: definitions, drafts,
+/// shared content, files, addresses, and what is live or scheduled.
+///
+/// bring_source.blood reads the site over BaddieCore's own API into a [[Haul]] and keeps it here. A
+/// check and the real thing both run [[bring_in]] on that same haul, in one transaction under the lock,
+/// so what the check showed is what happens, and a failure leaves nothing behind. Whatever
+/// SiteGore cannot hold as it is becomes a [[BringNote]] about the page it was on.
+namespace sitegore
+
+/// The one site being brought over, the files read ahead for it, and what earlier rounds brought:
+/// `digest` tells whether somebody changed it here since. See [[here_digest]].
+const BRING_OVER: str = """
+    CREATE TABLE bring_over(
+        id INT PRIMARY KEY CHECK (id = 1), run TEXT NOT NULL, source TEXT NOT NULL, started_by TEXT NOT NULL, started_at BIGINT NOT NULL,
+        step TEXT NOT NULL, progress TEXT NOT NULL DEFAULT '', beat_at BIGINT NOT NULL DEFAULT 0, tries BIGINT NOT NULL DEFAULT 0,
+        cookie TEXT NOT NULL DEFAULT '', content_key TEXT NOT NULL DEFAULT '', make_room BOOLEAN NOT NULL DEFAULT false,
+        haul TEXT NOT NULL DEFAULT '', report TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '');
+    CREATE TABLE bring_files(id TEXT PRIMARY KEY, content_type TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL, bytes BYTEA);
+    CREATE TABLE brought(kind TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (kind, id));
+    """
+
+/// What history says of a version that came from there.
+priv const BROUGHT: str = "Brought over from BaddieCore"
+
+@derive(std.Json)
+pub struct HaulSchedule { page_id: str, revision: i64, publish_at: i64, unpublish_at: Option<i64> = .None, error: Option<str> = .None }
+
+@derive(std.Json)
+pub struct HaulExpiry { page_id: str, unpublish_at: i64 }
+
+@derive(std.Json)
+pub struct HaulReview { id: str, status: str }
+
+/// What BaddieCore's `GET /api/admin/bootstrap` answers, as far as SiteGore has a place for it.
+@derive(std.Json)
+pub struct HaulSite {
+    pages: Vec<Page>,
+    templates: Vec<Template>,
+    component_types: Vec<ComponentType>,
+    item_types: Vec<ItemType> = [],
+    items: Vec<Item> = [],
+    media: Vec<Media> = [],
+    reviews: Vec<HaulReview> = [],
+    item_reviews: Vec<HaulReview> = [],
+    schedules: Vec<HaulSchedule> = [],
+    expiries: Vec<HaulExpiry> = [],
+    /// Whether a website of its own shows the pages, rather than BaddieCore itself.
+    app_preview: bool = true,
+}
+
+/// A whole BaddieCore site as it was read.
+@derive(std.Json)
+pub struct Haul {
+    site: HaulSite,
+    live: Vec<Snapshot> = [],
+    live_items: Vec<ItemSnapshot> = [],
+    /// What could not be read.
+    notes: Vec<BringNote> = [],
+}
+
+/// Something that does not come over as it was.
+@derive(Eq, std.Json)
+pub struct BringNote {
+    /// `lost`, `changed`, `kept` as it is here, or `replaced` here.
+    kind: str,
+    /// `page`, `item`, `structure` or `file`.
+    about: str,
+    /// The page's path, or the name of anything else.
+    name: str,
+    what: str,
+}
+
+/// What a check found or an import did.
+@derive(std.Json)
+pub struct BringReport {
+    pages: u64 = 0,
+    live_pages: u64 = 0,
+    scheduled: u64 = 0,
+    items: u64 = 0,
+    live_items: u64 = 0,
+    component_types: u64 = 0,
+    templates: u64 = 0,
+    item_types: u64 = 0,
+    files: u64 = 0,
+    added: u64 = 0,
+    unchanged: u64 = 0,
+    /// Everything that was here already and becomes something else.
+    changes: Vec<Change> = [],
+    notes: Vec<BringNote> = [],
+    /// Pages here that are in the way and may go to the trash when an administrator says so.
+    in_the_way: u64 = 0,
+    app_preview: bool = true,
+    /// Why nothing can come over yet, or "".
+    blocked: str = "",
+}
+
+struct Notes { all: Vec<BringNote> = [] }
+
+fn Notes.add(mut n: Notes, kind: str, about: str, name: str, move what: str) {
+    let note = BringNote { kind: kind.clone(), about: about.clone(), name: name.clone(), what }
+    if !n.all.contains(note) { n.all.push(note) }
+}
+
+/// What goes in: the haul with everything fitted to this installation.
+struct Arrival {
+    bundle: Bundle,
+    live: Vec<Snapshot> = [],
+    live_items: Vec<ItemSnapshot> = [],
+    schedules: Vec<HaulSchedule> = [],
+    /// Pages here that make room: untouched starter pages go, others go to the trash.
+    starters: Vec<str> = [],
+    trash: Vec<str> = [],
+    in_the_way: u64 = 0,
+    notes: Notes = Notes {},
+}
+
+// ---- Fitting values ----
+
+/// BaddieCore takes any text as an ID. One that SiteGore cannot use gets a readable one that is the
+/// same every time, so that everything that names it still does.
+fn safe_id(id: str) -> str {
+    if (try check_import_id(id)).is_ok() { id.clone() } else { "${slug_or(id, "id")}-${sha256_hex(id)[..8]}" }
+}
+
+priv fn safe_ids(ids: Vec<str>) -> Vec<str> { [safe_id(id) for id in ids] }
+
+/// `values` with IDs as [[safe_id]] writes them and without the blanks around addresses and dates,
+/// which BaddieCore ignores.
+priv fn tidy(defs: Vec<Field>, values: std.json.Value) -> std.json.Value {
+    let .Object { keys, values: vals } = values else { return empty_fields() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        match defs.find({ d => d.name == keys[i] }) {
+            .Some(def) => out.push(keys[i], tidy_value(def, vals[i])),
+            .None => out.push(keys[i], vals[i].clone()),
+        }
+    }
+    out.finish()
+}
+
+priv fn tidy_value(def: Field, value: std.json.Value) -> std.json.Value {
+    let raw = value.as_str() ?? ""
+    match def.kind {
+        .Url | .Media | .File | .Date if value.is_str() => std.json.Value.Str(raw.trim()),
+        .Richtext if raw.trim().starts_with("{") => std.json.Value.Str(raw.trim()),
+        .Page | .Item if raw.len() > 0 => std.json.Value.Str(safe_id(raw)),
+        .Items | .Group if value.is_array() => {
+            let out: Vec<str> = []
+            for i in 0..value.len() {
+                let .Some(entry) = value.at_view(i) else { break }
+                out.push(if def.kind == .Group { tidy(def.fields, entry).encode() } else { std.json.Value.Str(safe_id(entry.as_str() ?? "")).encode() })
+            }
+            std.json.Value.parse("[${std.text.join(out, ",")}]") ?? value.clone()
+        },
+        _ => value.clone(),
+    }
+}
+
+/// `values` without the one at `path`, such as `title` or `cards/0/title`.
+fn without_value(values: std.json.Value, path: str) -> std.json.Value {
+    let cut = path.find("/") ?? path.len()
+    let head: str = path[0..cut].clone()
+    let rest: str = if cut < path.len() { path[cut + 1..].clone() } else { "" }
+    if values.is_array() {
+        let at = std.num.parse_u64(head) ?? values.len()
+        let out: Vec<str> = []
+        for i in 0..values.len() {
+            let .Some(entry) = values.at_view(i) else { break }
+            if i != at { out.push(entry.encode()) } else if rest.len() > 0 { out.push(without_value(entry, rest).encode()) }
+        }
+        return std.json.Value.parse("[${std.text.join(out, ",")}]") ?? values.clone()
+    }
+    let .Object { keys, values: vals } = values else { return values.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != head { out.push(keys[i], vals[i].clone()) } else if rest.len() > 0 { out.push(keys[i], without_value(vals[i], rest)) }
+    }
+    out.finish()
+}
+
+/// The names in `values` that no field has, because the field could not come along.
+priv fn stray_names(defs: Vec<Field>, values: std.json.Value) -> Vec<str> {
+    let .Object { keys, values: vals } = values else { return [] }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let .Some(def) = defs.find({ d => d.name == keys[i] }) else { out.push(keys[i].clone()); continue }
+        if def.kind != .Group { continue }
+        for j in 0..vals[i].len() {
+            let .Some(entry) = vals[i].at_view(j) else { break }
+            for name in stray_names(def.fields, entry) { out.push("${keys[i]}/$j/$name") }
+        }
+    }
+    out
+}
+
+// ---- Fitting definitions ----
+
+/// The fields SiteGore can hold. `owner` is the definition as notes name it.
+priv fn fit_fields(fields: Vec<Field>, k: Known, owner: str, source: str, in_group: bool, mut notes: Notes) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for f in fields {
+        let next = f.clone()
+        next.item_types = [safe_id(id) for id in f.item_types if k.item_type(safe_id(id)) is .Some(_)]
+        if f.kind == .Group { next.fields = fit_fields(f.fields, k, owner, source, true, mut notes) }
+        if f.richtext is .Some(had) {
+            // The icon's picture is gone from the library there too, and its texts still name it.
+            let rt = had.clone()
+            for icon in mut rt.icons {
+                let .Some(id) = is_media_path(icon.src) else { continue }
+                if k.is_image(id) { continue }
+                notes.add("changed", "structure", owner, "The picture of the icon ${icon.label} is not in BaddieCore's library. Choose another one")
+                icon.src = "$source${icon.src}"
+            }
+            next.richtext = .Some(rt)
+        }
+        match (try check_definition_fields([next.clone()], k, in_group)) {
+            .Ok(_) => out.push(next),
+            .Err(why) => notes.add("lost", "structure", owner, "The field ${f.label}, and what pages hold in it. ${fault_text(why)}"),
+        }
+    }
+    out
+}
+
+priv fn fit_regions(regions: Vec<Region>) -> Vec<Region> { [Region { allowed_component_types: safe_ids(r.allowed_component_types), ..r.clone() } for r in regions] }
+
+fn fault_text(f: Fault) -> str {
+    match f {
+        .Bad { message } | .Forbidden { message } | .Conflict { message } | .Unavailable { message } => message.clone(),
+        .Missing => "It is gone",
+    }
+}
+
+priv fn note_id(mut notes: Notes, owner: str, id: str) {
+    if safe_id(id) != id { notes.add("changed", "structure", owner, "Its ID becomes ${safe_id(id)}, because SiteGore's IDs hold only letters, numbers, hyphens and underscores. A website that looks for \"$id\" needs the new one") }
+}
+
+// ---- What is here already ----
+
+@derive(sql.Row)
+priv struct DigestRow { kind: str, id: str, digest: str }
+
+/// Names everything about one thing that this installation holds: the draft, and for pages and
+/// shared content what is live and scheduled. `.None` when it is not here.
+fn here_digest(kind: str, id: str) -> Option<str> needs { sql.Db } fails { sql.Error, Fault } {
+    if kind == "page" {
+        let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $id".scalar_opt<str>()? else { return .None }
+        let when = sql"SELECT coalesce((SELECT 'until ' || unpublish_at FROM snapshots WHERE page_id = $id), '') || coalesce((SELECT 'from ' || publish_at || doc FROM schedules WHERE page_id = $id), '')".scalar<str>()?
+        return .Some(sha256_hex("${std.json.encode<Page>(Page { link_targets: [], ..from_doc<Page>(doc)? })} ${live_here(id)?} $when"))
+    }
+    if kind == "item" {
+        let .Some(doc) = sql"SELECT doc FROM items WHERE id = $id".scalar_opt<str>()? else { return .None }
+        return .Some(sha256_hex("${std.json.encode<Item>(Item { link_targets: [], ..from_doc<Item>(doc)? })} ${live_item_here(id)?}"))
+    }
+    if kind == "media" {
+        return match sql"SELECT alt || chr(10) || folder FROM media WHERE id = $id".scalar_opt<str>()? { .Some(text) => .Some(sha256_hex(text)), .None => .None }
+    }
+    match sql"SELECT doc FROM definitions WHERE kind = $kind AND id = $id".scalar_opt<str>()? { .Some(doc) => .Some(sha256_hex(doc)), .None => .None }
+}
+
+/// The live version of a page as [[live_form]] writes it, or "".
+priv fn live_here(id: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    match sql"SELECT doc FROM snapshots WHERE page_id = $id".scalar_opt<str>()? { .Some(doc) => live_form(from_doc<Snapshot>(doc)?), .None => "" }
+}
+
+priv fn live_form(snap: Snapshot) -> str {
+    std.json.encode<Snapshot>(Snapshot { page: Page { link_targets: [], published_revision: .Some(snap.page.revision), ..snap.page.clone() }, ..snap.clone() })
+}
+
+priv fn live_item_here(id: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    match sql"SELECT doc FROM live_items WHERE item_id = $id".scalar_opt<str>()? { .Some(doc) => live_item_form(from_doc<ItemSnapshot>(doc)?), .None => "" }
+}
+
+priv fn live_item_form(snap: ItemSnapshot) -> str {
+    std.json.encode<ItemSnapshot>(ItemSnapshot { item: Item { link_targets: [], published_revision: .Some(snap.item.revision), ..snap.item.clone() }, ..snap.clone() })
+}
+
+/// What earlier rounds brought and nobody has changed here since, and what somebody has.
+priv struct Earlier { same: Set<str>, edited: Set<str> }
+
+priv fn earlier() -> Earlier needs { sql.Db } fails { sql.Error, Fault } {
+    let out = Earlier { same: Set.new<str>(), edited: Set.new<str>() }
+    for row in sql"SELECT kind, id, digest FROM brought".query_as<DigestRow>()? {
+        let .Some(now) = here_digest(row.kind, row.id)? else { continue }
+        let key = "${row.kind} ${row.id}"
+        let _ = if now == row.digest { out.same.insert(key) } else { out.edited.insert(key) }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct HeldRow { path: str, id: str }
+
+/// Every address in use here, by a draft or on the live site, and by which pages.
+priv fn held_paths() -> Map<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let out = Map.new<str, Vec<str>>()
+    for row in sql"""
+        SELECT slug AS path, id FROM pages UNION SELECT jsonb_array_elements_text(aliases), id FROM pages
+        UNION SELECT slug, page_id FROM snapshots UNION SELECT path, page_id FROM live_aliases
+        """.query_as<HeldRow>()? { hold(mut out, row.path, row.id) }
+    out
+}
+
+priv fn hold(mut held: Map<str, Vec<str>>, path: str, id: str) {
+    let ids = held.get_cloned(path) ?? []
+    if !ids.contains(id) { ids.push(id.clone()) }
+    held.insert(path.clone(), ids)
+}
+
+priv const KEPT: str = "It was changed here after it was brought over, so it stays as it is here"
+
+// ---- Fitting it all together ----
+
+/// Fits the haul to what is here. `k` is what is here now, files of the haul included.
+fn arrange(h: Haul, k: Known, source: str, make_room: bool) -> Arrival needs { sql.Db } fails { sql.Error, Fault } {
+    let a = Arrival { bundle: Bundle {} }
+    a.notes.all = h.notes.clone()
+    let before = earlier()?
+    let next = Known { component_types: k.component_types.clone(), templates: k.templates.clone(), item_types: k.item_types.clone(), items: k.items.clone(), media: k.media.clone() }
+
+    // Definitions, which must know of each other before their fields are checked.
+    let item_types = [t.clone() for t in h.site.item_types if !stays(before, ITEM_TYPE, safe_id(t.id), "structure", "${t.name} (shared content)", mut a.notes)]
+    for t in item_types {
+        next.item_types.retain({ x => x.id != safe_id(t.id) })
+        next.item_types.push(ItemType { id: safe_id(t.id), ..t.clone() })
+    }
+    let component_types = [t.clone() for t in h.site.component_types if !stays(before, COMPONENT_TYPE, safe_id(t.id), "structure", "${t.name} (component)", mut a.notes)]
+    for t in component_types {
+        next.component_types.retain({ x => x.id != safe_id(t.id) })
+        next.component_types.push(ComponentType { id: safe_id(t.id), ..t.clone() })
+    }
+    for t in item_types {
+        let owner = "${t.name} (shared content)"
+        note_id(mut a.notes, owner, t.id)
+        let def = ItemType { id: safe_id(t.id), fields: fit_fields(t.fields, next, owner, source, false, mut a.notes), ..t.clone() }
+        note_replaced(k.item_type(def.id).map({ move old => std.json.encode<ItemType>(old) }), std.json.encode<ItemType>(def), before, ITEM_TYPE, def.id, owner, mut a.notes)
+        a.bundle.item_types.push(def)
+    }
+    for t in component_types {
+        let owner = "${t.name} (component)"
+        note_id(mut a.notes, owner, t.id)
+        let def = ComponentType { id: safe_id(t.id), regions: fit_regions(t.regions), fields: fit_fields(t.fields, next, owner, source, false, mut a.notes), ..t.clone() }
+        note_replaced(k.component_type(def.id).map({ move old => std.json.encode<ComponentType>(old) }), std.json.encode<ComponentType>(def), before, COMPONENT_TYPE, def.id, owner, mut a.notes)
+        a.bundle.component_types.push(def)
+    }
+    for t in h.site.templates {
+        let owner = "${t.name} (template)"
+        if stays(before, TEMPLATE, safe_id(t.id), "structure", owner, mut a.notes) { continue }
+        note_id(mut a.notes, owner, t.id)
+        let def = Template { id: safe_id(t.id), regions: fit_regions(t.regions), fields: fit_fields(t.fields, next, owner, source, false, mut a.notes), ..t.clone() }
+        note_replaced(k.template(def.id).map({ move old => std.json.encode<Template>(old) }), std.json.encode<Template>(def), before, TEMPLATE, def.id, owner, mut a.notes)
+        a.bundle.templates.push(def)
+    }
+    for t in a.bundle.item_types {
+        next.item_types.retain({ x => x.id != t.id })
+        next.item_types.push(t.clone())
+    }
+    for t in a.bundle.component_types {
+        next.component_types.retain({ x => x.id != t.id })
+        next.component_types.push(t.clone())
+    }
+    for t in a.bundle.templates {
+        next.templates.retain({ x => x.id != t.id })
+        next.templates.push(t.clone())
+    }
+
+    // Who comes, before any reference is checked.
+    let items: Vec<Item> = []
+    for item in h.site.items {
+        let id = safe_id(item.id)
+        if stays(before, "item", id, "item", item.name, mut a.notes) { continue }
+        if k.items.get_cloned(id) is .Some(kind) {
+            if kind != safe_id(item.type_id) || (!before.same.contains("item $id") && !make_room) {
+                a.notes.add("lost", "item", item.name, "Other shared content here has the ID $id")
+                a.in_the_way += 1
+                continue
+            }
+        }
+        next.items.insert(id.clone(), safe_id(item.type_id))
+        items.push(Item { id, type_id: safe_id(item.type_id), ..item.clone() })
+    }
+    choose_pages(h, k, before, make_room, mut a)?
+    for id in k.pages.items_view() { if !a.starters.contains(id) && !a.trash.contains(id) { let _ = next.pages.insert(id.clone()) } }
+    for page in a.bundle.pages { let _ = next.pages.insert(page.id.clone()) }
+
+    for item in mut items {
+        let .Some(def) = next.item_type(item.type_id) else { continue }
+        item.fields = tidy(def.fields, item.fields)
+        for name in stray_names(def.fields, item.fields) { item.fields = without_value(item.fields, name) }
+        for p in check_item(item, def, next) {
+            if p.missing { continue }
+            a.notes.add("lost", "item", item.name, p.message.clone())
+            item.fields = without_value(item.fields, p.field)
+        }
+    }
+    a.bundle.items = items
+    for page in mut a.bundle.pages { fit_page(mut page, next, mut a.notes) }
+
+    // What is live stays as it was published, definitions included.
+    for snap in h.live_items {
+        let id = safe_id(snap.item.id)
+        if !a.bundle.items.any({ i => i.id == id }) { continue }
+        let kind = ItemType { id: safe_id(snap.item_type.id), fields: safe_fields(snap.item_type.fields), ..snap.item_type.clone() }
+        let item = Item { id, type_id: kind.id.clone(), fields: tidy(kind.fields, snap.item.fields), ..snap.item.clone() }
+        a.live_items.push(ItemSnapshot { item, item_type: kind, media: snap.media.clone() })
+    }
+    let coming = Set.new<str>()
+    for page in a.bundle.pages { let _ = coming.insert(page.id.clone()) }
+    for s in h.site.schedules {
+        let id = safe_id(s.page_id)
+        if !coming.contains(id) { continue }
+        let .Some(page) = a.bundle.pages.find({ p => p.id == id }) else { continue }
+        if s.error is .Some(why) {
+            a.notes.add("lost", "page", page.slug, "Its scheduled publication, which had failed in BaddieCore: $why")
+        } else if s.revision != page.revision {
+            a.notes.add("lost", "page", page.slug, "Its scheduled publication. It holds an earlier version than the draft, and BaddieCore does not hand that version out. Schedule the page again")
+        } else { a.schedules.push(HaulSchedule { page_id: id, ..s.clone() }) }
+    }
+    for r in h.site.reviews {
+        if r.status != "submitted" { continue }
+        if a.bundle.pages.find({ p => p.id == safe_id(r.id) }) is .Some(page) { a.notes.add("lost", "page", page.slug, "Its place in the review queue. Send it for review again") }
+    }
+    for r in h.site.item_reviews {
+        if r.status != "submitted" { continue }
+        if a.bundle.items.find({ i => i.id == safe_id(r.id) }) is .Some(item) { a.notes.add("lost", "item", item.name, "Its place in the review queue. Send it for review again") }
+    }
+    a
+}
+
+/// Whether something brought earlier stays as somebody has changed it here since.
+priv fn stays(before: Earlier, kind: str, id: str, about: str, name: str, mut notes: Notes) -> bool {
+    if !before.edited.contains("$kind $id") { return false }
+    notes.add("kept", about, name, KEPT.clone())
+    true
+}
+
+priv fn note_replaced(old: Option<str>, new: str, before: Earlier, kind: str, id: str, owner: str, mut notes: Notes) {
+    let .Some(had) = old else { return }
+    if had != new && !before.same.contains("$kind $id") { notes.add("replaced", "structure", owner, "This site has one with the ID $id, which becomes BaddieCore's") }
+}
+
+/// A published definition's fields, whose IDs must match those of the content.
+priv fn safe_fields(fields: Vec<Field>) -> Vec<Field> { [Field { item_types: safe_ids(f.item_types), fields: safe_fields(f.fields), ..f.clone() } for f in fields] }
+
+/// Chooses the pages that come, and their live versions, by address: one page here holds an address,
+/// whether its draft does or its live version.
+priv fn choose_pages(h: Haul, k: Known, before: Earlier, make_room: bool, mut a: Arrival) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let pages: Vec<Page> = []
+    let live = Map.new<str, Snapshot>()
+    for snap in h.live { live.insert(safe_id(snap.page.id), snap.clone()) }
+    let starter = sql"SELECT id FROM pages WHERE id = 'home' AND revision = 1 AND published_revision IS NULL AND updated_by = 'sitegore'".scalar_opt<str>()? ?? ""
+    let coming = Set.new<str>()
+    for page in h.site.pages {
+        let id = safe_id(page.id)
+        if stays(before, "page", id, "page", page.slug, mut a.notes) { continue }
+        if k.pages.contains(id) && !before.same.contains("page $id") {
+            if id == starter { a.starters.push(id.clone()) } else if !make_room {
+                a.notes.add("lost", "page", page.slug, "Another page here has the ID $id")
+                a.in_the_way += 1
+                continue
+            }
+        }
+        let _ = coming.insert(id.clone())
+        pages.push(Page { id, template_id: safe_id(page.template_id), ..page.clone() })
+    }
+    let held = held_paths()?
+
+    // A page left out here keeps the address it has, which may leave out another.
+    let settled = false
+    while !settled {
+        settled = true
+        let kept: Vec<Page> = []
+        for page in pages {
+            let next = page.clone()
+            let out = false
+            let wanted: Vec<str> = [page.slug.clone()]
+            if live.get_view(page.id) is .Some(snap) { if !wanted.contains(snap.page.slug) { wanted.push(snap.page.slug.clone()) } }
+            let aliases = page.aliases.clone()
+            if live.get_view(page.id) is .Some(snap) { for alias in snap.page.aliases { if !aliases.contains(alias) { aliases.push(alias.clone()) } } }
+            for i in 0..wanted.len() + aliases.len() {
+                let path = if i < wanted.len() { wanted[i].clone() } else { aliases[i - wanted.len()].clone() }
+                for holder in held.get_cloned(path) ?? [] {
+                    if out || holder == page.id || coming.contains(holder) || a.trash.contains(holder) || a.starters.contains(holder) { continue }
+                    if holder == starter { a.starters.push(holder.clone()); continue }
+                    let title = sql"SELECT title FROM pages WHERE id = $holder".scalar<str>()?
+                    if make_room && !before.edited.contains("page $holder") && !before.same.contains("page $holder") && nobody_names(holder, k)? {
+                        a.trash.push(holder.clone())
+                        a.notes.add("replaced", "page", path, "$title, which is here now, goes to the trash. It can be restored for $TRASH_DAYS days")
+                        continue
+                    }
+                    a.in_the_way += 1
+                    if i >= wanted.len() {
+                        next.aliases.retain({ x => x != path })
+                        if live.get_cloned(page.id) is .Some(snap) {
+                            snap.page.aliases.retain({ x => x != path })
+                            live.insert(page.id.clone(), snap)
+                        }
+                        a.notes.add("lost", "page", page.slug, "The extra address $path, which $title has here")
+                    } else {
+                        a.notes.add("lost", "page", page.slug, "The whole page. $title has the address $path here")
+                        out = true
+                    }
+                }
+            }
+            if out {
+                let _ = coming.remove(page.id)
+                settled = false
+            } else { kept.push(next) }
+        }
+        pages = kept
+    }
+
+    // BaddieCore lets a draft take the address that another page has left in its draft but is still
+    // live at. SiteGore does not, and what is live goes first.
+    let taken = held.clone()
+    for page in pages { for path in [page.slug.clone()] { hold(mut taken, path, page.id) } }
+    let live_at = Map.new<str, str>()
+    for page in pages {
+        let .Some(snap) = live.get_view(page.id) else { continue }
+        live_at.insert(snap.page.slug.clone(), page.id.clone())
+        for alias in snap.page.aliases { live_at.insert(alias.clone(), page.id.clone()) }
+    }
+    for page in mut pages {
+        let owner = live_at.get_cloned(page.slug) ?? page.id
+        if owner == page.id { continue }
+        let slug = "${page.slug}-2"
+        loop (n: u64 = 3) {
+            if !taken.contains(slug) && !live_at.contains(slug) { break }
+            slug = "${page.slug}-$n"
+            continue(n + 1)
+        }
+        a.notes.add("changed", "page", page.slug, "Its draft comes to $slug, because another page is still live at ${page.slug}. Publish that page's move, then move this one back")
+        page.slug = slug.clone()
+        page.aliases.retain({ x => x != slug })
+        hold(mut taken, slug, page.id)
+    }
+    for page in pages {
+        let .Some(snap) = live.get_cloned(page.id) else { continue }
+        snap.page = Page { id: page.id.clone(), template_id: safe_id(snap.page.template_id), ..snap.page.clone() }
+        snap.template = Template { id: safe_id(snap.template.id), fields: safe_fields(snap.template.fields), regions: fit_regions(snap.template.regions), ..snap.template.clone() }
+        snap.component_types = [ComponentType { id: safe_id(t.id), fields: safe_fields(t.fields), regions: fit_regions(t.regions), ..t.clone() } for t in snap.component_types]
+        snap.page.fields = tidy(snap.template.fields, snap.page.fields)
+        let types = snap.component_types.clone()
+        for c in mut snap.page.components {
+            c.type_id = safe_id(c.type_id)
+            if types.find({ t => t.id == c.type_id }) is .Some(def) { c.fields = tidy(def.fields, c.fields) }
+        }
+        a.live.push(snap)
+    }
+    a.bundle.pages = pages
+}
+
+/// Whether no draft here links to the page in a page field, which would break if the page went.
+priv fn nobody_names(id: str, k: Known) -> bool needs { sql.Db } fails { sql.Error, Fault } {
+    draft_users(k, { refs => refs.pages.contains(id) })?.len() == 0
+}
+
+/// Takes from the draft what SiteGore cannot hold, with a note about each thing.
+priv fn fit_page(mut page: Page, k: Known, mut notes: Notes) {
+    let template = k.template(page.template_id) ?? Template { id: "", name: "" }
+    page.fields = tidy(template.fields, page.fields)
+    for name in stray_names(template.fields, page.fields) {
+        notes.add("lost", "page", page.slug, "What it holds in the page field $name, which could not come along")
+        page.fields = without_value(page.fields, name)
+    }
+    for c in mut page.components {
+        c.type_id = safe_id(c.type_id)
+        let .Some(def) = k.component_type(c.type_id) else { continue }
+        c.fields = tidy(def.fields, c.fields)
+        for name in stray_names(def.fields, c.fields) {
+            notes.add("lost", "page", page.slug, "What a ${def.name} holds in the field $name, which could not come along")
+            c.fields = without_value(c.fields, name)
+        }
+    }
+    // Taking one thing away can uncover another, such as a component inside one that went.
+    for _ in 0..1000 {
+        let problems = [p.clone() for p in check_page(page, k) if !p.missing]
+        if problems.len() == 0 { return }
+        let p = problems[0].clone()
+        let name = match page.components.find({ c => c.id == p.at }) {
+            .Some(c) => match k.component_type(c.type_id) { .Some(def) => def.name.clone(), .None => c.type_id.clone() },
+            .None => "",
+        }
+        if p.field == "seo.image" { page.seo.image = .None }
+        else if p.at.len() == 0 && p.field.len() > 0 { page.fields = without_value(page.fields, p.field) }
+        else if p.field.len() > 0 {
+            for c in mut page.components { if c.id == p.at { c.fields = without_value(c.fields, p.field) } }
+        } else {
+            // A component that cannot be where it is goes with everything inside it.
+            let gone = if p.at.len() > 0 { inside_of(page.components, p.at) } else { [c.id.clone() for c in page.components] }
+            if p.at.len() > 0 { gone.push(p.at.clone()) }
+            page.components.retain({ c => !gone.contains(c.id) })
+        }
+        notes.add("lost", "page", page.slug, if name.len() == 0 { p.message } else if p.field.len() > 0 { "In a $name: ${p.message}" } else { "A $name. ${p.message}" })
+    }
+}
+
+// ---- Bringing it in ----
+
+/// Puts the haul in this installation. The caller holds a transaction under the lock, and rolls it
+/// back for a check. `with_bytes` is false for a check, which does not need the files' bytes.
+fn bring_in(actor: Actor, h: Haul, source: str, make_room: bool, with_bytes: bool) -> BringReport
+    needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    need_admin(actor)?
+    let report = BringReport { app_preview: h.site.app_preview }
+    let unread = Notes {}
+    for m in h.site.media {
+        if bring_file(actor, m, with_bytes, mut report, mut unread)? { report.files += 1 }
+    }
+    let a = arrange(h, known()?, source, make_room)?
+    for n in unread.all { a.notes.all.push(n.clone()) }
+    report.in_the_way = a.in_the_way
+
+    // An untouched starter page was nobody's work. Any other page can come back from the trash.
+    for id in a.trash {
+        let page = load_page(actor, id)?
+        unpublish_page(actor, id, "")?
+        put_in_trash(actor, "page", id, page.title, page.slug, std.json.encode<Page>(page))?
+        let _ = sql"DELETE FROM pages WHERE id = $id".exec()?
+    }
+    for id in a.starters { let _ = sql"DELETE FROM pages WHERE id = $id".exec()? }
+    // Pages that trade addresses first leave the ones they are live at.
+    for snap in a.live {
+        for path in snap.page.all_paths() {
+            let holder = sql"SELECT page_id FROM snapshots WHERE page_id <> ${snap.page.id} AND (slug = $path OR page_id IN (SELECT page_id FROM live_aliases WHERE path = $path))".scalar_opt<str>()?
+            if holder is .Some(id) { let _ = sql"DELETE FROM snapshots WHERE page_id = $id".exec()? }
+        }
+    }
+
+    report.component_types = a.bundle.component_types.len()
+    report.templates = a.bundle.templates.len()
+    report.item_types = a.bundle.item_types.len()
+    report.items = a.bundle.items.len()
+    report.pages = a.bundle.pages.len()
+    let plan = import_bundle(actor, a.bundle.clone(), false, true)?
+    report.unchanged += plan.unchanged
+    for c in plan.changes { if c.change == "add" { report.added += 1 } else { report.changes.push(c.clone()) } }
+
+    let k = known()?
+    let live_items = Set.new<str>()
+    for snap in a.live_items {
+        let _ = live_items.insert(snap.item.id.clone())
+        report.live_items += 1
+        if live_item_here(snap.item.id)? != live_item_form(snap) { item_live(actor.id, snap.clone(), BROUGHT)? }
+    }
+    for item in a.bundle.items {
+        if !live_items.contains(item.id) && load_item(item.id)?.published_revision is .Some(_) {
+            unpublish_item(actor, item.id)?
+            report.changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "take offline" })
+        }
+    }
+
+    let live = Set.new<str>()
+    for snap in a.live {
+        let id = snap.page.id.clone()
+        let until = match h.site.expiries.find({ e => safe_id(e.page_id) == id }) { .Some(e) => Option.Some(e.unpublish_at), .None => Option<i64>.None }
+        if (until ?? std.i64.MAX) <= now() {
+            a.notes.add("changed", "page", snap.page.slug, "It comes as a draft, because its time online ended after BaddieCore was read")
+            continue
+        }
+        let _ = live.insert(id.clone())
+        report.live_pages += 1
+        if live_here(id)? != live_form(snap) { go_live(actor.id, snap.clone(), until, BROUGHT)? }
+        let _ = sql"UPDATE snapshots SET unpublish_at = $until WHERE page_id = $id AND unpublish_at IS DISTINCT FROM $until".exec()?
+    }
+    for page in a.bundle.pages {
+        let _ = sql"DELETE FROM schedules WHERE page_id = ${page.id}".exec()?
+        if live.contains(page.id) { continue }
+        if sql"SELECT 1::bigint FROM snapshots WHERE page_id = ${page.id}".scalar_opt<i64>()? is .Some(_) {
+            unpublish_page(actor, page.id, BROUGHT)?
+            report.changes.push(Change { kind: "page", id: page.id.clone(), name: page.slug.clone(), change: "take offline" })
+        }
+    }
+    // Every page is where it belongs now, so each link can find the page it leads to.
+    note_links()?
+    for s in a.schedules {
+        let page = load_page(actor, s.page_id)?
+        if s.publish_at <= now() {
+            a.notes.add("lost", "page", page.slug, "Its scheduled publication, whose time has passed since BaddieCore was read. Publish the page")
+            continue
+        }
+        let why = try {
+            publish_page(actor, s.page_id, page.revision, .Some(s.publish_at), s.unpublish_at, .Some(k.clone()))?
+            ""
+        } catch {
+            Fault.Bad { message } | Fault.Conflict { message } => message,
+            _ => ?,
+        }
+        if why.len() == 0 { report.scheduled += 1 } else { a.notes.add("lost", "page", page.slug, "Its scheduled publication. $why") }
+    }
+    remember_brought(h, a)?
+    report.notes = a.notes.all.clone()
+    report
+}
+
+/// The page's address and its aliases.
+priv fn Page.all_paths(p: Page) -> Vec<str> {
+    let out: Vec<str> = [p.slug.clone()]
+    for alias in p.aliases { out.push(alias.clone()) }
+    out
+}
+
+/// Adds one file to the library, from those read ahead. False when it was not handed out.
+priv fn bring_file(actor: Actor, m: Media, with_bytes: bool, mut report: BringReport, mut notes: Notes) -> bool needs { Files, sql.Db } fails { sql.Error, Fault } {
+    if sql"SELECT size FROM media WHERE id = ${m.id}".scalar_opt<i64>()? is .Some(size) {
+        if size != m.size { fail .Conflict { message: "Another file here has the ID of ${m.filename}, ${m.id}" } }
+        let had = sql"SELECT digest FROM brought WHERE kind = 'media' AND id = ${m.id}".scalar_opt<str>()?
+        let same = sql"SELECT 1::bigint FROM media WHERE id = ${m.id} AND alt = ${m.alt.trim()} AND folder = ${m.folder.trim()}".scalar_opt<i64>()? is .Some(_)
+        if same { report.unchanged += 1 } else if had is .Some(_) && had != here_digest("media", m.id)? { notes.add("kept", "file", m.filename, "Its description or folder. $KEPT") } else {
+            let _ = sql"UPDATE media SET alt = ${m.alt.trim()}, folder = ${m.folder.trim()} WHERE id = ${m.id}".exec()?
+            report.changes.push(Change { kind: "media", id: m.id.clone(), name: m.filename.clone(), change: "update" })
+        }
+        return true
+    }
+    let name = clean_filename(m.filename)
+    if name != m.filename { notes.add("changed", "file", m.filename, "Its name becomes $name") }
+    let added = sql"""
+        INSERT INTO media(id, filename, content_type, size, alt, folder, uploaded_by, created_at, sha256)
+        SELECT id, $name, content_type, size, ${m.alt.trim()}, ${m.folder.trim()}, ${actor.id}, ${m.created_at}, sha256 FROM bring_files WHERE id = ${m.id}
+        """.exec()?
+    if added == 0 { return false }
+    if with_bytes { let _ = sql"INSERT INTO media_bytes(media_id, bytes) SELECT id, bytes FROM bring_files WHERE id = ${m.id} AND bytes IS NOT NULL".exec()? }
+    report.added += 1
+    true
+}
+
+/// Remembers what came and how it is here now, so that another round knows what was changed since.
+priv fn remember_brought(h: Haul, a: Arrival) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    for m in h.site.media { if !a.notes.all.any({ n => n.kind == "kept" && n.about == "file" && n.name == m.filename }) { remember("media", m.id)? } }
+    for t in a.bundle.item_types { remember(ITEM_TYPE, t.id)? }
+    for t in a.bundle.component_types { remember(COMPONENT_TYPE, t.id)? }
+    for t in a.bundle.templates { remember(TEMPLATE, t.id)? }
+    for i in a.bundle.items { remember("item", i.id)? }
+    for p in a.bundle.pages { remember("page", p.id)? }
+}
+
+priv fn remember(kind: str, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(digest) = here_digest(kind, id)? else { return }
+    let _ = sql"INSERT INTO brought(kind, id, digest) VALUES($kind, $id, $digest) ON CONFLICT (kind, id) DO UPDATE SET digest = excluded.digest".exec()?
+}

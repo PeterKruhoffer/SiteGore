@@ -275,6 +275,12 @@ fn note_item_targets(id: str, k: Known) -> () needs { sql.Db } fails { sql.Error
 /// Does that once for everything an older version of the CMS stored.
 pub fn note_old_links() -> () needs { sql.Db } fails { sql.Error, Fault } {
     if setting("links_noted")? == "yes" { return }
+    note_links()?
+    set_setting("links_noted", "yes")?
+}
+
+/// Finds the linked page of every link that does not say it yet, in drafts and in what is live.
+fn note_links() -> () needs { sql.Db } fails { sql.Error, Fault } {
     let k = known()?
     for id in sql.column<str>(sql"SELECT id FROM pages")? { note_page_targets(id, k)? }
     for id in sql.column<str>(sql"SELECT id FROM items")? { note_item_targets(id, k)? }
@@ -292,7 +298,6 @@ pub fn note_old_links() -> () needs { sql.Db } fails { sql.Error, Fault } {
         snap.item.link_targets = targets
         let _ = sql"UPDATE live_items SET doc = ${std.json.encode<ItemSnapshot>(snap)} WHERE item_id = $id".exec()?
     }
-    set_setting("links_noted", "yes")?
 }
 
 /// Remembers the address the page is live at, just before it leaves it for `next`, "" for none.

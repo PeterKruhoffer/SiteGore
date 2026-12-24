@@ -1,0 +1,153 @@
+/// The admin's screen for bringing a site over from BaddieCore: where it is, what a check found, and
+/// what came. bring_source.blood does the work, apart from any request, and this shows how it stands.
+namespace sitegore
+
+fn bring_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+    let row = bring_row()?
+    let body = match row {
+        .None => bring_form(ctx, "", ""),
+        .Some(b) => if b.working() { bring_progress(ctx, b) } else if b.step == "failed" { bring_form(ctx, b.source, b.error) }
+            else { bring_result(ctx, b, std.json.decode<BringReport>(b.report) ?? BringReport { blocked: "What the check found cannot be read. Start again" }) },
+    }
+    screen(ctx, "Bring a site over from BaddieCore", "/admin/connect", false, kit.html"""
+        <header class="head"><a class="back" href="/admin/transfer" aria-label="Export and import">${icon("back")}</a><h1>Bring a site over from BaddieCore</h1></header>$body
+        """)
+}
+
+priv fn bring_form(ctx: Ctx, source: str, error: str) -> kit.html.Html {
+    let failed = kit.html.when(error.len() > 0, kit.html"<section class=\"box\" role=\"status\"><h2>That did not work</h2><p>$error</p><p class=\"hint\">Nothing here was changed.</p></section>")
+    kit.html"""
+        $failed<section class="box"><h2>Where is it?</h2>
+        <p class="hint">SiteGore reads the whole site first and shows what would come over and what would not. Nothing changes here until you say so, and nothing changes in BaddieCore at all.</p>
+        <form method="post" action="/admin/bring">${token(ctx)}
+        <label class="field"><span>BaddieCore's address</span><input name="address" type="url" value="$source" required placeholder="https://cms.example.com"></label>
+        <label class="field"><span>Username of an administrator there</span><input name="username" required autocomplete="off"></label>
+        <label class="field"><span>Password</span><input name="password" type="password" required autocomplete="off"></label>
+        <label class="field"><span>Content API key</span><input name="key" type="password" autocomplete="off"><small>Only when BaddieCore feeds a separate website: the value of BADDIE_CONTENT_API_KEY where it runs.</small></label>
+        <p class="hint">SiteGore does not keep the password. It signs out of BaddieCore when it has read the site.</p>
+        <button name="do" value="read" class="primary">Check what comes over</button></form></section>
+        """
+}
+
+priv fn bring_progress(ctx: Ctx, b: BringRow) -> kit.html.Html {
+    let what = if b.progress.len() == 0 { "Starting" } else { b.progress.clone() }
+    let applying = b.step == "apply"
+    let stop = kit.html.when(!applying && b.step != "drop", kit.html"<form method=\"post\" action=\"/admin/bring\">${token(ctx)}<input type=\"hidden\" name=\"run\" value=\"${b.run}\"><button name=\"do\" value=\"drop\">Stop</button></form>")
+    let hint = if applying { "Everything goes in at once, or nothing does. Others cannot save while it runs." } else { "You can leave this page and come back." }
+    kit.html"<section class=\"box\" data-working><h2>${b.source}</h2><p role=\"status\">$what…</p><p class=\"hint\">$hint This page follows along.</p>$stop</section>"
+}
+
+priv fn count_text(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv fn bring_result(ctx: Ctx, b: BringRow, r: BringReport) -> kit.html.Html {
+    let done = b.step == "done"
+    let hidden = kit.html"${token(ctx)}<input type=\"hidden\" name=\"run\" value=\"${b.run}\">"
+    if r.blocked.len() > 0 {
+        return kit.html"""
+            <section class="box" role="status"><h2>It cannot come over yet</h2><p>${r.blocked}</p><p class="hint">Nothing here was changed. Put this right, here or in BaddieCore, and check again.</p>
+            <form method="post" action="/admin/bring">$hidden<div class="row"><button name="do" value="check" class="primary">Check again with what was read</button><button name="do" value="drop">Start over</button></div></form></section>
+            """
+    }
+    let error = kit.html.when(b.error.len() > 0, kit.html"<section class=\"box\" role=\"status\"><h2>It did not come over</h2><p>${b.error}</p><p class=\"hint\">Nothing here was changed.</p></section>")
+    let rows = [kit.html"<li class=\"line\"><b>$name</b><span class=\"meta\">$text</span></li>" for (name, text) in bring_counts(r)]
+    let same = if r.added == 0 && r.changes.len() == 0 { "Everything is here already, as it is in BaddieCore." }
+        else if done { "${r.added} things were new here, and ${r.unchanged} were here already." }
+        else { "${r.added} things are new here, and ${r.unchanged} are here already." }
+    let lost = [n.clone() for n in r.notes if n.kind == "lost"]
+    let head = if done { "The site is here" } else { "This comes over" }
+    let next = if done {
+        kit.html"""
+            <section class="box"><h2>What is next</h2><p>Make an API key for the website under <a href="/admin/connect">Connected site</a>, and give the website that key and this address in place of BaddieCore's. Set the preview page, webhooks and <a href="/admin/members">members</a> up again here.</p>
+            <p class="hint">BaddieCore is as it was. If people go on working there, bring the site over again: what changed there comes along, and what was changed here stays.</p>
+            <form method="post" action="/admin/bring">$hidden<button name="do" value="drop">Close this report</button></form></section>
+            """
+    } else {
+        let room = kit.html.when(r.in_the_way > 0 || b.make_room, kit.html"<label class=\"pick\"><input type=\"checkbox\" name=\"make_room\"${kit.html.when(b.make_room, kit.html" checked")}><b>Move pages here that are in the way to the trash</b><span>So that pages from BaddieCore get their addresses. Check again to see what that changes</span></label>")
+        kit.html"""
+            <section class="box"><h2>Bring it over?</h2><p>Everything listed goes in at once, or nothing does. What is live in BaddieCore goes live here.</p>
+            <form method="post" action="/admin/bring">$hidden$room<div class="row"><button name="do" value="apply" class="primary">Bring it over</button><button name="do" value="check">Check again</button><button name="do" value="drop" class="quiet">Forget it</button></div>
+            <p class="hint">This is BaddieCore as it was ${when_html(b.started_at)}. To read it again, forget this and start over.</p></form></section>
+            """
+    }
+    let nothing_lost = kit.html.when(lost.len() == 0, kit.html"<p>Everything on the pages comes along.</p>")
+    let alone = kit.html.when(!r.app_preview, kit.html"<li>The website. BaddieCore shows these pages itself, and SiteGore only hands them to a website of their own.</li>")
+    kit.html"""
+        $error<section class="box" role="status"><h2>$head</h2><p class="path">${b.source}</p><ul class="lines">$rows</ul><p class="hint">$same</p></section>
+        <section class="box"><h2>${if done { "What did not come along" } else { "What does not come along" }}</h2>$nothing_lost${note_lines(r.notes, "lost")}
+        <p>These never do:</p><ul class="plain">$alone<li>Members, groups and what they may edit</li><li>API keys, webhooks, connected agents and the preview address</li><li>Earlier versions of pages and shared content, and who made them</li></ul></section>
+        ${note_box("What becomes different", r.notes, "changed")}
+        ${note_box("What this replaces here", r.notes, "replaced")}
+        ${note_box("What stays as it is here", r.notes, "kept")}
+        ${change_box(r.changes)}$next
+        """
+}
+
+priv fn bring_counts(r: BringReport) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let timed = if r.scheduled == 0 { "" } else { ", ${r.scheduled} scheduled" }
+    out.push((count_text(r.pages, "page", "pages"), "${r.live_pages} live$timed"))
+    out.push((count_text(r.items, "shared item", "shared items"), "${r.live_items} live"))
+    out.push((count_text(r.files, "image or PDF", "images and PDFs"), ""))
+    out.push((count_text(r.component_types, "component type", "component types"), ""))
+    out.push((count_text(r.templates, "template", "templates"), ""))
+    out.push((count_text(r.item_types, "kind of shared content", "kinds of shared content"), ""))
+    out
+}
+
+/// The notes of one kind, gathered by the page or thing they are about.
+priv fn note_lines(notes: Vec<BringNote>, kind: str) -> kit.html.Html {
+    let names: Vec<str> = []
+    let of = Map.new<str, Vec<str>>()
+    for n in notes {
+        if n.kind != kind { continue }
+        let key = "${n.about} ${n.name}"
+        if !of.contains(key) { names.push(key.clone()) }
+        let texts = of.get_cloned(key) ?? []
+        texts.push(n.what.clone())
+        of.insert(key, texts)
+    }
+    if names.len() == 0 { return kit.html.none() }
+    let rows: Vec<kit.html.Html> = []
+    for key in names {
+        let cut = key.find(" ") ?? 0
+        let about: str = key[0..cut].clone()
+        let texts = [kit.html"<li>$t</li>" for t in of.get_cloned(key) ?? []]
+        rows.push(kit.html"<li class=\"line\"><b class=\"wrap\">${key[cut + 1..].clone()}</b><span class=\"meta\">${about_name(about)}</span><ul class=\"plain\">$texts</ul></li>")
+    }
+    kit.html"<ul class=\"lines\">$rows</ul>"
+}
+
+priv fn about_name(about: str) -> str {
+    if about == "item" { "shared content" } else if about == "media" || about == "file" { "file" } else if about.ends_with("_type") || about == "template" { "structure" } else { about.clone() }
+}
+
+priv fn note_box(title: str, notes: Vec<BringNote>, kind: str) -> kit.html.Html {
+    kit.html.when(notes.any({ n => n.kind == kind }), kit.html"<section class=\"box\"><h2>$title</h2>${note_lines(notes, kind)}</section>")
+}
+
+priv fn change_box(changes: Vec<Change>) -> kit.html.Html {
+    if changes.len() == 0 { return kit.html.none() }
+    let rows = [kit.html"<li class=\"line\"><span class=\"chip\">${c.change}</span><b class=\"wrap\">${c.name}</b><span class=\"meta\">${about_name(c.kind)}</span></li>" for c in changes]
+    kit.html"<section class=\"box\"><h2>What was here and gets BaddieCore's version</h2><ul class=\"lines\">$rows</ul></section>"
+}
+
+/// Answers the screen's buttons. Signing in to BaddieCore can take as long as it likes, so this
+/// holds neither the lock nor a transaction.
+fn bring_action(req: http.Request) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let .Some(session) = session_of(req)? else { return error_page(401, "You are signed out", "Sign in again in another tab, then come back and try once more.") }
+    let f = Form.read(req)
+    if !std.crypto.ct_eq(f.get("csrf"), session.csrf) { fail .Forbidden { message: "The form is out of date. Reload the page and try again" } }
+    need_admin(session.actor)?
+    let act = f.get("do")
+    if act == "read" {
+        if bring_row()? is .Some(b) { if b.working() { fail .Conflict { message: "Somebody is bringing a site over already. Reload to follow it" } } }
+        let source = enter_source(f.get("address"), f.get("username"), f.get("password"), f.get("key"))?
+        try { start_bringing(session.actor, source)? } catch { e => {
+            leave_source(source)
+            fail e
+        } }
+    } else if act == "check" || act == "apply" || act == "drop" {
+        move_bringing(session.actor, f.get("run"), act, f.get("make_room") == "on")?
+    } else { fail .Missing }
+    redirect("/admin/bring")
+}

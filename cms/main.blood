@@ -232,6 +232,34 @@ priv fn size_pictures() needs { sql.Db, Files, std.sys.Clock, std.sys.Stdio } {
     }
 }
 
+/// Brings sites over from BaddieCore when an administrator asks, apart from [[background]] and on a
+/// connection of its own, because a large site takes minutes. See bring_source.blood.
+priv fn bring_sites(database_url: str, store: Option<Store>) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client, std.tasks.Tasks, std.sys.Fs
+} {
+    while true {
+        try {
+            let pool = open_pool(database_url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                // A connection that held a large site stays slow, so each round gets a new one. See [[READ_SLICE]].
+                loop {
+                    let worked = match store {
+                        .Some(s) => provide { FilesInStore(s) } { bring_step()? },
+                        .None => provide { FilesInDb } { bring_step()? },
+                    }
+                    if worked { break }
+                    std.tasks.sleep(std.time.seconds(2))?
+                }
+            }
+        } catch {
+            std.tasks.Cancelled => return,
+            _ => std.sys.Stdio.eprintln("error: the database did not answer while bringing a site over; trying again in 5 seconds"),
+        }
+        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled => return }
+    }
+}
+
 /// Moves files uploaded before the store was set into it, a few at a time, and says so.
 priv fn move_files(s: Store) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Fault } {
     let moved = move_to_store(s, 20)?
@@ -288,6 +316,8 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, m
                         defer std.tasks.Task.cancel(move sending)
                         let post = fork { if mail is .Some(m) { send_mail(url, m) } }
                         defer std.tasks.Task.cancel(move post)
+                        let bringing = fork { bring_sites(url, store.clone()) }
+                        defer std.tasks.Task.cancel(move bringing)
                         server.run_on_signals(signals)?
                     }
                 }

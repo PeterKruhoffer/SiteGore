@@ -70,22 +70,31 @@ priv fn check_named(id: str, name: str) -> () fails { Fault } {
 pub fn save_component_type(actor: Actor, def: ComponentType) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     let k = known()?
-    check_named(def.id, def.name)?
-    if def.fields.len() == 0 { fail .Bad { message: "A component type needs at least one field" } }
-    check_definition_fields(def.fields, k, false)?
-    if regions_problem(def.regions, k, def.id) is .Some(why) { fail .Bad { message: why } }
+    check_component_type(def, k)?
     put_definition<ComponentType>(COMPONENT_TYPE, def.id, def)?
     recheck_drafts(k)?
+}
+
+/// Refuses a definition that makes no sense by itself or names something that is not there. Whether
+/// the drafts still fit is for [[recheck_drafts]]. A component type may have no fields, like a divider.
+fn check_component_type(def: ComponentType, k: Known) -> () fails { Fault } {
+    check_named(def.id, def.name)?
+    check_definition_fields(def.fields, k, false)?
+    if regions_problem(def.regions, k, def.id) is .Some(why) { fail .Bad { message: why } }
 }
 
 pub fn save_template(actor: Actor, def: Template) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
     let k = known()?
+    check_template(def, k)?
+    put_definition<Template>(TEMPLATE, def.id, def)?
+    recheck_drafts(k)?
+}
+
+fn check_template(def: Template, k: Known) -> () fails { Fault } {
     check_named(def.id, def.name)?
     check_definition_fields(def.fields, k, false)?
     if regions_problem(def.regions, k, "") is .Some(why) { fail .Bad { message: why } }
-    put_definition<Template>(TEMPLATE, def.id, def)?
-    recheck_drafts(k)?
 }
 
 pub fn save_item_type(actor: Actor, def: ItemType) -> () needs { sql.Db } fails { sql.Error, Fault } {

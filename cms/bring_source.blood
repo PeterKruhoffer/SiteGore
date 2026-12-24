@@ -1,0 +1,353 @@
+/// Reads a BaddieCore site over its own API, as an administrator there, and does the work that
+/// [[bring_in]] needs a transaction for. Only signing in and out are not plain reads: BaddieCore
+/// is left as it was.
+///
+/// The admin's bootstrap has every draft, definition and file description in one answer. The live
+/// version of each page comes from the route that websites use, because it alone has what
+/// taking a single component offline changed. History has the live version of shared content.
+/// Files come from `/media/{id}`, one at a time, and wait in `bring_files` or the media store.
+namespace sitegore
+
+/// The largest answer SiteGore takes: the drafts of a very large site at once.
+priv const MAX_HAUL: u64 = 256 * 1024 * 1024
+/// Live pages asked for at a time. BaddieCore answers at most 12 readers at once.
+priv const AT_ONCE: u64 = 4
+/// How long a round may be silent before another server takes it over.
+priv const SILENT: i64 = 120
+
+/// Where BaddieCore is and how to be let in.
+struct Source { base: str, cookie: str, key: str }
+
+@derive(std.Json)
+priv struct SourceLogin { username: str, password: str }
+
+priv struct SourceAnswer { status: u16, headers: http.ClientHeaders, body: Vec<u8> }
+
+/// The address without what follows the host, which is all of a BaddieCore there is to name.
+fn source_base(raw: str) -> str fails { Fault } {
+    let url = raw.trim()
+    let u = http.parse_url(url) catch { _ => fail Fault.Bad { message: "Enter BaddieCore's address, starting with https:// or http://" } }
+    if url.contains("@") { fail .Bad { message: "Leave the username out of the address" } }
+    let start = (url.find("://") ?? 0) + 3
+    let end = url.find_from("/", start) ?? url.len()
+    let _ = u
+    url[0..end].clone()
+}
+
+priv fn source_send(s: Source, req: http.ClientRequest, max: u64) -> SourceAnswer needs { http.Client } fails { Fault } {
+    let ready = try {
+        let one = req.clone().with_max_response_bytes(max).with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 120_000, total_ms: 600_000, idle_ms: 60_000 })
+        if s.cookie.len() > 0 { one = one.with_header("Cookie", s.cookie)? }
+        one
+    } catch { _ => fail Fault.Bad { message: "BaddieCore's session could not be sent back to it" } }
+    try {
+        let res = http.Client.execute(ready)?
+        SourceAnswer { status: res.status, headers: res.headers.clone(), body: res.body.clone() }
+    } catch {
+        http.ClientError.Response { status, headers, body, .. } => SourceAnswer { status, headers, body },
+        http.ClientError.Request { .. } => fail Fault.Unavailable { message: "${s.base} did not answer. Check the address, and that SiteGore's server can reach it" },
+    }
+}
+
+priv fn source_get(s: Source, path: str, max: u64 = MAX_HAUL) -> SourceAnswer needs { http.Client, std.sys.Clock } fails { Fault } {
+    let req = http.ClientRequest.get("${s.base}$path")
+    if path.starts_with("/api/headless/") { req = req.with_bearer(s.key) catch { _ => fail Fault.Bad { message: "The content API key holds characters a key cannot have" } } }
+    // Reading 12 at once is BaddieCore's own limit, and its visitors come first.
+    loop (tries: u64 = 0) {
+        let res = source_send(s, req, max)?
+        if res.status != 503 || tries >= 5 { return res }
+        std.sys.Clock.sleep(std.time.millis(500))
+        continue(tries + 1)
+    }
+}
+
+priv fn source_read<T: std.Json>(s: Source, path: str) -> T needs { http.Client, std.sys.Clock } fails { Fault } {
+    let res = source_get(s, path)?
+    if res.status == 401 { fail .Forbidden { message: "BaddieCore ended the session. Start again" } }
+    if res.status != 200 { fail .Unavailable { message: "BaddieCore answered HTTP ${res.status} for $path" } }
+    std.json.decode_bytes<T>(res.body.view_of()) catch { bad => fail Fault.Bad { message: "SiteGore does not understand BaddieCore's answer for $path. It may be another version: ${bad.format()}" } }
+}
+
+/// Signs in to the BaddieCore at `raw` and checks that everything can be read there.
+fn enter_source(raw: str, username: str, password: str, key: str) -> Source needs { http.Client, std.sys.Clock } fails { Fault } {
+    let s = Source { base: source_base(raw)?, cookie: "", key: key.trim() }
+    let res = source_send(s, http.ClientRequest.post("${s.base}/api/login").with_json<SourceLogin>(SourceLogin { username: username.trim(), password: password.clone() }), 65_536)?
+    if res.status >= 300 && res.status < 400 { fail .Bad { message: "${s.base} sends visitors on to ${res.headers.get("location") ?? "another address"}. Enter that address" } }
+    if !res.headers.contains("x-baddiecore-version") { fail .Bad { message: "${s.base} does not answer as BaddieCore does. Check the address" } }
+    if res.status == 401 { fail .Bad { message: "BaddieCore does not know that username and password" } }
+    if res.status == 429 { fail .Bad { message: "BaddieCore has seen too many wrong passwords. Wait 15 minutes" } }
+    if res.status == 404 || res.status == 405 { fail .Bad { message: "This BaddieCore signs people in some other way than with a password, which SiteGore cannot do" } }
+    if res.status != 204 { fail .Bad { message: "BaddieCore refused to sign in (HTTP ${res.status})" } }
+    let cookies: Vec<str> = []
+    for c in res.headers.get_all("set-cookie") { cookies.push(c[0..c.find(";") ?? c.len()].clone()) }
+    s.cookie = std.text.join(cookies, "; ")
+    try { check_source(s)? } catch { e => {
+        leave_source(s)
+        fail e
+    } }
+    s
+}
+
+priv fn check_source(s: Source) -> () needs { http.Client, std.sys.Clock } fails { Fault } {
+    if source_get(s, "/api/admin/webhooks")?.status == 403 { fail .Bad { message: "Sign in as an administrator of BaddieCore. Others do not see the whole site" } }
+    if s.key.len() > 0 {
+        if source_get(s, "/api/headless/query?limit=1")?.status == 401 { fail .Bad { message: "BaddieCore does not know that content API key. It is BADDIE_CONTENT_API_KEY where BaddieCore runs" } }
+        return
+    }
+    let res = source_get(s, "/api/content?slug=/")?
+    if !(res.headers.get("content-type") ?? "").starts_with("application/json") {
+        fail .Bad { message: "This BaddieCore feeds a separate website, so SiteGore also needs its content API key to read what is live. It is BADDIE_CONTENT_API_KEY where BaddieCore runs" }
+    }
+}
+
+/// Ends the session, so that nothing of the visit stays there.
+priv fn leave_source(s: Source) needs { http.Client } {
+    let _ = try source_send(s, http.ClientRequest.post("${s.base}/api/logout"), 65_536)
+}
+
+// ---- Reading ----
+
+@derive(std.Json)
+priv struct LivePage { id: str, slug: str }
+
+@derive(std.Json)
+priv struct ItemEvent { id: i64, event: str }
+
+@derive(std.Json)
+priv struct ItemVersion { content: ItemSnapshot }
+
+/// What tells whether somebody changed BaddieCore while it was read.
+@derive(Eq, std.Json)
+priv struct SourcePage { id: str, slug: str, revision: i64, published_revision: Option<i64> }
+
+@derive(Eq, std.Json)
+priv struct SourceItem { id: str, revision: i64, published_revision: Option<i64> }
+
+@derive(std.Json)
+priv struct SourceOverview { pages: Vec<SourcePage>, items: Vec<SourceItem> = [], templates: Vec<Template>, component_types: Vec<ComponentType>, item_types: Vec<ItemType> = [], media: Vec<Media> = [] }
+
+/// The addresses of every live page. Without a key, the sitemap that BaddieCore writes for the
+/// site it shows itself.
+priv fn live_slugs(s: Source) -> Vec<str> needs { http.Client, std.sys.Clock } fails { Fault } {
+    if s.key.len() > 0 { return [p.slug.clone() for p in source_read<Vec<LivePage>>(s, "/api/headless/pages")?] }
+    let res = source_get(s, "/sitemap.xml")?
+    if res.status != 200 { fail .Unavailable { message: "BaddieCore answered HTTP ${res.status} for /sitemap.xml" } }
+    sitemap_paths(std.text.from_utf8_lossy(res.body))
+}
+
+fn sitemap_paths(xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = std.text.split(xml, "<loc>")
+    for i in 1..parts.len() {
+        let url = parts[i][0..parts[i].find("</loc>") ?? 0].clone()
+        let host = match url.find("://") catch { _ => std.u64.MAX } { n if n == std.u64.MAX => 0, n => n + 3 }
+        out.push(url[url.find_from("/", host) ?? url.len()..].clone())
+    }
+    out
+}
+
+/// A live page, or why it could not be read.
+priv fn live_page_there(s: Source, slug: str) -> Result<Option<Snapshot>, str> needs { http.Client, std.sys.Clock } {
+    let route = if s.key.len() > 0 { "/api/headless/content" } else { "/api/content" }
+    let res = try { source_get(s, "$route?slug=$slug")? } catch { e => return .Err(fault_text(e)) }
+    // It went offline after the list was made, which the second look tells.
+    if res.status == 404 { return .Ok(.None) }
+    if res.status != 200 { return .Err("BaddieCore answered HTTP ${res.status} for the live page $slug") }
+    match (try std.json.decode_bytes<Snapshot>(res.body.view_of())) { .Ok(snap) => .Ok(.Some(snap)), .Err(bad) => .Err("SiteGore does not understand the live page $slug: ${bad.format()}") }
+}
+
+/// Everything but the files. `None` when somebody changed the site meanwhile.
+priv fn read_content(s: Source, run: str) -> Option<Haul> needs { sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks } fails { sql.Error, Fault, Stopped } {
+    say(run, "Reading drafts and structure", 600)?
+    let h = Haul { site: source_read<HaulSite>(s, "/api/admin/bootstrap")? }
+    let slugs = live_slugs(s)?
+    loop (from: u64 = 0) {
+        if from >= slugs.len() { break }
+        say(run, "Reading live pages: $from of ${slugs.len()}")?
+        let to = std.num.min(from + 100, slugs.len())
+        for found in std.tasks.par_map_dynamic(slugs.view_of()[from..to], 100 / AT_ONCE, { slug => live_page_there(s, slug) }) {
+            match found { .Ok(.Some(snap)) => h.live.push(snap.clone()), .Ok(.None) => {}, .Err(why) => fail .Unavailable { message: why.clone() } }
+        }
+        continue(to)
+    }
+    let live = [i.clone() for i in h.site.items if i.published_revision is .Some(_)]
+    for n in 0..live.len() {
+        if n % 20 == 0 { say(run, "Reading live shared content: $n of ${live.len()}")? }
+        let path = "/api/admin/items/${url_part(live[n].id)}/history"
+        let events = source_read<Vec<ItemEvent>>(s, path)?
+        let .Some(last) = events.find({ e => e.event == "published" }) else {
+            h.notes.push(BringNote { kind: "lost", about: "item", name: live[n].name.clone(), what: "Its live version, which is not in BaddieCore's history. Publish it again" })
+            continue
+        }
+        let ItemVersion { content } = source_read<ItemVersion>(s, "$path/${last.id}")?
+        h.live_items.push(content)
+    }
+    let after = source_read<SourceOverview>(s, "/api/admin/overview")?
+    let same = after.pages == [SourcePage { id: p.id.clone(), slug: p.slug.clone(), revision: p.revision, published_revision: p.published_revision } for p in h.site.pages]
+        && after.items == [SourceItem { id: i.id.clone(), revision: i.revision, published_revision: i.published_revision } for i in h.site.items]
+        && after.templates == h.site.templates && after.component_types == h.site.component_types && after.item_types == h.site.item_types && after.media == h.site.media
+    if same { .Some(h) } else { .None }
+}
+
+fn url_part(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// Fetches the files that are neither in the library nor read before.
+priv fn read_files(s: Source, run: str, mut h: Haul) -> () needs { Files, sql.Db, http.Client, std.sys.Clock } fails { sql.Error, Fault, Stopped } {
+    let here = Set.new<str>()
+    for id in sql.column<str>(sql"SELECT id FROM media UNION SELECT id FROM bring_files")? { let _ = here.insert(id.clone()) }
+    let want = [m.clone() for m in h.site.media if !here.contains(m.id)]
+    for n in 0..want.len() {
+        let m = want[n].clone()
+        if n % 5 == 0 { say(run, "Copying files: $n of ${want.len()}")? }
+        check_import_id(m.id)?
+        let res = source_get(s, "/media/${m.id}", MAX_UPLOAD + 65_536)?
+        let why = if res.status == 404 { "BaddieCore lists the file but no longer has it" }
+            else if res.status != 200 { fail .Unavailable { message: "BaddieCore answered HTTP ${res.status} for the file ${m.filename}" } }
+            else if res.body.len().to_i64() != m.size { "BaddieCore handed out ${res.body.len()} bytes of it, and it should have ${m.size}" }
+            else if sniff(res.body) is .None { "It is not an image or PDF that SiteGore knows" } else { "" }
+        if why.len() > 0 {
+            h.notes.push(BringNote { kind: "lost", about: "file", name: m.filename.clone(), what: why })
+            continue
+        }
+        let kind = sniff(res.body) ?? ""
+        let hash = std.enc.hex_str(std.crypto.sha256(res.body))
+        let bytes: Option<Vec<u8>> = if Files.put(m.id, kind, res.body)? { .None } else { .Some(res.body.clone()) }
+        let _ = sql"INSERT INTO bring_files(id, content_type, size, sha256, bytes) VALUES(${m.id}, $kind, ${m.size}, $hash, $bytes) ON CONFLICT (id) DO NOTHING".exec()?
+    }
+}
+
+// ---- The work, one step at a time ----
+
+/// The administrator called the round off, or another server has it now.
+pub struct Stopped {}
+
+@derive(sql.Row)
+pub struct BringRow { run: str, source: str, started_by: str, started_at: i64, step: str, progress: str, make_room: bool, report: str, error: str }
+
+@derive(sql.Row)
+priv struct BringTurn { run: str, source: str, started_by: str, step: str, tries: i64, cookie: str, content_key: str, make_room: bool }
+
+fn bring_row() -> Option<BringRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT run, source, started_by, started_at, step, progress, make_room, report, error FROM bring_over".query_opt<BringRow>()?
+}
+
+/// Whether a round is at work, so that nobody can start another.
+fn BringRow.working(b: BringRow) -> bool { b.step == "read" || b.step == "check" || b.step == "apply" || b.step == "drop" }
+
+/// Starts reading the BaddieCore that `s` is signed in to.
+fn start_bringing(actor: Actor, s: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let started = sql"""
+        INSERT INTO bring_over(id, run, source, started_by, started_at, step, cookie, content_key)
+        VALUES(1, ${random_hex(8)}, ${s.base}, ${actor.id}, ${now()}, 'read', ${s.cookie}, ${s.key})
+        ON CONFLICT (id) DO UPDATE SET run = excluded.run, source = excluded.source, started_by = excluded.started_by, started_at = excluded.started_at,
+            step = 'read', progress = '', beat_at = 0, tries = 0, cookie = excluded.cookie, content_key = excluded.content_key, make_room = false, haul = '', report = '', error = ''
+        WHERE bring_over.step IN ('failed', 'done', 'ready')
+        """.exec()?
+    if started == 0 { fail .Conflict { message: "Somebody is bringing a site over already" } }
+}
+
+/// Moves a round that has been checked on to `step`: `check` again, `apply`, or `drop` it.
+fn move_bringing(actor: Actor, run: str, step: str, make_room: bool) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let moved = if step == "drop" { sql"UPDATE bring_over SET step = 'drop', run = run || 'x', beat_at = 0, cookie = '', content_key = '' WHERE run = $run AND step <> 'apply'".exec()? }
+        else { sql"UPDATE bring_over SET step = $step, started_by = ${actor.id}, make_room = $make_room, beat_at = 0, tries = 0, progress = '', error = '' WHERE run = $run AND step = 'ready'".exec()? }
+    if moved == 0 { fail .Conflict { message: "This changed after you opened it. Reload to see how it stands" } }
+}
+
+/// Says how far the round is, and stops when it is no longer this one's.
+/// `ahead` is how many seconds may pass before it says something again.
+priv fn say(run: str, what: str, ahead: i64 = 0) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Stopped } {
+    if sql"UPDATE bring_over SET progress = $what, beat_at = ${now() + ahead} WHERE run = $run".exec()? == 0 { fail Stopped {} }
+}
+
+/// Does what waits to be done, if anything, and returns whether there was something. A server that
+/// stopped in the middle left nothing behind but files read ahead, so the step runs again, three times at most.
+pub fn bring_step() -> bool needs { Files, sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error } {
+    let t = now()
+    let turn = sql"""
+        UPDATE bring_over SET beat_at = $t, tries = tries + 1 WHERE step IN ('read', 'check', 'apply', 'drop') AND beat_at < ${t - SILENT}
+            AND (step IN ('read', 'drop') OR pg_try_advisory_xact_lock(727275))
+        RETURNING run, source, started_by, step, tries, cookie, content_key, make_room
+        """.returning_opt<BringTurn>()?
+    let .Some(b) = turn else { return false }
+    let why = if b.tries > 3 { "SiteGore stopped three times in the middle of this. Its log says why" } else {
+        try {
+            if b.step == "read" { read_step(b)? } else if b.step == "drop" { drop_step()? } else { bring_all(b)? }
+            ""
+        } catch {
+            Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => message,
+            Fault.Missing => "Something it needed is gone",
+            Stopped { .. } => "",
+            sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Decode | sql.Error.NotFound
+                | sql.Error.Transaction | sql.Error.Internal => "The database refused it",
+            _ => ?,
+        }
+    }
+    if why.len() > 0 {
+        std.sys.Stdio.eprintln("error: bringing ${b.source} over failed: $why")
+        let _ = sql"UPDATE bring_over SET step = CASE WHEN step = 'apply' AND haul <> '' THEN 'ready' ELSE 'failed' END, error = $why, cookie = '', content_key = '' WHERE run = ${b.run}".exec()?
+    }
+    true
+}
+
+priv fn read_step(b: BringTurn) -> () needs { Files, sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks } fails { sql.Error, Fault, Stopped } {
+    let s = Source { base: b.source.clone(), cookie: b.cookie.clone(), key: b.content_key.clone() }
+    let done = false
+    defer { if !done { leave_source(s) } }
+    let found: Option<Haul> = .None
+    for _ in 0..3 { if found is .None { found = read_content(s, b.run)? } }
+    let .Some(h) = found else { fail Fault.Conflict { message: "People kept changing BaddieCore while it was read. Try again when nobody is working there" } }
+    read_files(s, b.run, mut h)?
+    leave_source(s)
+    done = true
+    if sql"UPDATE bring_over SET step = 'check', beat_at = 0, tries = 0, progress = 'Checking', haul = ${std.json.encode<Haul>(h)}, cookie = '', content_key = '' WHERE run = ${b.run}".exec()? == 0 { fail Stopped {} }
+}
+
+/// Runs the import in one transaction. A check rolls it back and keeps only what it found.
+priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault, Stopped } {
+    let apply = b.step == "apply"
+    say(b.run, if apply { "Bringing it over" } else { "Checking" })?
+    let text = sql"SELECT haul FROM bring_over WHERE run = ${b.run}".scalar<str>()?
+    let h = std.json.decode<Haul>(text) catch { bad => fail Fault.Bad { message: "What was read is damaged: ${bad.format()}" } }
+    let actor = Actor { id: b.started_by.clone(), name: "", role: .Admin, paths: [] }
+    let tx = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
+    let report = provide { sql.InTx(tx) } {
+        lock()?
+        // It says nothing while it works, and this tells other servers that it does. See [[bring_step]].
+        let _ = sql"SELECT 1::bigint FROM pg_advisory_xact_lock(727275)".scalar<i64>()?
+        let report = try { bring_in(actor, h, b.source, b.make_room, apply)? } catch {
+            Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => BringReport { blocked: message, app_preview: h.site.app_preview },
+            Fault.Missing => BringReport { blocked: "Something it needed is gone", app_preview: h.site.app_preview },
+            _ => ?,
+        }
+        if apply && report.blocked.len() == 0 {
+            let _ = sql"DELETE FROM bring_files".exec()?
+            if sql"UPDATE bring_over SET step = 'done', haul = '', progress = '', report = ${std.json.encode<BringReport>(report)} WHERE run = ${b.run} AND step = 'apply'".exec()? == 0 { fail Stopped {} }
+        }
+        report
+    }
+    if apply && report.blocked.len() == 0 {
+        sql.Db.commit(tx)?
+        done = true
+        settle()
+        return
+    }
+    sql.Db.rollback(tx)?
+    done = true
+    if apply { fail Fault.Conflict { message: report.blocked.clone() } }
+    let _ = sql"UPDATE bring_over SET step = 'ready', progress = '', report = ${std.json.encode<BringReport>(report)} WHERE run = ${b.run} AND step = 'check'".exec()?
+}
+
+/// Forgets a round that nobody wants, with the files that were read ahead for it.
+priv fn drop_step() -> () needs { Files, sql.Db } fails { sql.Error, Fault } {
+    for id in sql.column<str>(sql"SELECT id FROM bring_files f WHERE bytes IS NULL AND NOT EXISTS (SELECT 1 FROM media WHERE id = f.id)")? { Files.forget(id)? }
+    let _ = sql"DELETE FROM bring_files".exec()?
+    let _ = sql"DELETE FROM bring_over".exec()?
+}
