@@ -23,12 +23,18 @@ priv fn depth_of(slug: str) -> u64 {
 fn pages_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let pages = list_pages(ctx.actor)?
     let names = known()?
+    // Each language has a tree of its own, below its own pages.
+    let many = ctx.languages.len() > 1
+    if many { pages = by_language(ctx, pages) }
     let rows: Vec<kit.html.Html> = []
-    for p in pages {
+    for i in 0..pages.len() {
+        let p = pages[i].clone()
+        if many && (i == 0 || pages[i - 1].language != p.language) { rows.push(kit.html"<li class=\"group-name\">${language_name(ctx, p.language)}</li>") }
+        let depth: u64 = if many { [o.id.clone() for o in pages if o.language == p.language && o.slug != p.slug && is_within(p.slug, o.slug)].len() } else { depth_of(p.slug) }
         let template = match names.template(p.template_id) { .Some(t) => t.name, .None => "Missing template" }
         rows.push(kit.html"""
-            <li class="page-row" data-find="${p.title} ${p.slug}" style="--depth:${depth_of(p.slug)}"><a href="/admin/pages/${p.id}"><b>${p.title}</b><span class="path">${p.slug}</span></a>
-            <span class="chips">${language_chip(ctx, p.language)}${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${p.updated_by}</span>
+            <li class="page-row" data-find="${p.title} ${p.slug}" style="--depth:$depth"><a href="/admin/pages/${p.id}"><b>${p.title}</b><span class="path">${p.slug}</span></a>
+            <span class="chips">${state_chips(p)}</span><span class="meta">$template</span><span class="meta">${when_html(p.updated_at)}<br>${p.updated_by}</span>
             <a class="icon" href="/admin/pages/new?below=${p.slug}" title="Add a page below ${p.slug}" aria-label="Add a page below ${p.slug}">${icon("plus")}</a></li>
             """)
     }
@@ -196,6 +202,10 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     if verb == "cancel-schedule" {
         cancel_schedule(actor, id)?
         return redirect("$to?done=cancelled")
+    }
+    if verb == "unlink" {
+        unlink_translation(actor, id)?
+        return redirect("$to?done=saved")
     }
     if verb == "translated" {
         mark_translated(actor, id)?
@@ -542,7 +552,8 @@ priv fn page_tools(ctx: Ctx, page: Page, is_live: bool, live: Option<LiveRow>) -
         <div class="row"><button name="do" value="expiry" class="quiet">Save end date</button><button name="do" value="unpublish" class="quiet danger" data-confirm="Take ${page.title} offline now? The draft stays.">Take offline now</button></div></fieldset>
         """)
     let remove = kit.html.when(ctx.actor.is_admin(), kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" data-confirm=\"Delete ${page.title}? You can restore the draft for $TRASH_DAYS days, but not its history.\">${icon("trash")}Delete page</button>")
-    kit.html"$offline<div class=\"row tools\"><button name=\"do\" value=\"duplicate\" class=\"quiet\">${icon("copy")}Duplicate page</button>$remove</div>"
+    let unlink = kit.html.when(ctx.languages.len() > 1 && page.translation_group.len() > 0, kit.html"<button name=\"do\" value=\"unlink\" class=\"quiet\" data-confirm=\"Unlink ${page.title} from its other languages? The page itself stays.\">Unlink from other languages</button>")
+    kit.html"$offline<div class=\"row tools\"><button name=\"do\" value=\"duplicate\" class=\"quiet\">${icon("copy")}Duplicate page</button>$unlink$remove</div>"
 }
 
 /// What a person needs to know before editing: a pending review, a request for changes, a schedule.

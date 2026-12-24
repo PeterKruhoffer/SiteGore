@@ -2,14 +2,16 @@
 /// None of it shows while the site has one language.
 namespace sitegore
 
-priv fn language_name(ctx: Ctx, stored: str) -> str {
+fn language_name(ctx: Ctx, stored: str) -> str {
     let code = language_code(ctx.languages, stored)
     match ctx.languages.find({ l => l.code == code }) { .Some(l) => l.name, .None => code }
 }
 
-/// The language of a page in the page list.
-fn language_chip(ctx: Ctx, stored: str) -> kit.html.Html {
-    kit.html.when(ctx.languages.len() > 1, kit.html"<span class=\"chip\" title=\"${language_name(ctx, stored)}\">${language_code(ctx.languages, stored)}</span>")
+/// `pages`, in path order, sorted by the order of the site's languages.
+fn by_language(ctx: Ctx, pages: Vec<PageRow>) -> Vec<PageRow> {
+    let out: Vec<PageRow> = []
+    for l in ctx.languages { for p in pages { if language_code(ctx.languages, p.language) == l.code { out.push(p.clone()) } } }
+    out
 }
 
 /// The page's versions above its content: links to those there are, and to make those there are not.
@@ -60,11 +62,20 @@ fn translate_screen(ctx: Ctx, id: str, code: str) -> http.Response needs { sql.D
     } else {
         kit.html"<label class=\"field\"><span>Address</span><input name=\"slug\" placeholder=\"$path\"><small>Leave it empty to make one from the title.</small></label>"
     }
+    // Pages that could be this version already: those with no other versions.
+    let rows = page_rows()?
+    let free = [option(r.id, "${r.title} (${r.slug})", false) for r in rows
+        if ctx.actor.can_edit(r.slug) && r.translation_group != source.group() && !rows.any({ o => o.id != r.id && o.translation_group == r.translation_group })]
+    let existing = kit.html.when(free.len() > 0, kit.html"""
+        <details class="narrow box existing"><summary>The $name page already exists</summary><form method="post" action="/admin/pages/$id/translate">${token(ctx)}<input type="hidden" name="language" value="$code">
+        <label class="field"><span>The page in $name</span><select name="page" required><option value="">Choose a page</option>$free</select><small>It keeps its content and address. Publish it afterwards to link the two on the site.</small></label>
+        <button>Link the pages</button></form></details>
+        """)
     screen(ctx, "Translate ${source.title}", "/admin/translations", false, kit.html"""
         <form class="narrow" method="post" action="/admin/pages/$id/translate">${token(ctx)}<input type="hidden" name="language" value="$code"><h1>Translate “${source.title}” into $name</h1>
         <p class="lead">The $name page starts as a copy of the ${language_name(ctx, source.language)} one, with its own address and draft. Nobody sees it until it is published.</p>
         <label class="field"><span>Title in $name</span><input name="title" value="${source.title}" required autofocus></label>$address
-        <div class="row"><button class="primary">Create $name page</button><a class="button quiet" href="/admin/translations">Cancel</a></div></form>
+        <div class="row"><button class="primary">Create $name page</button><a class="button quiet" href="/admin/translations">Cancel</a></div></form>$existing
         """)
 }
 

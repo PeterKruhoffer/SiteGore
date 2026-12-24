@@ -218,3 +218,47 @@ test "a deleted translation comes back linked, and an import brings links along"
         }
     }
 }
+
+test "pages that exist already can be linked, and new pages take the language above them" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                danish_and_english()?
+                let da = page_at("Om os", "/om-os")?
+                let en = page_at("About", "/about")?
+                publish_now(da)?
+                publish_now(en)?
+                let _ = link_translation(boss(), da.id, en.id, "en")?
+                publish_now(en)?
+                let .Some(live) = live_content("/om-os")? else { fail Fault.Missing }
+                assert live.translations.len() == 1
+                assert page_at("Team", "/about/team")?.language == "en"
+                assert page_at("Hold", "/om-os/hold")?.language == ""
+
+                // A page with versions of its own cannot join another group.
+                let shop = page_at("Butik", "/butik")?
+                let joined: Option<bool> = try { let _ = link_translation(boss(), shop.id, da.id, "en")?; true }
+                assert joined is .None
+                unlink_translation(boss(), en.id)?
+                publish_now(en)?
+                let .Some(alone) = live_content("/om-os")? else { fail Fault.Missing }
+                assert alone.translations.len() == 0
+
+                // An editor of the English pages translates what is live, but not others' drafts.
+                let eddie = editor(["/en"])
+                let made = create_translation(eddie, da.id, "en", "About us", "/en/about-us")?
+                assert made.language == "en"
+                let hidden: Option<bool> = try { let _ = create_translation(eddie, shop.id, "en", "Shop", "/en/shop")?; true }
+                assert hidden is .None
+                let outside: Option<bool> = try { let _ = create_translation(eddie, "home", "en", "Home", "/other")?; true }
+                assert outside is .None
+            }
+        }
+    }
+}

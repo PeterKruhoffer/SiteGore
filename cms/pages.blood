@@ -86,6 +86,7 @@ pub fn create_page(actor: Actor, title: str, slug: str, template_id: str) -> Pag
     let page = Page {
         id: "${slug_or(title, "page")}-${random_hex(4)}",
         title: title.trim(), slug: slug.clone(), template_id: template_id.clone(), fields: empty_fields(), revision: 1,
+        language: language_above(slug)?,
     }
     if page.title.len() == 0 { fail .Bad { message: "Give the page a title" } }
     let k = known()?

@@ -98,6 +98,10 @@ priv fn post_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, f: Form, 
         return redirect("/admin/pages/$id?done=restored")
     }
     if pattern == "/admin/pages/{id}/translate" {
+        if f.has("page") {
+            let linked = link_translation(ctx.actor, id, f.get("page"), f.get("language"))?
+            return redirect("/admin/pages/${linked.id}?done=linked")
+        }
         let page = create_translation(ctx.actor, id, f.get("language"), f.get("title"), f.get("slug"))?
         return redirect("/admin/pages/${page.id}?done=translating")
     }
@@ -131,8 +135,9 @@ priv fn entry_id(req: http.Request) -> i64 fails { Fault } {
 fn is_secure(req: http.Request) -> bool { (req.header("x-forwarded-proto") ?? "").starts_with("https") }
 
 priv fn notice_text(done: str) -> str {
-    let known: [(str, str); 23] = [
+    let known: [(str, str); 24] = [
         ("translating", "This is a copy to translate. It goes live when you publish it."), ("translated", "Marked as up to date."),
+        ("linked", "Linked. Publish this page to link the two on the site."),
         ("component-offline", "Off the live page, and hidden in the draft."),
         ("returned", "It is back as a draft. Publish it to put it live."),
         ("purged", "Deleted for good."), ("published", "Published. It is live now."), ("scheduled", "Scheduled."), ("unpublished", "Taken offline."), ("saved", "Saved."),

@@ -11,10 +11,15 @@ struct NameView { id: str, name: str }
 struct PageView {
     id: str, path: str, title: str, template_id: str, revision: i64, published_revision: Option<i64>,
     live_path: Option<str>, review: Option<str>, publish_at: Option<i64>, unpublish_at: Option<i64>,
+    @std.Json(omit_empty: true) language: str = "", @std.Json(omit_empty: true) translation_group: str = "",
+    @std.Json(omit_empty: true) outdated: Option<bool> = .None,
 }
 
 @derive(std.Json)
-struct SiteView { member: MemberView, can_write: bool, preview_url: str, templates: Vec<NameView>, pages: Vec<PageView> }
+struct SiteView {
+    member: MemberView, can_write: bool, preview_url: str, templates: Vec<NameView>, pages: Vec<PageView>,
+    @std.Json(omit_empty: true) languages: Vec<Language> = [],
+}
 
 @derive(std.Json)
 struct LiveView { path: str, title: str, revision: i64, published_at: i64, unpublish_at: Option<i64> }
@@ -61,14 +66,18 @@ struct Done { done: str }
 fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let actor = agent.actor
     if name == "get_site" {
+        let all = languages()?
+        let old = outdated_translations()?
         let pages = [PageView {
             id: r.id.clone(), path: r.slug.clone(), title: r.title.clone(), template_id: r.template_id.clone(), revision: r.revision,
             published_revision: r.published_revision, live_path: r.live_slug.clone(), review: r.review.clone(), publish_at: r.publish_at, unpublish_at: r.unpublish_at,
+            language: language_code(all, r.language), translation_group: if all.len() == 0 { "" } else { r.translation_group.clone() },
+            outdated: if old.contains(r.id) { .Some(true) } else { .None },
         } for r in list_pages(actor)?]
         return std.json.encode<SiteView>(SiteView {
             member: MemberView { id: actor.id.clone(), name: actor.name.clone(), role: actor.role.id().clone(), paths: actor.paths.clone() },
             can_write: agent.write, preview_url: setting("preview_url")?,
-            templates: [NameView { id: t.id.clone(), name: t.name.clone() } for t in known()?.templates], pages,
+            templates: [NameView { id: t.id.clone(), name: t.name.clone() } for t in known()?.templates], pages, languages: all,
         })
     }
     if name == "get_page" { return std.json.encode<PageDetail>(page_detail(actor, page_id_of(args)?)?) }
@@ -109,6 +118,13 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
 fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if name == "create_page" {
         return std.json.encode<Page>(create_page(actor, text_of(args, "title"), text_of(args, "path"), text_of(args, "template_id"))?)
+    }
+    if name == "create_translation" {
+        return std.json.encode<Page>(create_translation(actor, text_of(args, "page_id"), text_of(args, "language"), text_of(args, "title"), text_of(args, "path"))?)
+    }
+    if name == "mark_translated" {
+        mark_translated(actor, text_of(args, "page_id"))?
+        return std.json.encode<Done>(Done { done: "Marked as up to date" })
     }
     if name == "save_page" { return std.json.encode<Page>(save_page(actor, arg_as<Page>(args, "page")?)?) }
     if name == "set_fields" {

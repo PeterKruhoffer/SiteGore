@@ -144,6 +144,45 @@ pub fn create_translation(actor: Actor, id: str, code: str, title: str, slug: st
     page
 }
 
+/// Makes the existing page `id`, which has no other versions, the version of page `source_id` in the
+/// language `code`. Like any edit, sites see it once the page is published.
+pub fn link_translation(actor: Actor, source_id: str, id: str, code: str) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let source = translation_source(actor, source_id)?
+    let page = load_page(actor, id)?
+    if page.group() == source.group() { fail .Bad { message: "${page.slug} is already a version of this page" } }
+    if sql"SELECT id FROM pages WHERE id <> $id AND translation_group = ${page.group()}".scalar_opt<str>()? is .Some(_) {
+        fail .Conflict { message: "${page.slug} already has versions of its own" }
+    }
+    page.language = stored_language(languages()?, code)?
+    page.translation_group = source.group()
+    page.revision += 1
+    claim_language(page)?
+    store_page(actor, page, known()?)?
+    note_source(id, source)?
+    page
+}
+
+/// Makes a translation a page of its own again, in the language it is in.
+pub fn unlink_translation(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let page = load_page(actor, id)?
+    if page.translation_group.len() == 0 { fail .Conflict { message: "Unlink its translations instead" } }
+    page.translation_group = ""
+    page.revision += 1
+    claim_language(page)?
+    store_page(actor, page, known()?)?
+    let _ = sql"DELETE FROM translation_sources WHERE page_id = $id".exec()?
+}
+
+/// The language of the nearest page above `path`, which a new page there is taken to be in.
+fn language_above(path: str) -> str needs { sql.Db } fails { sql.Error } {
+    let above = path.clone()
+    while above != "/" {
+        above = parent_path(above)
+        if sql"SELECT language FROM pages WHERE slug = $above".scalar_opt<str>()? is .Some(language) { return language }
+    }
+    ""
+}
+
 /// Says that a translation is up to date with the page it was made from, as that is live now, or as
 /// drafted while it is not live.
 pub fn mark_translated(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
