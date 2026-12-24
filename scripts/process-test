@@ -59,12 +59,18 @@ class Member:
 
 
 class Cms:
+    def __init__(self, port=PORT):
+        self.port = port
+
     def __enter__(self):
-        env = dict(os.environ, DATABASE_URL=DB, PORT=str(PORT), SITEGORE_ADMIN_PASSWORD=PASSWORD, SITEGORE_API_KEY=KEY, SITEGORE_WORKERS="2")
-        self.log = open("/tmp/process-test.log", "a")
-        self.process = subprocess.Popen([os.environ.get("SITEGORE_BINARY", "build/sitegore")], env=env, stdout=self.log, stderr=self.log)
+        self.start()
         self.wait()
         return self
+
+    def start(self):
+        env = dict(os.environ, DATABASE_URL=DB, PORT=str(self.port), SITEGORE_ADMIN_PASSWORD=PASSWORD, SITEGORE_API_KEY=KEY, SITEGORE_WORKERS="2")
+        self.log = open("/tmp/process-test.log", "a")
+        self.process = subprocess.Popen([os.environ.get("SITEGORE_BINARY", "build/sitegore")], env=env, stdout=self.log, stderr=self.log)
 
     def __exit__(self, *_):
         self.process.send_signal(signal.SIGTERM)
@@ -210,6 +216,37 @@ def exports_fit_or_say_why(cms):
     assert status == 400 and b"back up its database" in answer, f"an export with 27 MB of files answered {status}"
 
 
+def servers_start_side_by_side(cms):
+    """A deploy starts the new version while the old one, or a twin, is running."""
+    sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+    twins = [Cms(PORT + 1), Cms(PORT + 2)]
+    for t in twins:
+        t.start()
+    try:
+        time.sleep(4)
+        assert [t.process.poll() for t in twins] == [None, None], "a server that started beside another one stopped"
+        cms.wait()
+        # What a new version rewrites once must wait for a save that is under way.
+        target = sql("SELECT id FROM pages LIMIT 1")
+        link = json.dumps({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "x", "marks": [{"type": "link", "attrs": {"href": "/"}}]}]}]})
+        doc = json.loads(sql(f"SELECT doc FROM pages WHERE id = '{target}'"))
+        doc["components"] = [{"id": "t", "type_id": "text", "region": "main", "fields": {"body": link}, "hidden": False}]
+        doc.pop("link_targets", None)
+        text = json.dumps(doc).replace("'", "''")
+        sql(f"UPDATE pages SET doc = '{text}' WHERE id = '{target}'; DELETE FROM settings WHERE key = 'links_noted'")
+        with HeldLock(4):
+            late = Cms(PORT + 3)
+            late.start()
+            twins.append(late)
+            time.sleep(2)
+            assert "link_targets" not in sql(f"SELECT doc FROM pages WHERE id = '{target}'"), "a starting server rewrote a page during a save"
+        time.sleep(2)
+        assert "link_targets" in sql(f"SELECT doc FROM pages WHERE id = '{target}'"), "a starting server did not find the linked pages"
+    finally:
+        for t in twins:
+            t.__exit__()
+
+
 def kill_a_worker(cms):
     workers = cms.workers()
     if workers:
@@ -225,10 +262,11 @@ CHECKS = [
     the_signed_out_do_not_wait_for_the_lock,
     a_silent_webhook_does_not_delay_a_schedule,
     exports_fit_or_say_why,
+    servers_start_side_by_side,
     lambda cms: saves_survive(cms, kill_a_worker),
     lambda cms: saves_survive(cms, cut_connections),
 ]
-NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "killing workers loses no save", "losing the database connection loses no save"]
+NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "servers can start side by side", "killing workers loses no save", "losing the database connection loses no save"]
 
 
 def main():

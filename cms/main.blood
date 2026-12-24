@@ -106,10 +106,13 @@ priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
 /// Tables, starter content, the first administrator and the settings given by the environment.
 /// Returns why the CMS cannot start, or "".
 fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    // One server at a time: another may be starting on the same database. This connection only holds
+    // the turn, and a server that stops gives it up.
+    let turn = sql.Db.begin(.Immediate)?
+    defer { let _ = (try sql.Db.rollback(turn)).ok() }
+    provide { sql.InTx(turn) } { let _ = sql"SELECT 1::bigint FROM pg_advisory_xact_lock(727274)".scalar<i64>()? }
     migrate()?
-    index_missing()?
-    note_old_links()?
-    seed()?
+    bring_up_to_date()?
     if config.demo { install_demo()? }
     if !ensure_admin(config.admin_password)? { return "Set SITEGORE_ADMIN_PASSWORD to create the first administrator, called admin" }
     if config.api_key.len() > 0 {
@@ -124,6 +127,22 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
     let mail_problem = configure_mail(mail_server(config)?, config.public_url)?
     if mail_problem.len() > 0 { return mail_problem }
     configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
+}
+
+/// Fills in what older versions did not store, and an empty database. An older version may still be
+/// serving beside this one, so it takes the lock that its saves take.
+priv fn bring_up_to_date() -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let id = sql.Db.begin(.Immediate)?
+    let done = false
+    defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
+    provide { sql.InTx(id) } {
+        lock()?
+        index_missing()?
+        note_old_links()?
+        seed()?
+    }
+    sql.Db.commit(id)?
+    done = true
 }
 
 /// Publishes scheduled pages and expires others, or with `sending` sends webhooks and moves files into
