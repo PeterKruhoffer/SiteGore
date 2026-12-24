@@ -10,6 +10,11 @@ h1 { font-size: clamp(2rem, 6vw, 3.2rem); }
 img { max-width: 100%; height: auto; border-radius: 12px; }
 img[data-site-icon] { border-radius: 0; }
 a { color: var(--red); }
+[data-site-table] { margin: 24px 0; }
+[data-site-table] table { width: 100%; border-collapse: collapse; }
+[data-site-table] :is(th, td) { min-width: 5em; padding: 8px 16px 8px 0; border-bottom: 1px solid #0002; text-align: left; vertical-align: top; }
+[data-site-table] th[scope="col"] { border-bottom: 2px solid var(--red); }
+[data-site-table] p { margin: 0; }
 .block { margin-block: 40px; }
 .hero { display: grid; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: center; }
 .eyebrow { text-transform: uppercase; letter-spacing: 0.12em; font-size: 0.8rem; color: var(--red); margin: 0 0 8px; }

@@ -84,7 +84,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-ch
 - **Languages**: a page has a version per language, each with its own address, draft, review and publication. **Translations** lists what is missing, and what is outdated because the page it was translated from has been published with changes since. Shared content is translated field by field. A site with one language sees none of this. See [Languages](#languages).
 - **Shared content**, such as an author or product, written once and shown on many pages.
 - **Media** in the database, in a folder on disk, in an S3-compatible bucket such as AWS S3, Cloudflare R2 or Railway Buckets, or in Azure Blob Storage: images and PDFs up to 10 MB, recognised by content, not by name. See [media storage](docs/deployment.md#media-storage).
-- **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field. A save made from an outdated copy is refused, so nobody overwrites a colleague. A rich-text field can limit which formats editors may use, and offer [icons](#icons-inside-text) to put in the text.
+- **Structure** editing in the admin: component types, templates and kinds of shared content, with 14 kinds of field. A save made from an outdated copy is refused, so nobody overwrites a colleague. A rich-text field can limit which formats editors may use, and offer [icons](#icons-inside-text) and [tables](#tables-inside-text) to put in the text.
 - **Guidance in the form**: under Structure, a field can have a help text, a limit on its length and a starting value for new content. The limit holds in the form, on the page, over MCP and in imports, and one that a page already exceeds is refused with the page's name. Rich text counts its characters without the formats, and an emoji counts as two, as in a browser's own limit. A template can start new pages with a copy of the components of a page built for it.
 - **Agents** over MCP, with a personal token or by signing in from Claude or ChatGPT. They read content and, when allowed, write drafts and send them for review. Rich text can be sent as Markdown or HTML. No tool publishes, approves or deletes.
 - **Moving content** between installations as one JSON file, with a list of what would change before anything does.
@@ -127,6 +127,16 @@ An administrator gives a rich-text field its icons under **Structure**: a name, 
 The text stores only the ID, as `{"type":"icon","attrs":{"id":"star"}}`, and the field's definition has the rest under `richtext.icons`, as in BaddieCore. Both kits turn it into an `img` with `data-site-icon`, as tall as the text; to change its size in your CSS, use `!important`. The JavaScript kit's `view` finds the icons itself. In Blood, pass `kit.icons_of(fields, "body")` to `kit.rich`. Answers from `/query` and `/pages` hold no template definitions, so pass the icons to `richTextHtml` yourself there. Code of your own must put the CMS's address in front of a picture under `/media/`.
 
 Agents and imports write an icon as `:star:` in Markdown and `<img data-site-icon="star">` in HTML. An icon that a draft uses cannot be removed from its field, and a picture that an icon uses cannot be deleted from the library.
+
+### Tables inside text
+
+A rich-text field offers tables once an administrator ticks **Tables** among its formats under **Structure**, which adds `table` to `richtext.features`. A field without settings allows every other format but no tables. Editors then add a table from the toolbar, in the form and on the page. With the cursor in it, they add and delete rows and columns, mark a header row or a header column, and go from cell to cell with Tab. Tables pasted from Word, Google Docs, Excel and Google Sheets stay tables, and cells pasted into a table fill its cells.
+
+Rows are equally long, and a table has at most 50 columns. A cell holds paragraphs and lists. Merged cells come apart when they arrive: the first keeps the text and the rest are empty. A table inside a list, a quote or another table becomes its text.
+
+The text stores a table under Tiptap's names, as `table`, `tableRow`, `tableHeader` and `tableCell`. Both kits write a `<table>` inside `<div data-site-table>`, which scrolls sideways when the table is wider than the screen, and say which column or row each header cell heads, for screen readers. How the table looks is up to your CSS; `site/assets/site.css` has an example. BaddieCore and its kit do not know tables, so leave the format off in fields that a site shows with that kit.
+
+Agents and imports write a Markdown table, with `<br>` for a line break in a cell, or `<table>` in HTML.
 
 ### JavaScript sites
 

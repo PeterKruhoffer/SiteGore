@@ -11,6 +11,21 @@ test "unsafe links keep their text and lose the link" {
     assert !is_safe_url("//evil.example") && !is_safe_url("java\nscript:x") && is_safe_url("/about#team")
 }
 
+/// The same table as in js/kit/sitegore.test.js, so both kits write the same HTML.
+test "a table scrolls in a box of its own, and its header cells say what they head" {
+    let cell = cell_of("tableCell", "1 < 2")
+    let doc = "{\"type\":\"doc\",\"content\":[{\"type\":\"table\",\"content\":[{\"type\":\"tableRow\",\"content\":[${cell_of("tableHeader", "A")},{\"type\":\"tableHeader\",\"content\":[{\"type\":\"paragraph\"}]}]},{\"type\":\"tableRow\",\"content\":[${cell_of("tableHeader", "B")},$cell]},{\"type\":\"paragraph\"}]},{\"type\":\"tableRow\",\"content\":[$cell]}]}"
+    assert rich_text_html(doc, "").as_str() == "<div data-site-table=\"\" tabindex=\"0\" style=\"overflow-x:auto\"><table><tbody><tr><th scope=\"col\"><p>A</p></th><th scope=\"col\"><p></p></th></tr><tr><th scope=\"row\"><p>B</p></th><td><p>1 &lt; 2</p></td></tr></tbody></table></div>"
+    // In a first row that is not all headers, a header is its row's.
+    let side = "{\"type\":\"doc\",\"content\":[{\"type\":\"table\",\"content\":[{\"type\":\"tableRow\",\"content\":[${cell_of("tableHeader", "B")},$cell]}]}]}"
+    assert rich_text_html(side, "").as_str().contains("<th scope=\"row\"><p>B</p></th>")
+    // Words in neighbouring cells stay apart for search. A table shows, even before it has words.
+    assert rich_text_plain(side).contains("B ") && !rich_text_plain(side).contains("B1")
+    assert !rich_text_is_empty("{\"type\":\"doc\",\"content\":[{\"type\":\"table\",\"content\":[]}]}")
+}
+
+priv fn cell_of(kind: str, text: str) -> str { "{\"type\":\"$kind\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}]}" }
+
 test "plain values become paragraphs" {
     assert rich_text_html("one\n\ntwo <b>", "").as_str() == "<p>one</p><p>two &lt;b&gt;</p>"
 }

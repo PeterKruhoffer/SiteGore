@@ -72,6 +72,9 @@ const MARKS = { bold: "strong", italic: "em", underline: "u", strike: "s" };
 const MAX_DEPTH = 20;
 /** How an icon sits in a line, whatever the site's own styles say about pictures. */
 const ICON_STYLE = "display:inline;width:1em;height:1em;object-fit:contain;vertical-align:-.15em";
+/** A table wider than its column scrolls by itself, so that a phone never scrolls the whole page
+ *  sideways. The tab stop lets a keyboard scroll it in browsers that give it none. */
+const TABLE_BOX = '<div data-site-table="" tabindex="0" style="overflow-x:auto">';
 
 /**
  * A rich-text value as HTML, with all text escaped and unsafe links dropped. Links to the media
@@ -89,6 +92,18 @@ export function richTextHtml(value, cmsUrl = "", icons = []) {
   const children = (node, depth) =>
     depth > MAX_DEPTH || !Array.isArray(node?.content) ? "" : node.content.map((child) => html(child, depth + 1)).join("");
   const fromCms = (url) => escape(url.startsWith("/media/") ? cmsUrl + url : url);
+  const list = (node) => (Array.isArray(node?.content) ? node.content : []);
+  // A header cell says what it heads, for screen readers: its column in a first row of only header
+  // cells, its row anywhere else.
+  const table = (node, depth) => {
+    const rows = list(node).map((row, r) => {
+      if (row?.type !== "tableRow") return "";
+      const scope = r === 0 && list(row).every((cell) => cell?.type === "tableHeader") ? "col" : "row";
+      return `<tr>${list(row).map((cell) => (cell?.type === "tableHeader" ? `<th scope="${scope}">${children(cell, depth + 2)}</th>`
+        : cell?.type === "tableCell" ? `<td>${children(cell, depth + 2)}</td>` : "")).join("")}</tr>`;
+    });
+    return `${TABLE_BOX}<table><tbody>${rows.join("")}</tbody></table></div>`;
+  };
   const html = (node, depth) => {
     if (node?.type === "text" || node?.type === "icon") {
       const icon = node.type === "icon" && icons.find(({ id, src }) => id === node.attrs?.id && isSafeSrc(src));
@@ -107,6 +122,7 @@ export function richTextHtml(value, cmsUrl = "", icons = []) {
       return open + inner + close;
     }
     if (node?.type === "hardBreak") return "<br>";
+    if (node?.type === "table") return table(node, depth);
     const tag = node?.type === "heading" ? (node.attrs?.level === 3 ? "h3" : "h2") : Object.hasOwn(BLOCKS, node?.type) && BLOCKS[node.type];
     return tag ? `<${tag}>${children(node, depth)}</${tag}>` : "";
   };
@@ -193,7 +209,7 @@ export function view(content, { publicUrl }) {
     /** A rich-text field as safe HTML, with the icons the field offers. */
     richText(source, field) {
       const html = richTextHtml(string(source, field), cms, definition(source, field)?.richtext?.icons);
-      const empty = !/<br>|<img |[^\s<>](?![^<]*>)/.test(html);
+      const empty = !/<br>|<img |<table>|[^\s<>](?![^<]*>)/.test(html);
       return { html: empty ? "" : html, gap: gap(source, field, empty), attributes: fieldMarks(source, field, empty) };
     },
     /** A picture field, with its alt text from the media library. */

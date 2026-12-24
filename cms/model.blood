@@ -34,7 +34,7 @@ pub struct Field {
     @std.Json(omit_empty: true) fields: Vec<Field> = [],
     @std.Json(omit_empty: true) item_types: Vec<str> = [],
     /// Which formats a rich-text field allows and which icons it offers; without it, every format
-    /// and no icon.
+    /// but tables, and no icon.
     @std.Json(omit_empty: true) richtext: Option<RichTextOptions> = .None,
     /// What editors read below the field.
     @std.Json(omit_empty: true) help: str = "",
@@ -46,14 +46,15 @@ pub struct Field {
 
 /// A rich-text field's settings, as BaddieCore writes them: `{"features": ["bold", "link"],
 /// "icons": [{"id": "star", "label": "Star", "src": "/icons/star.svg"}]}`. Without `features`,
-/// every format is allowed.
+/// every format but `table` is allowed.
 @derive(Eq, std.Json)
 pub struct RichTextOptions {
     features: Vec<str> = every_format(),
     @std.Json(omit_empty: true) icons: Vec<kit.RichIcon> = [],
 }
 
-pub fn every_format() -> Vec<str> { [f.clone() for f in RICH_FEATURES] }
+/// The formats of a field that sets none. A field offers tables only when it names them.
+pub fn every_format() -> Vec<str> { [f.clone() for f in RICH_FEATURES if f != "table"] }
 
 @derive(Eq, std.Json)
 pub struct ComponentType {

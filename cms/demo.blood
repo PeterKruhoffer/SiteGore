@@ -359,7 +359,7 @@ priv fn fill_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random }
     let k = known()?
     if k.component_type("text") is .Some(text) {
         for i in 0..text.fields.len() {
-            if text.fields[i].kind == .Richtext { text.fields[i].richtext = .Some(RichTextOptions { icons: icons.clone() }) }
+            if text.fields[i].kind == .Richtext { text.fields[i].richtext = .Some(RichTextOptions { features: [f.clone() for f in RICH_FEATURES], icons: icons.clone() }) }
         }
         save_component_type(demo_actor(), text)?
     }
@@ -454,6 +454,9 @@ priv fn fill_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random }
             demo_jobj([("title", demo_js("Feature film")), ("body", demo_js("Tankers, on-set technicians and a non-disclosure agreement we will sign without reading the script."))]),
         ]))]),
         demo_text_block("How to apply", "Write to **trade@claret.example** with the name of your production, roughly how much you expect to spill, and the date of your first night. We answer within a working day. Prices are in [the 2027 trade price list](/media/${price_list.id}/${price_list.filename}).\n\nAccounts are open to theatres, schools, film and television productions, haunted attractions and, after a short interview, the occasional enthusiastic amateur."),
+        demo_component("text", [("title", demo_js("Trade prices for 2027")), ("body", demo_js(markdown_to_rich(
+            "Per litre, before VAT.\n\n| Shade | Best for | Pours like | Price |\n|---|---|---|---|\n| No. 1 Arterial | Fresh wounds and first acts | Cream | £18 |\n| No. 3 Venous | Slow deaths | Syrup | £18 |\n| No. 7 Old Wound | Bandages, floors and flashbacks | Paste | £24 |\n| No. 9 Mouth-Safe | Speaking parts | Syrup | £27 |\n| No. 13 Ectoplasm | The monster trade | Water | £31 |\n\nA drum of 20 litres is £310 in any shade.",
+            [f.clone() for f in RICH_FEATURES])))]),
     ], Seo { description: "Trade accounts for theatres, studios and haunted attractions: drums, delivery and mixing advice." }, true)?
 
     let _ = demo_page(actor, "The Shades", "/shades", "standard", [("nav_title", demo_js("Shades")), ("order", demo_jn(1))], [
