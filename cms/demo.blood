@@ -214,10 +214,11 @@ priv fn demo_component_types() -> Vec<ComponentType> {
     ]
 }
 
-/// Installs the demo once: the `article` template marks it as there. Runs in one transaction, so a
+/// Installs the demo once: the `article` template marks it as there. A site somebody has worked on
+/// never gets it, because it replaces the start page and publishes. Runs in one transaction, so a
 /// failure leaves the database as it was.
 pub fn install_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    if known()?.template("article") is .Some(_) { return }
+    if known()?.template("article") is .Some(_) || in_use()? { return }
     let tx = sql.Db.begin(.Immediate)?
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
@@ -227,6 +228,12 @@ pub fn install_demo() -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random
     }
     sql.Db.commit(tx)?
     done = true
+}
+
+/// Whether the site holds more than [[seed]] put there.
+priv fn in_use() -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM pages WHERE id <> 'home' OR revision > 1".scalar<i64>()? > 0 || sql"SELECT count(*) FROM history".scalar<i64>()? > 0
+        || sql"SELECT count(*) FROM items".scalar<i64>()? > 0
 }
 
 /// A one-page price list as a PDF, written out here like the demo's pictures: text in the PDF

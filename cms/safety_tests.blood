@@ -164,3 +164,25 @@ test "what a restored page or a deleted type leaves broken does not block other 
         }
     }
 }
+
+test "the demo goes into an empty site and never into one somebody has worked on" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let home = load_page(boss(), "home")?
+            home.title = "My own start page"
+            let _ = save_page(boss(), move home)?
+            install_demo()?
+            assert load_page(boss(), "home")?.title == "My own start page" && live_content("/")? is .None
+            let _ = sql"DELETE FROM pages".exec()?
+            let _ = sql"DELETE FROM definitions".exec()?
+            seed()?
+            install_demo()?
+            assert live_content("/")? is .Some(_)
+        }
+    }
+}

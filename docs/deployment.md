@@ -20,7 +20,7 @@ The defaults in `compose.yaml` suit a machine of your own. Before anyone else ca
 | `SITEGORE_ADMIN_PASSWORD` | Creates the first administrator, called `admin`. 10 characters or more. |
 | `SITEGORE_API_KEY` | The headless API key the site uses. 24 characters or more. |
 | `SITEGORE_CMS_URL`, `SITEGORE_SITE_URL` | The addresses browsers use for the CMS and the site, when not localhost. |
-| `SITEGORE_DEMO` | `true` (the default here) for demo content. |
+| `SITEGORE_DEMO` | `true` (the default here) for demo content. It goes only into a site nobody has worked on yet. |
 | `SITEGORE_WORKERS` | How many CMS worker processes answer requests. 4 by default. See [Workers](#workers). |
 | `SITEGORE_MEDIA_STORE`, `AWS_*` and `AZURE_*` | Where uploaded files go. Unset keeps them in PostgreSQL. See [Media storage](#media-storage). |
 | `SITEGORE_SMTP_*` and `SITEGORE_MAIL_FROM` | The mail server for email about reviews. Unset sends none. See [Email about reviews](#email-about-reviews). |
