@@ -372,25 +372,41 @@ test "what the kit writes for a table comes back as it was, empty cells too" {
     assert html_to_rich(kit.rich_text_html(doc, "").into_str(), all_features()) == doc
 }
 
+/// Whether converting `before`, 80 KB of `piece` and `after` costs about what eight texts with 10 KB of
+/// it cost. Work that grows with the square of the length costs eight times as much. Both sides are as
+/// much text, so a slow or busy machine slows them alike; when only the long text is interrupted, it is
+/// tried again.
+fn grows_with_length(html: bool, before: str, piece: str, after: str) -> bool needs { std.sys.Clock } {
+    let short = "$before${repeated(piece, 10 * 1024)}$after"
+    let long = "$before${repeated(piece, 80 * 1024)}$after"
+    for _ in 0..5 { if convert_time(html, long, 1) < 3 * convert_time(html, short, 8) { return true } }
+    false
+}
+
+priv fn convert_time(html: bool, text: str, times: u64) -> u64 needs { std.sys.Clock } {
+    let at = std.sys.Clock.now()
+    for _ in 0..times {
+        let _ = if html { html_to_rich(text, all_features()) } else { markdown_to_rich(text, all_features()) }
+    }
+    std.sys.Clock.now() - at
+}
+
 test "a table too large to edit becomes paragraphs, and a short text never grows into a huge one" {
     let wide = "<table><tr>${repeated("<td>x", 5 * 51)}</table>"
     let got = html_to_rich(wide, all_features())
     assert !got.contains("table") && std.text.split(got, "paragraph").len() == 52
     assert html_to_rich("<table><tr>${repeated("<td>x", 5 * 50)}</table>", all_features()).contains("table")
     provide { std.sys.Host } {
-        let spread = "<table><tr>${repeated("<td>x", 5 * 50)}${repeated("<tr><td>x", 320 * 1024)}</table>"
-        for html in [spread, repeated("<td colspan=50 rowspan=99999>x<tr>", 320 * 1024), "<table>${repeated("<td colspan=50 rowspan=99999>x<tr>", 320 * 1024)}", repeated("<table><tr><td>x", 320 * 1024),
-            repeated("<table><tr><td colspan=50>x</table>", 320 * 1024), "<table>${repeated("<a href=/x><td>", 320 * 1024)}"] {
-            let at = std.sys.Clock.now()
-            let out = html_to_rich(html, all_features())
-            let ms = (std.sys.Clock.now() - at) / 1_000_000
-            assert ms < 1500 && out.len() < 6 * 1024 * 1024
+        let first = "<table><tr>${repeated("<td>x", 5 * 50)}"
+        let html: [(str, str, str); 6] = [(first, "<tr><td>x", "</table>"), ("", "<td colspan=50 rowspan=99999>x<tr>", ""), ("<table>", "<td colspan=50 rowspan=99999>x<tr>", ""),
+            ("", "<table><tr><td>x", ""), ("", "<table><tr><td colspan=50>x</table>", ""), ("<table>", "<a href=/x><td>", "")]
+        for h in html {
+            assert grows_with_length(true, h.0, h.1, h.2)
+            assert html_to_rich("${h.0}${repeated(h.1, 320 * 1024)}${h.2}", all_features()).len() < 6 * 1024 * 1024
         }
         for piece in ["|a|b|\n|-|-|\n", "|", "|-", "|\n"] {
-            let at = std.sys.Clock.now()
-            let out = markdown_to_rich("|a|\n|-|\n${repeated(piece, 320 * 1024)}", all_features())
-            let ms = (std.sys.Clock.now() - at) / 1_000_000
-            assert ms < 1500 && out.len() < 12 * 1024 * 1024
+            assert grows_with_length(false, "|a|\n|-|\n", piece, "")
+            assert markdown_to_rich("|a|\n|-|\n${repeated(piece, 320 * 1024)}", all_features()).len() < 12 * 1024 * 1024
         }
     }
 }
