@@ -1,5 +1,7 @@
 # Bring a site over from BaddieCore
 
+[Back to README](../README.md)
+
 SiteGore can bring a whole BaddieCore site over: pages, components, templates, component types, shared content, images, PDFs, addresses, and what is live or scheduled. It reads BaddieCore's own API and changes nothing there.
 
 ## Do it
