@@ -94,6 +94,11 @@ pub struct BringReport {
     blocked: str = "",
 }
 
+/// Whether it loses or replaces something that `shown` did not say.
+fn BringReport.beyond(r: BringReport, shown: BringReport) -> bool {
+    r.notes.any({ n => !shown.notes.contains(n) }) || r.changes.any({ c => !shown.changes.any({ s => s.kind == c.kind && s.id == c.id && s.change == c.change }) })
+}
+
 struct Notes { all: Vec<BringNote> = [] }
 
 fn Notes.add(mut n: Notes, kind: str, about: str, name: str, move what: str) {

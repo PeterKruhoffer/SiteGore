@@ -313,6 +313,8 @@ priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.
     let apply = b.step == "apply"
     say(b.run, if apply { "Bringing it over" } else { "Checking" })?
     let text = sql"SELECT haul FROM bring_over WHERE run = ${b.run}".scalar<str>()?
+    // Nobody agreed yet to what the check did not show.
+    let shown = std.json.decode<BringReport>(sql"SELECT report FROM bring_over WHERE run = ${b.run}".scalar<str>()?) ?? BringReport {}
     let h = std.json.decode<Haul>(text) catch { bad => fail Fault.Bad { message: "What was read is damaged: ${bad.format()}" } }
     let actor = Actor { id: b.started_by.clone(), name: "", role: .Admin, paths: [] }
     let tx = sql.Db.begin(.Immediate)?
@@ -327,13 +329,13 @@ priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.
             Fault.Missing => BringReport { blocked: "Something it needed is gone", app_preview: h.site.app_preview },
             _ => ?,
         }
-        if apply && report.blocked.len() == 0 {
+        if apply && report.blocked.len() == 0 && !report.beyond(shown) {
             let _ = sql"DELETE FROM bring_files".exec()?
             if sql"UPDATE bring_over SET step = 'done', haul = '', progress = '', report = ${std.json.encode<BringReport>(report)} WHERE run = ${b.run} AND step = 'apply'".exec()? == 0 { fail Stopped {} }
         }
         report
     }
-    if apply && report.blocked.len() == 0 {
+    if apply && report.blocked.len() == 0 && !report.beyond(shown) {
         sql.Db.commit(tx)?
         done = true
         settle()
@@ -341,8 +343,9 @@ priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.
     }
     sql.Db.rollback(tx)?
     done = true
-    if apply { fail Fault.Conflict { message: report.blocked.clone() } }
-    let _ = sql"UPDATE bring_over SET step = 'ready', progress = '', report = ${std.json.encode<BringReport>(report)} WHERE run = ${b.run} AND step = 'check'".exec()?
+    if apply && report.blocked.len() > 0 { fail Fault.Conflict { message: report.blocked.clone() } }
+    let why = if apply { "It would do something else than the check showed, because this site or the box you ticked changed since. Look at what it does now, and bring it over if that is right" } else { "" }
+    let _ = sql"UPDATE bring_over SET step = 'ready', progress = '', error = $why, report = ${std.json.encode<BringReport>(report)} WHERE run = ${b.run} AND step = ${b.step}".exec()?
 }
 
 /// Forgets a round that nobody wants, with the files that were read ahead for it.
