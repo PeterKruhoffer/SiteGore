@@ -88,6 +88,11 @@ test "guidance that cannot work is refused when the definition is saved" {
             assert refusal(note([Field { name: "a", label: "A", kind: .Select, options: [Choice { value: "x", label: "X" }], starting_value: .Some(start.clone()) }]))?.contains("one of its options")
             assert refusal(note([Field { name: "a", label: "A", kind: .Richtext, starting_value: .Some(std.json.Value.Bool(true)) }]))?.contains("must be text")
             assert refusal(note([Field { name: "a", label: "A", kind: .Text, starting_value: .Some(start) }]))? == ""
+            assert refusal(note([Field { name: "a", label: "A", kind: .File, image_size: .Some(ImageSize { width: 3, height: 2 }) }]))?.contains("only an image field")
+            for (w, h, why) in [(0u64, 800u64, "a width and a height"), (1200, 10_001, "a width and a height"), (2100, 100, "too narrow"), (100, 2100, "too narrow"), (2000, 100, "")] {
+                let said = refusal(note([Field { name: "a", label: "A", kind: .Media, image_size: .Some(ImageSize { width: w, height: h }) }]))?
+                assert if why.len() == 0 { said == "" } else { said.contains(why) }
+            }
         }
     }
 }
@@ -152,7 +157,8 @@ test "the structure form stores guidance, and what is added in the editor starts
                 ("d.entry", "1"), ("d.1.label", "Wide"), ("d.1.kind", "boolean"), ("d.1.start-kind", "boolean"), ("d.1.start", "true"),
                 // Its kind was just changed from text: what was typed for the text is not a number.
                 ("d.entry", "2"), ("d.2.label", "Rows"), ("d.2.kind", "number"), ("d.2.start-kind", "text"), ("d.2.start", "abc"), ("d.2.max", "4"),
-                ("d.entry", "3"), ("d.3.label", "Links"), ("d.3.kind", "group"), ("d.3.sub.entry", "0"), ("d.3.sub.0.label", "To"), ("d.3.sub.0.kind", "url"), ("d.3.sub.0.start-kind", "url"), ("d.3.sub.0.start", "/about")]
+                ("d.entry", "3"), ("d.3.label", "Links"), ("d.3.kind", "group"), ("d.3.sub.entry", "0"), ("d.3.sub.0.label", "To"), ("d.3.sub.0.kind", "url"), ("d.3.sub.0.start-kind", "url"), ("d.3.sub.0.start", "/about"),
+                ("d.entry", "4"), ("d.4.label", "Photo"), ("d.4.kind", "media"), ("d.4.image-width", "1200"), ("d.4.image-height", "800")]
             let shown = post(v, "/admin/structure/component/new", form).body_text()?
             assert shown.contains("value=\"New teaser\"")
             form[0] = ("do", "save")
@@ -160,6 +166,10 @@ test "the structure form stores guidance, and what is added in the editor starts
             let .Some(def) = known()?.component_type("teaser") else { assert false; return }
             assert def.fields[0].help == "Say <what> it is"
             assert def.fields[0].max_length == .Some(12)
+            assert def.fields[4].image_size == .Some(ImageSize { width: 1200, height: 800 })
+            assert get(v, "/admin/structure/component/teaser").body_text()?.contains("name=\"d.4.image-height\" value=\"800\"")
+            // Sites need not know, and a change to it is no change to a page.
+            assert site_fields(def.fields)[4].image_size is .None
             assert def.fields[2] == Field { name: "rows", label: "Rows", kind: .Number }
             let .Some(t) = known()?.template("standard") else { assert false; return }
             t.regions[0].allowed_component_types.push("teaser")
@@ -171,6 +181,7 @@ test "the structure form stores guidance, and what is added in the editor starts
             let html = get(v, "/admin/pages/home").body_text()?
             assert html.contains("Say &lt;what&gt; it is")
             assert html.contains("maxlength=\"12\"")
+            assert html.contains("data-size=\"1200x800\"")
             assert post(v, "/admin/pages/home", [("do", "entry-add:c.${added.id}.links"), ("revision", "2"), ("title", "Home"), ("slug", "/"), ("component", added.id.clone()), ("c.${added.id}.title", "T"), ("component", "welcome-hero"), ("c.welcome-hero.title", "Hi")]).status == 303
             let home = load_page(boss(), "home")?
             assert home.components[0].fields.encode() == r#"{"title":"T","wide":false,"links":[{"to":"/about"}]}"#

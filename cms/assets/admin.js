@@ -979,14 +979,14 @@
     start(document);
   };
 
-  const setMedia = (box, id, thumb) => {
-    if ($("input", box).value === id) return;
+  const setMedia = (box, id, thumb, pixels = "") => {
     $("input", box).value = id;
     $(".media-now", box).replaceChildren(thumb);
     $("[data-clear-media]", box).hidden = !id;
     // A crop belongs to the picture it was made for.
     const crop = $("[data-crop]", box);
     if (crop) { crop.value = ""; $("[data-crop-media]", box).hidden = !id; }
+    box.dataset.pixels = pixels;
     touched($("input", box));
   };
 
@@ -1006,16 +1006,45 @@
   const LEAST = 0.04; // of the picture's width or height; less is a slip of the hand
   const clamp = (n, low, high) => Math.min(Math.max(n, low), high);
 
+  /** "1200x800" as two numbers, or null. */
+  const sizeOf = (text) => { const [w, h] = (text ?? "").split("x").map(Number); return w > 0 && h > 0 ? [w, h] : null; };
+
+  /** The width and height in pixels of image `id`: `known`, or as the file itself says while the CMS has not measured it. */
+  const pixelsOf = async (id, known) => {
+    if (sizeOf(known)) return sizeOf(known);
+    const whole = el("img", { src: `/media/${id}` });
+    await whole.decode();
+    return [whole.naturalWidth, whole.naturalHeight];
+  };
+
+  /** The largest crop around the focus point of `c` that is `ratio` times as wide as high, both as fractions. */
+  const largest = (c, ratio) => {
+    const width = Math.max(LEAST, Math.min(1, ratio)), height = Math.max(LEAST, Math.min(1, 1 / ratio));
+    return { ...c, width, height, x: clamp(c.focus_x - width / 2, 0, 1 - width), y: clamp(c.focus_y - height / 2, 0, 1 - height) };
+  };
+
+  /** Keeps `c` as how the picture in `box` shows, or no crop when it changes nothing. `shape` is the picture's. */
+  const keepCrop = (box, c, shape) => {
+    const id = $("input", box).value;
+    const kept = Object.fromEntries(Object.keys(WHOLE).map((key) => [key, Math.round(c[key] * 1e4) / 1e4]));
+    const plain = Object.keys(WHOLE).every((key) => kept[key] === WHOLE[key]);
+    $("[data-crop]", box).value = plain ? "" : JSON.stringify({ media: id, ...kept });
+    $(".media-now", box).replaceChildren(framed(`/media/${id}?w=480`, shape, c));
+    touched($("[data-crop]", box));
+  };
+
   /** Lets the editor crop the picture in `box` and choose the point that stays in view. */
   const cropMedia = async (box) => {
     const id = $("input", box).value;
     const input = $("[data-crop]", box);
     const src = `/media/${id}?w=1600`;
     const picture = el("img", { src, alt: "", draggable: false });
-    try { await picture.decode(); } catch { return toast("The picture did not load. Try again in a moment.", true); }
-    const shape = picture.naturalWidth / picture.naturalHeight;
+    let pixels;
+    try { [pixels] = await Promise.all([pixelsOf(id, box.dataset.pixels), picture.decode()]); } catch { return toast("The picture did not load. Try again in a moment.", true); }
+    const shape = pixels[0] / pixels[1];
     let c = { ...WHOLE, ...(input.value && JSON.parse(input.value)) };
     let ratio = 0; // the crop's width by its height, both as fractions; 0 leaves it free
+    const meant = sizeOf(box.dataset.size); // the size the field's images are meant to have
 
     const handle = (name, label) => { const b = el("button", { type: "button", className: `grab ${name}` }); b.dataset.grab = name; b.setAttribute("aria-label", label); return b; };
     const corners = [["nw", "Top left corner"], ["ne", "Top right corner"], ["sw", "Bottom left corner"], ["se", "Bottom right corner"]];
@@ -1023,22 +1052,38 @@
     const frame = el("div", { className: "frame" }, ...[...corners, ...edges].map(([name, label]) => handle(name, label)));
     const focus = handle("focus", "Focus point");
     const stage = el("div", { className: "stage" }, picture, frame, focus);
-    const shapes = el("select", {}, ...SHAPES.map(([name], i) => el("option", { value: i, textContent: name })));
+    const shapes = el("select", {}, ...(meant ? [el("option", { value: "meant", textContent: `Default ${meant[0]} × ${meant[1]}` })] : []),
+      ...SHAPES.map(([name], i) => el("option", { value: i, textContent: name })), el("option", { value: "typed", textContent: "Typed size", hidden: true }));
+    const side = (name) => { const input = el("input", { type: "number", min: 1, inputMode: "numeric", placeholder: "px" }); input.setAttribute("aria-label", `${name} in pixels`); return input; };
+    const wide = side("Width"), high = side("Height");
+    const told = el("p", { className: "hint told" });
+    told.setAttribute("role", "status");
     const previews = el("div", { className: "previews" });
-    const form = el("form", { method: "dialog" },
-      el("header", { className: "head" }, el("h2", { textContent: "Crop and focus" }), el("label", {}, el("span", { textContent: "Shape" }), shapes)),
-      el("p", { className: "hint", textContent: "Drag the corners to crop. Click what must stay visible, such as a face. The file itself does not change, and other places that show it keep their own crop." }),
-      stage, previews,
+    // A size only gives the crop its shape, so none keeps the dialog from closing.
+    const form = el("form", { method: "dialog", noValidate: true },
+      el("header", { className: "head" }, el("h2", { textContent: "Crop and focus" }), el("label", {}, el("span", { textContent: "Shape" }), shapes),
+        el("div", { className: "sides" }, el("span", { textContent: "Size" }), wide, "×", high)),
+      el("p", { className: "hint", textContent: "Drag the corners to crop, or type a size for its shape. Click what must stay visible, such as a face. The file itself does not change, and other places that show it keep their own crop." }),
+      stage, told, previews,
       el("div", { className: "row" }, el("button", { value: "use", className: "primary", textContent: "Use this" }), el("button", { value: "", className: "quiet", textContent: "Cancel" }),
-        el("button", { type: "button", className: "quiet", textContent: "Show the whole picture", onclick: () => { c = { ...WHOLE }; ratio = 0; shapes.value = 0; draw(); } })));
+        el("button", { type: "button", className: "quiet", textContent: "Show the whole picture", onclick: () => { c = { ...WHOLE }; take("0"); } })));
 
-    const draw = () => {
+    /** The typed width by the typed height, or 0 while they are empty, half typed or too far apart. */
+    const shapeTyped = () => { const by = +wide.value > 0 && +high.value > 0 ? +wide.value / +high.value : 0; return by >= 1 / 20 && by <= 20 ? by : 0; };
+
+    const draw = (typing = false) => {
       c.focus_x = clamp(c.focus_x, c.x, c.x + c.width);
       c.focus_y = clamp(c.focus_y, c.y, c.y + c.height);
       const at = (n) => `${n * 100}%`;
       Object.assign(frame.style, { left: at(c.x), top: at(c.y), width: at(c.width), height: at(c.height) });
       Object.assign(focus.style, { left: at(c.focus_x), top: at(c.focus_y) });
       frame.classList.toggle("locked", ratio > 0);
+      const has = [Math.round(c.width * pixels[0]), Math.round(c.height * pixels[1])];
+      const small = +wide.value > has[0] + 1 || +high.value > has[1] + 1;
+      const flat = !typing && +wide.value > 0 && +high.value > 0 && !shapeTyped();
+      const said = flat ? "One side can be at most 20 times as long as the other, so the crop did not change." : `The crop has ${has[0]} × ${has[1]} pixels of the picture.${small ? ` That is too few for ${wide.value || "?"} × ${high.value || "?"}, so it may look blurry.` : ""}`;
+      if (told.textContent !== said) told.textContent = said;
+      told.classList.toggle("warn", small || flat);
       previews.replaceChildren(...[["Wide", 5 / 2], ["Square", 1], ["Tall", 3 / 5]].map(([name, by]) => {
         const shown = framed(src, shape, c);
         shown.style.aspectRatio = by;
@@ -1102,26 +1147,36 @@
       event.preventDefault();
       const [dx, dy] = step.map((n) => n * (event.shiftKey ? 0.05 : 0.01));
       if (grab === "focus") Object.assign(c, { focus_x: c.focus_x + dx, focus_y: c.focus_y + dy });
-      else resize(grab, { ...c }, (grab.includes("w") ? c.x : c.x + c.width) + dx, (grab.includes("n") ? c.y : c.y + c.height) + dy);
-      draw();
-    });
-    shapes.addEventListener("change", (event) => {
-      event.stopPropagation();
-      ratio = SHAPES[shapes.value][1] / shape;
-      if (ratio) {
-        // The largest of that shape, around the focus point.
-        const width = Math.min(1, ratio), height = width / ratio;
-        Object.assign(c, { width, height, x: clamp(c.focus_x - width / 2, 0, 1 - width), y: clamp(c.focus_y - height / 2, 0, 1 - height) });
+      else {
+        const out = [grab.includes("w") ? -1 : 1, grab.includes("n") ? -1 : 1];
+        // With a shape to hold, the other side has to follow, or the crop could only grow.
+        const by = ratio ? (dx ? [dx, (dx * out[0] * out[1]) / ratio] : [dy * out[0] * out[1] * ratio, dy]) : [dx, dy];
+        resize(grab, { ...c }, (out[0] < 0 ? c.x : c.x + c.width) + by[0], (out[1] < 0 ? c.y : c.y + c.height) + by[1]);
       }
       draw();
     });
-    draw();
+    /** Holds the crop to the shape `name` of the list; a new one starts as large as it can be. */
+    const take = (name, fits = false) => {
+      shapes.value = name;
+      const size = name === "meant" ? meant : name === "typed" ? [+wide.value, +high.value] : null;
+      if (name !== "typed") [wide.value, high.value] = size ?? ["", ""];
+      ratio = (size ? size[0] / size[1] : SHAPES[name][1]) / shape;
+      if (ratio && !fits) c = largest(c, ratio);
+      draw();
+    };
+    shapes.addEventListener("change", (event) => { event.stopPropagation(); take(shapes.value); });
+    for (const input of [wide, high]) {
+      input.addEventListener("change", (event) => { event.stopPropagation(); draw(); });
+      input.addEventListener("input", (event) => {
+        event.stopPropagation();
+        if (shapeTyped()) take("typed"); else draw(true);
+      });
+    }
+    // A crop that has the field's shape keeps it while it is dragged.
+    const fits = meant && Math.abs((c.width / c.height) * shape / (meant[0] / meant[1]) - 1) < 0.01;
+    take(fits ? "meant" : "0", true);
     if ((await modal(form, "crop")) !== "use") return;
-    const kept = Object.fromEntries(Object.keys(WHOLE).map((key) => [key, Math.round(c[key] * 1e4) / 1e4]));
-    const plain = Object.keys(WHOLE).every((key) => kept[key] === WHOLE[key]);
-    input.value = plain ? "" : JSON.stringify({ media: id, ...kept });
-    $(".media-now", box).replaceChildren(framed(src.replace("1600", "480"), shape, c));
-    touched(input);
+    keepCrop(box, c, shape);
   };
 
   /** Opens the list at `url` in a dialog. Resolves to what `read` makes of the button that was pressed, or null.
@@ -1165,7 +1220,7 @@
 
   /** Opens the library to choose an image, a file or a PDF (`kind`); resolves to the choice or null. */
   const pickFile = (kind) => pickFrom(`/admin/media-picker?kind=${kind}`, "library", (button) => (
-    { id: button.dataset.pick, filename: $("b", button).textContent, thumb: $(".thumb", button).firstElementChild.cloneNode(true) }
+    { id: button.dataset.pick, filename: $("b", button).textContent, thumb: $(".thumb", button).firstElementChild.cloneNode(true), pixels: button.dataset.pixels }
   ), (content, pick) => {
     content.addEventListener("change", async (event) => {
       if (!event.target.matches("[data-upload]")) return;
@@ -1181,7 +1236,18 @@
 
   const chooseMedia = async (box) => {
     const chosen = await pickFile(box.dataset.media);
-    if (chosen) setMedia(box, chosen.id, chosen.thumb);
+    if (!chosen || $("input", box).value === chosen.id) return;
+    setMedia(box, chosen.id, chosen.thumb, chosen.pixels);
+    const meant = sizeOf(box.dataset.size);
+    if (!meant) return;
+    // The field's images are meant to have one size, so a new one starts with the crop for it.
+    let pixels;
+    try { pixels = await pixelsOf(chosen.id, chosen.pixels); } catch { return; }
+    if ($("input", box).value !== chosen.id) return;
+    const shape = pixels[0] / pixels[1];
+    const c = largest(WHOLE, meant[0] / meant[1] / shape);
+    keepCrop(box, c, shape);
+    if (c.width * pixels[0] + 1 < meant[0] || c.height * pixels[1] + 1 < meant[1]) toast(`This image has ${pixels[0]} × ${pixels[1]} pixels, too few for ${meant[0]} × ${meant[1]}, so it may look blurry.`);
   };
 
   /** Shows the picture of an icon in Structure as its address is typed. */

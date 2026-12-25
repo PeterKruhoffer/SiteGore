@@ -213,7 +213,7 @@ fn media_picker(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { 
     let found = media_found(list_media(ctx.site)?, l, if kind == "file" { "" } else { kind }, "")
     let total = found.len()
     let shown = l.cut(move found)
-    let cards = [kit.html"<li class=\"media-card\"><button type=\"button\" data-pick=\"${m.id}\"><span class=\"thumb\">${media_thumb(m)}</span><b>${m.filename}</b></button></li>" for m in shown]
+    let cards = [kit.html"<li class=\"media-card\"><button type=\"button\" data-pick=\"${m.id}\"${pixels_of(m)}><span class=\"thumb\">${media_thumb(m)}</span><b>${m.filename}</b></button></li>" for m in shown]
     let empty = kit.html.when(cards.len() == 0 && l.q.len() == 0, kit.html"<p class=\"empty\">Nothing here yet. Upload the first file.</p>")
     kit.html"""
         <header class="head"><h2>Choose ${if kind == "file" { "a file" } else if kind == "pdf" { "a PDF" } else { "an image" }}</h2>${list_form(l, "/admin/media-picker", "Find a file", kit.html"<input type=\"hidden\" name=\"kind\" value=\"$kind\">")}<label class="button">Upload<input type="file" accept="$ACCEPT" data-upload></label><button type="button" class="icon" data-close aria-label="Close">${icon("close")}</button></header>

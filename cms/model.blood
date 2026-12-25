@@ -42,7 +42,13 @@ pub struct Field {
     @std.Json(omit_empty: true) max_length: Option<u64> = .None,
     /// What the field holds in a new page, component, shared item or group entry.
     @std.Json(omit_empty: true) starting_value: Option<std.json.Value> = .None,
+    /// The size an image field's images are meant to have. A newly chosen one is cropped to that shape.
+    @std.Json(omit_empty: true) image_size: Option<ImageSize> = .None,
 }
+
+/// In pixels.
+@derive(Eq, std.Json)
+pub struct ImageSize { width: u64, height: u64 }
 
 /// A rich-text field's settings, as BaddieCore writes them: `{"features": ["bold", "link"],
 /// "icons": [{"id": "star", "label": "Star", "src": "/icons/star.svg"}]}`. Without `features`,

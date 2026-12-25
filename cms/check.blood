@@ -570,6 +570,11 @@ pub fn check_definition_fields(fields: Vec<Field>, known: Known, in_group: bool)
             check_values([f.clone()], starting_values([f.clone()]), known, "", "", mut problems)
             for p in problems { if !p.missing && !p.gone { fail .Bad { message: "The starting value does not fit. ${p.message}" } } }
         }
+        if f.image_size is .Some(size) {
+            if f.kind != .Media { fail .Bad { message: "${f.label}: only an image field has a default size" } }
+            if size.width == 0 || size.height == 0 || size.width > 10_000 || size.height > 10_000 { fail .Bad { message: "The default size of ${f.label} needs a width and a height, each from 1 to 10000 pixels" } }
+            if size.width > size.height * 20 || size.height > size.width * 20 { fail .Bad { message: "The default size of ${f.label} is too narrow: one side can be at most 20 times the other" } }
+        }
         if f.kind == .Group {
             if in_group { fail .Bad { message: "${f.label}: a group cannot hold another group" } }
             if f.fields.len() == 0 { fail .Bad { message: "${f.label} needs at least one field of its own" } }
@@ -681,10 +686,10 @@ pub fn starting_problem(template: Template, known: Known) -> Option<str> {
     .None
 }
 
-/// `fields` as sites get them. Help texts, limits and starting values are for editors, and a
+/// `fields` as sites get them. Help texts, limits, starting values and default sizes are for editors, and a
 /// change to them must not count as a change to a page that waits for review.
 pub fn site_fields(fields: Vec<Field>) -> Vec<Field> {
-    [Field { help: "", max_length: .None, starting_value: .None, fields: site_fields(f.fields), ..f.clone() } for f in fields]
+    [Field { help: "", max_length: .None, starting_value: .None, image_size: .None, fields: site_fields(f.fields), ..f.clone() } for f in fields]
 }
 
 priv fn is_field_name(name: str) -> bool {

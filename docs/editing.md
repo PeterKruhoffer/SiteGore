@@ -34,6 +34,10 @@ If you see **Send for review** where others see **Publish**, a reviewer decides.
 
 Upload a picture where you need it, or under **Media**. Files can be images or PDFs of up to 10 MB. Describe each picture there for people who cannot see it. **Crop and focus** on a picture's field cuts it for that place only and marks the point that must stay visible. The file itself never changes.
 
+Drag the corners, choose a shape, or type a size such as 1200 × 800. A typed size gives the crop its shape and tells you when the picture has too few pixels for it. The website decides how large the picture is on the page.
+
+An administrator can give an image field a default size under **Structure**, in **Help text and default size**. A picture chosen for the field from then on starts with a crop of that shape, which you can change. Pictures already in place stay as they are.
+
 ## Languages
 
 If your site has several, the languages are above the form. Choose **+ Dansk**, for example, to make the Danish version. It starts as a copy with its own address, and is published by itself. **Translations** in the menu lists what is missing, and what is outdated because the page it was translated from has changed since. Shared content is translated field by field.

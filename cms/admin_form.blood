@@ -124,7 +124,7 @@ fn input(def: Field, values: std.json.Value, name: str, ch: Choices) -> kit.html
         },
         .Items => items_input(def, values, name, label, ch),
         .Richtext => rich_input(name, raw, label, def, ch.site, counted, help),
-        .Media | .File => media_input(def.kind, name, raw, label, ch, help, def.kind == .Media, kit.crop_of(values, def.name)),
+        .Media | .File => media_input(def.kind, name, raw, label, ch, help, def.kind == .Media, kit.crop_of(values, def.name), def.image_size),
         .Group => group_input(def, values, name, label, ch),
     }
 }
@@ -190,22 +190,30 @@ fn rich_input(name: str, raw: str, label: kit.html.Html, def: Field, site: str, 
 
 priv fn rich_tool(features: Vec<str>, feature: str, move button: kit.html.Html) -> kit.html.Html { kit.html.when(features.contains(feature), button) }
 
-/// `framed` lets the editor crop an image here, as `crop` says it is now.
-fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choices, help: kit.html.Html, framed: bool = false, crop: Option<kit.Crop> = .None) -> kit.html.Html {
+/// `framed` lets the editor crop an image here, as `crop` says it is now. A new one is cropped to the
+/// shape of `size`.
+fn media_input(kind: Kind, name: str, raw: str, label: kit.html.Html, ch: Choices, help: kit.html.Html, framed: bool = false, crop: Option<kit.Crop> = .None, size: Option<ImageSize> = .None) -> kit.html.Html {
     let what = if kind == .File { "file" } else { "image" }
     let chosen = ch.media.find({ m => m.id == raw })
     let shown = match chosen {
         .Some(m) => media_thumb(m, crop),
         .None => if raw.len() > 0 { kit.html"<span class=\"none\">This file is gone</span>" } else { kit.html"<span class=\"none\">No $what chosen</span>" },
     }
+    let meant = match size { .Some(s) => kit.html" data-size=\"${s.width}x${s.height}\"", .None => kit.html.none() }
+    let pixels = match chosen { .Some(m) => pixels_of(m), .None => kit.html.none() }
     let frame = kit.html.when(framed, kit.html"""
         <input type="hidden" name="${kit.crop_key(name)}" value="${match crop { .Some(c) => std.json.encode<kit.Crop>(c), .None => "" }}" data-crop><button type="button" class="quiet" data-crop-media${flag("hidden", chosen is .None)}>Crop and focus</button>
         """)
     kit.html"""
-        <div class="field" data-field="$name"><span>$label</span><div class="media-field" data-media="$what">
+        <div class="field" data-field="$name"><span>$label</span><div class="media-field" data-media="$what"$meant$pixels>
         <input type="hidden" name="$name" value="$raw"><div class="media-now">$shown</div>
         <div class="row"><button type="button" class="quiet" data-choose-media>Choose $what</button>$frame<button type="button" class="quiet" data-clear-media${flag("hidden", raw.len() == 0)}>Remove</button></div></div>$help</div>
         """
+}
+
+/// An image's size for the script, once it is known.
+pub fn pixels_of(m: Media) -> kit.html.Html {
+    if (m.width ?? 0) == 0 { kit.html.none() } else { kit.html" data-pixels=\"${m.width ?? 0}x${m.height ?? 0}\"" }
 }
 
 /// A file as a small picture.

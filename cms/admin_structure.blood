@@ -68,6 +68,10 @@ priv fn read_fields(f: Form, prefix: str) -> Vec<Field> fails { Fault } {
         field.help = f.get("$at.help").trim()
         let max = f.get("$at.max").trim()
         if max.len() > 0 && has_length(kind) { field.max_length = .Some(std.num.parse_u64(max) ?? 0) }
+        let width = f.get("$at.image-width").trim()
+        let height = f.get("$at.image-height").trim()
+        // One without the other is refused with the definition's other mistakes.
+        if kind == .Media && (width.len() > 0 || height.len() > 0) { field.image_size = .Some(ImageSize { width: std.num.parse_u64(width) ?? 0, height: std.num.parse_u64(height) ?? 0 }) }
         // The form shows the input of the kind the field had; another kind starts over.
         if f.get("$at.start-kind") == kind_id(kind) {
             let typed = f.values([Field { name: "start", label: "The starting value of ${field.label}", kind }], "$at.")?
@@ -114,7 +118,7 @@ priv fn icon_rows(d: Field, at: str, site: str) -> kit.html.Html {
 
 priv fn has_length(kind: Kind) -> bool { kind == .Text || kind == .Textarea || kind == .Richtext }
 
-/// A field's help text, limit and starting value. Closed until one is set, to keep a long list of
+/// A field's help text, limit, starting value and default size. Closed until one is set, to keep a long list of
 /// fields short.
 priv fn guide_inputs(d: Field, at: str, site: str) -> kit.html.Html {
     let max = match d.max_length { .Some(n) => "$n", .None => "" }
@@ -127,11 +131,20 @@ priv fn guide_inputs(d: Field, at: str, site: str) -> kit.html.Html {
         let field = Field { name: "start", label, required: false, help: "", max_length: .None, ..d.clone() }
         start = kit.html"<input type=\"hidden\" name=\"$at.start-kind\" value=\"${kind_id(d.kind)}\">${input(field, values.finish(), "$at.start", Choices { site: site.clone() })}"
     }
-    let any = d.help.len() > 0 || d.max_length is .Some(_) || d.starting_value is .Some(_)
-    let names = if has_length(d.kind) { "Help text, limit and starting value" } else if can_start(d.kind) { "Help text and starting value" } else { "Help text" }
+    let size = kit.html.none()
+    if d.kind == .Media {
+        let (width, height) = match d.image_size { .Some(s) => ("${s.width}", "${s.height}"), .None => ("", "") }
+        size = kit.html"""
+            <div class="size-row"><label class="field"><span>Default width</span><input type="number" min="1" max="10000" name="$at.image-width" value="$width" placeholder="Any"></label>
+            <label class="field"><span>Default height</span><input type="number" min="1" max="10000" name="$at.image-height" value="$height" placeholder="Any"></label></div>
+            <p class="hint">In pixels, such as 1200 by 800. An image chosen from now on starts cropped to that shape, and editors can change the crop.</p>
+            """
+    }
+    let any = d.image_size is .Some(_) || d.help.len() > 0 || d.max_length is .Some(_) || d.starting_value is .Some(_)
+    let names = if has_length(d.kind) { "Help text, limit and starting value" } else if can_start(d.kind) { "Help text and starting value" } else if d.kind == .Media { "Help text and default size" } else { "Help text" }
     kit.html"""
         <details class="guide" id="$at.guide"${flag("open", any)}><summary>$names</summary>
-        <div class="guide-row"><label class="field"><span>Help text</span><input name="$at.help" value="${d.help}" placeholder="What editors read below the field"></label>$limit</div>$start</details>
+        <div class="guide-row"><label class="field"><span>Help text</span><input name="$at.help" value="${d.help}" placeholder="What editors read below the field"></label>$limit</div>$start$size</details>
         """
 }
 
