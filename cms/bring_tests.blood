@@ -154,3 +154,29 @@ test "one site's round leaves the pages and definitions of the others alone" {
         }
     }
 }
+
+fn base_or_why(raw: str) -> str { try { source_base(raw)? } catch { Fault.Bad { message } => message, _ => "other" } }
+
+test "an address, revision or time that would do harm is refused before anything changes" {
+    assert base_or_why("http://cms.example.com/admin").contains("unencrypted") && base_or_why("http://10.example.com").contains("unencrypted") && base_or_why("http://172.32.0.1").contains("unencrypted")
+    for near in ["https://cms.example.com", "http://localhost:3000", "http://cms:3000", "http://cms.railway.internal:80", "http://10.0.0.5", "http://172.20.0.2:3000"] { assert base_or_why("$near/admin?x") == near }
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let file = Media { id: "f", filename: "f.png", content_type: "image/png", size: 1, alt: "", uploaded_by: "x", created_at: std.i64.MAX }
+            let odd = [small_haul()?, small_haul()?, small_haul()?, small_haul()?]
+            odd[0].site.pages[0].revision = std.i64.MAX
+            odd[1].live[0].page.revision = -1
+            odd[2].site.expiries[0].unpublish_at = std.i64.MAX
+            odd[3].site.media.push(file)
+            for h in odd {
+                let refused = try { let _ = bring("", h.clone())?; false } catch { Fault.Bad { message } => message.contains("cannot be"), _ => false }
+                assert refused
+            }
+        }
+    }
+}

@@ -770,6 +770,7 @@ fn bring_in(actor: Actor, site: str, h: Haul, source: str, make_room: bool, with
 {
     need_admin(actor)?
     let _ = site_of(site)?
+    check_numbers(h)?
     let report = BringReport { app_preview: h.site.app_preview }
     let unread = Notes {}
     for m in h.site.media {
@@ -866,6 +867,30 @@ fn bring_in(actor: Actor, site: str, h: Haul, source: str, make_room: bool, with
     remember_brought(h, a)?
     report.notes = a.notes.all.clone()
     report
+}
+
+/// The latest time that fits when counted in nanoseconds: the year 2255.
+priv const LATEST_TIME: i64 = 9_000_000_000
+priv const MOST_REVISIONS: i64 = 1_000_000_000_000
+
+/// Refuses revisions and times that no site has. Counting on from one near the end of the number
+/// range would stop the server, each time somebody opened or saved what it came with.
+priv fn check_numbers(h: Haul) -> () fails { Fault } {
+    for p in h.site.pages { check_revision(p.slug, p.revision, p.published_revision)? }
+    for i in h.site.items { check_revision(i.name, i.revision, i.published_revision)? }
+    for s in h.live { check_revision(s.page.slug, s.page.revision, s.page.published_revision)?; for m in s.media { check_time(m.filename, m.created_at)? } }
+    for s in h.live_items { check_revision(s.item.name, s.item.revision, s.item.published_revision)?; for m in s.media { check_time(m.filename, m.created_at)? } }
+    for m in h.site.media { check_time(m.filename, m.created_at)? }
+    for e in h.site.expiries { check_time(e.page_id, e.unpublish_at)? }
+    for s in h.site.schedules { check_time(s.page_id, s.publish_at)?; check_time(s.page_id, s.unpublish_at ?? 0)? }
+}
+
+priv fn check_revision(name: str, revision: i64, published: Option<i64>) -> () fails { Fault } {
+    for r in [revision, published ?? 1] { if r < 1 || r > MOST_REVISIONS { fail .Bad { message: "BaddieCore says that $name is at revision $r, which cannot be" } } }
+}
+
+priv fn check_time(name: str, at: i64) -> () fails { Fault } {
+    if at < 0 || at > LATEST_TIME { fail .Bad { message: "BaddieCore gives $name the time $at, which cannot be" } }
 }
 
 /// The page's address and its aliases.

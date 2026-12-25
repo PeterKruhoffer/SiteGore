@@ -10,7 +10,7 @@ SiteGore can bring a whole BaddieCore site over: pages, components, templates, c
 4. Choose **Bring it over**. Everything goes in at once, or nothing does. If this site has changed since the check in a way that matters, SiteGore stops and shows the new result instead.
 5. Under **Connected site**, make an API key and set the preview page. Give the website the key and SiteGore's address in place of BaddieCore's. The website needs no other change, unless the check said that an ID becomes another.
 
-SiteGore's server must be able to reach BaddieCore. It signs in with a password, so a BaddieCore that only has single sign-on cannot be read. The password is not stored, and SiteGore signs out when it has read the site.
+SiteGore's server must be able to reach BaddieCore. It signs in with a password, so a BaddieCore that only has single sign-on cannot be read. The password is not stored, and SiteGore signs out when it has read the site. The address must start with https://, except on this machine or a private network, because the password would travel unencrypted.
 
 ## What does not come along
 
@@ -45,4 +45,4 @@ Pages, shared content and addresses on the other sites stay as they are. Sites s
 
 A server that stops in the middle leaves the site as it was. Another one takes over after two minutes, and gives up after three tries.
 
-Others cannot save while SiteGore checks or brings the site in, though the website keeps answering. With 3,000 pages that was about a minute each time, and SiteGore used 465 MB of memory. A small site takes a second or two.
+Others cannot save while SiteGore checks or brings the site in, though the website keeps answering. With 4,000 short pages that was about 20 seconds each time. A save that waits for more than 15 seconds is refused and can be sent again. Memory follows the amount of text: 60 pages of 1 MB each took 470 MB. All drafts together may be 64 MB, and so may all live pages, without the files. A small site takes a second or two.

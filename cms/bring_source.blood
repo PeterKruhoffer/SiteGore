@@ -8,15 +8,27 @@
 /// Files come from `/media/{id}`, one at a time, and wait in `bring_files` or the media store.
 namespace sitegore
 
-/// The largest answer SiteGore takes: the drafts of a very large site at once.
-priv const MAX_HAUL: u64 = 256 * 1024 * 1024
+/// The largest answer SiteGore takes: the drafts of a very large site at once. Fitting a site in takes
+/// about eight times its size in memory, so the live pages together may be no larger.
+priv const MAX_HAUL: u64 = 64 * 1024 * 1024
+/// The largest live page.
+priv const MAX_LIVE: u64 = 16 * 1024 * 1024
 /// Live pages asked for at a time. BaddieCore answers at most 12 readers at once.
 priv const AT_ONCE: u64 = 4
 /// How long a round may be silent before another server takes it over.
 priv const SILENT: i64 = 120
 
 /// Where BaddieCore is and how to be let in.
-struct Source { base: str, cookie: str, key: str }
+struct Source {
+    base: str, cookie: str, key: str,
+    /// How long one answer may take, and how often to ask again while BaddieCore is busy.
+    seconds: u64 = 600, tries: u64 = 5,
+}
+
+/// Signing in is a request that somebody waits for, and [[CHANGE_SECONDS]] ends the whole worker, so
+/// its four questions together must stay well below that.
+priv const ENTER_SECONDS: u64 = 30
+priv const ENTER_TRIES: u64 = 1
 
 @derive(std.Json)
 priv struct SourceLogin { username: str, password: str }
@@ -28,15 +40,22 @@ fn source_base(raw: str) -> str fails { Fault } {
     let url = raw.trim()
     let u = http.parse_url(url) catch { _ => fail Fault.Bad { message: "Enter BaddieCore's address, starting with https:// or http://" } }
     if url.contains("@") { fail .Bad { message: "Leave the username out of the address" } }
+    if u.scheme == .Http && !is_near(std.text.lower(u.host)) { fail .Bad { message: "Use https://. Over http:// the password would travel unencrypted" } }
     let start = (url.find("://") ?? 0) + 3
     let end = url.find_from("/", start) ?? url.len()
-    let _ = u
     url[0..end].clone()
+}
+
+/// Whether a host is on this machine or a private network, where http:// is common.
+fn is_near(host: str) -> bool {
+    let number = std.text.trim_matches(host, "0123456789.").len() == 0
+    may_be_plain(host) || host.ends_with(".internal") || host.ends_with(".local")
+        || (number && (host.starts_with("10.") || host.starts_with("192.168.") || ["172.$n." for n in 16..32].any({ net => host.starts_with(net) })))
 }
 
 priv fn source_send(s: Source, req: http.ClientRequest, max: u64) -> SourceAnswer needs { http.Client } fails { Fault } {
     let ready = try {
-        let one = req.clone().with_max_response_bytes(max).with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 120_000, total_ms: 600_000, idle_ms: 60_000 })
+        let one = req.clone().with_max_response_bytes(max).with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: std.num.min<u64>(120_000, s.seconds * 1000), total_ms: s.seconds * 1000, idle_ms: 60_000 })
         if s.cookie.len() > 0 { one = one.with_header("Cookie", s.cookie)? }
         one
     } catch { _ => fail Fault.Bad { message: "BaddieCore's session could not be sent back to it" } }
@@ -44,6 +63,8 @@ priv fn source_send(s: Source, req: http.ClientRequest, max: u64) -> SourceAnswe
         let res = http.Client.execute(ready)?
         SourceAnswer { status: res.status, headers: res.headers.clone(), body: res.body.clone() }
     } catch {
+        // What is broken off has no status.
+        http.ClientError.Response { status, .. } if status == 0 => fail Fault.Unavailable { message: "${s.base} sent more than SiteGore can take, or broke off in the middle" },
         http.ClientError.Response { status, headers, body, .. } => SourceAnswer { status, headers, body },
         http.ClientError.Request { .. } => fail Fault.Unavailable { message: "${s.base} did not answer. Check the address, and that SiteGore's server can reach it" },
     }
@@ -55,7 +76,7 @@ priv fn source_get(s: Source, path: str, max: u64 = MAX_HAUL) -> SourceAnswer ne
     // Reading 12 at once is BaddieCore's own limit, and its visitors come first.
     loop (tries: u64 = 0) {
         let res = source_send(s, req, max)?
-        if res.status != 503 || tries >= 5 { return res }
+        if res.status != 503 || tries >= s.tries { return res }
         std.sys.Clock.sleep(std.time.millis(500))
         continue(tries + 1)
     }
@@ -70,7 +91,7 @@ priv fn source_read<T: std.Json>(s: Source, path: str) -> T needs { http.Client,
 
 /// Signs in to the BaddieCore at `raw` and checks that everything can be read there.
 fn enter_source(raw: str, username: str, password: str, key: str) -> Source needs { http.Client, std.sys.Clock } fails { Fault } {
-    let s = Source { base: source_base(raw)?, cookie: "", key: key.trim() }
+    let s = Source { base: source_base(raw)?, cookie: "", key: key.trim(), seconds: ENTER_SECONDS, tries: ENTER_TRIES }
     let res = source_send(s, http.ClientRequest.post("${s.base}/api/login").with_json<SourceLogin>(SourceLogin { username: username.trim(), password: password.clone() }), 65_536)?
     if res.status >= 300 && res.status < 400 { fail .Bad { message: "${s.base} sends visitors on to ${res.headers.get("location") ?? "another address"}. Enter that address" } }
     if !res.headers.contains("x-baddiecore-version") { fail .Bad { message: "${s.base} does not answer as BaddieCore does. Check the address" } }
@@ -146,14 +167,14 @@ fn sitemap_paths(xml: str) -> Vec<str> {
     out
 }
 
-/// A live page, or why it could not be read.
-priv fn live_page_there(s: Source, slug: str) -> Result<Option<Snapshot>, str> needs { http.Client, std.sys.Clock } {
+/// A live page and the size of its answer, or why it could not be read.
+priv fn live_page_there(s: Source, slug: str) -> Result<Option<(Snapshot, u64)>, str> needs { http.Client, std.sys.Clock } {
     let route = if s.key.len() > 0 { "/api/headless/content" } else { "/api/content" }
-    let res = try { source_get(s, "$route?slug=$slug")? } catch { e => return .Err(fault_text(e)) }
+    let res = try { source_get(s, "$route?slug=$slug", MAX_LIVE)? } catch { e => return .Err(fault_text(e)) }
     // It went offline after the list was made, which the second look tells.
     if res.status == 404 { return .Ok(.None) }
     if res.status != 200 { return .Err("BaddieCore answered HTTP ${res.status} for the live page $slug") }
-    match (try std.json.decode_bytes<Snapshot>(res.body.view_of())) { .Ok(snap) => .Ok(.Some(snap)), .Err(bad) => .Err("SiteGore does not understand the live page $slug: ${bad.format()}") }
+    match (try std.json.decode_bytes<Snapshot>(res.body.view_of())) { .Ok(snap) => .Ok(.Some((snap, res.body.len()))), .Err(bad) => .Err("SiteGore does not understand the live page $slug: ${bad.format()}") }
 }
 
 /// Everything but the files. `None` when somebody changed the site meanwhile.
@@ -161,13 +182,15 @@ priv fn read_content(s: Source, run: str) -> Option<Haul> needs { sql.Db, http.C
     say(run, "Reading drafts and structure", 600)?
     let h = Haul { site: source_read<HaulSite>(s, "/api/admin/bootstrap")? }
     let slugs = live_slugs(s)?
+    let size: u64 = 0
     loop (from: u64 = 0) {
         if from >= slugs.len() { break }
         say(run, "Reading live pages: $from of ${slugs.len()}")?
         let to = std.num.min(from + 100, slugs.len())
         for found in std.tasks.par_map_dynamic(slugs.view_of()[from..to], 100 / AT_ONCE, { slug => live_page_there(s, slug) }) {
-            match found { .Ok(.Some(snap)) => h.live.push(snap.clone()), .Ok(.None) => {}, .Err(why) => fail .Unavailable { message: why.clone() } }
+            match found { .Ok(.Some(page)) => { h.live.push(page.0.clone()); size += page.1 }, .Ok(.None) => {}, .Err(why) => fail .Unavailable { message: why.clone() } }
         }
+        if size > MAX_HAUL { fail .Unavailable { message: "The live pages are larger than ${MAX_HAUL / 1024 / 1024} MB together, which is more than SiteGore can bring over at once" } }
         continue(to)
     }
     let live = [i.clone() for i in h.site.items if i.published_revision is .Some(_)]
@@ -352,6 +375,8 @@ priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.
     defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
     let report = provide { sql.InTx(tx) } {
         lock()?
+        // PostgreSQL would keep the plans it made while the tables were nearly empty, and read every page for each one that comes.
+        let _ = sql"SELECT set_config('plan_cache_mode', 'force_custom_plan', true)".scalar<str>()?
         // It says nothing while it works, and this tells other servers that it does. See [[bring_step]].
         let _ = sql"SELECT 1::bigint FROM pg_advisory_xact_lock(727275)".scalar<i64>()?
         let report = try { bring_in(actor, b.site, h, b.source, b.make_room, apply)? } catch {
