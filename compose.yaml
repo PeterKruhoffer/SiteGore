@@ -7,24 +7,25 @@ services:
     image: sitegore
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${SITEGORE_CMS_PORT:-3000}:3000"
     environment:
       # sslmode=disable: the database is only reachable on compose's own network, and pkg/pg's
       # default, prefer, refuses a server whose certificate it cannot verify.
       DATABASE_URL: postgres://sitegore:${POSTGRES_PASSWORD:-sitegore}@postgres:5432/sitegore?sslmode=disable
       SITEGORE_ADMIN_PASSWORD: ${SITEGORE_ADMIN_PASSWORD:-change-this-password}
       SITEGORE_API_KEY: ${SITEGORE_API_KEY:-local-development-api-key-change-me}
-      SITEGORE_PREVIEW_URL: ${SITEGORE_SITE_URL:-http://localhost:3001}/preview
+      SITEGORE_PREVIEW_URL: ${SITEGORE_SITE_URL:-http://localhost:${SITEGORE_SITE_PORT:-3001}}/preview
       SITEGORE_DEMO: ${SITEGORE_DEMO:-true}
+      SITEGORE_WORKERS: ${SITEGORE_WORKERS:-4}
       # Optional: the key `sitegore status|pull|push` sends; see docs/structure-in-git.md.
       SITEGORE_STRUCTURE_KEY: ${SITEGORE_STRUCTURE_KEY:-}
-      # Optional: sign in through an OpenID Connect provider; see docs/deployment.md.
+      # Optional: sign in through an OpenID Connect provider; see docs/single-sign-on.md.
       SITEGORE_OIDC_ISSUER: ${SITEGORE_OIDC_ISSUER:-}
       SITEGORE_OIDC_CLIENT_ID: ${SITEGORE_OIDC_CLIENT_ID:-}
       SITEGORE_OIDC_CLIENT_SECRET: ${SITEGORE_OIDC_CLIENT_SECRET:-}
       SITEGORE_OIDC_LABEL: ${SITEGORE_OIDC_LABEL:-}
-      # Optional: email about reviews, sent through your mail server; see docs/deployment.md.
-      SITEGORE_PUBLIC_URL: ${SITEGORE_CMS_URL:-http://localhost:3000}
+      # Optional: email about reviews, sent through your mail server; see docs/email.md.
+      SITEGORE_PUBLIC_URL: ${SITEGORE_CMS_URL:-http://localhost:${SITEGORE_CMS_PORT:-3000}}
       SITEGORE_MAIL_FROM: ${SITEGORE_MAIL_FROM:-}
       SITEGORE_SMTP_HOST: ${SITEGORE_SMTP_HOST:-}
       SITEGORE_SMTP_PORT: ${SITEGORE_SMTP_PORT:-}
@@ -32,7 +33,7 @@ services:
       SITEGORE_SMTP_PASSWORD: ${SITEGORE_SMTP_PASSWORD:-}
       SITEGORE_SMTP_TLS: ${SITEGORE_SMTP_TLS:-}
       # Optional: keep uploaded files outside PostgreSQL, in an S3-compatible bucket, in Azure, or
-      # with file:///app/media in the media_data volume below; see docs/deployment.md.
+      # with file:///app/media in the media_data volume below; see docs/media-storage.md.
       SITEGORE_MEDIA_STORE: ${SITEGORE_MEDIA_STORE:-}
       AWS_ENDPOINT: ${AWS_ENDPOINT:-}
       AWS_REGION: ${AWS_REGION:-}
@@ -57,12 +58,12 @@ services:
     command: ["site"]
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3001:3000"
+      - "127.0.0.1:${SITEGORE_SITE_PORT:-3001}:3000"
     environment:
       # The site fetches content from the CMS over compose's network, and gives browsers the
       # CMS's published address for media.
       SITEGORE_URL: http://cms:3000
-      SITEGORE_PUBLIC_URL: ${SITEGORE_CMS_URL:-http://localhost:3000}
+      SITEGORE_PUBLIC_URL: ${SITEGORE_CMS_URL:-http://localhost:${SITEGORE_CMS_PORT:-3000}}
       SITEGORE_API_KEY: ${SITEGORE_API_KEY:-local-development-api-key-change-me}
     depends_on:
       cms:

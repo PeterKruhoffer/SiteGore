@@ -23,6 +23,7 @@ case "$version" in
     ;;
 esac
 
+[ "$(uname -s)" = Linux ] || { echo "install-blood: this installs Blood on Linux only. On a Mac or Windows, run SiteGore with Docker" >&2; exit 1; }
 case "$(uname -m)" in
   x86_64) host=linux-x86_64 sha256=$x86_64_sha256 ;;
   aarch64) host=linux-arm64 sha256=$arm64_sha256 ;;

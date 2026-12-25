@@ -10,3 +10,5 @@ js/examples/*/.astro/
 js/examples/*/dist/
 js/examples/*/next-env.d.ts
 js/examples/*/AGENTS.md
+/backups/
+/media-backup/
