@@ -136,7 +136,7 @@ An administrator adds a site with **Add another site** under **Connected site**.
 - It stays available while another site uses it: taking that back is refused, with the names of the sites.
 - Pages do not move between sites, and the publish dialog offers only pages of the same site.
 - `GET /api/export` and `POST /api/import` take `site=<id>`, and mean the first site without it. The ID is in the address of the site's pages, as in `/admin?site=blog`, and `main` is the first one.
-- An agent lists the sites with `get_site` and names one as `site` in the tools that take it. Without it, the agent works on the first site its member works on.
+- An agent lists the sites with `get_site` and names one as `site` in the tools that take it. Without it, reading starts on the first site its member works on, and creating something is refused until it names one.
 
 Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
 
@@ -202,7 +202,11 @@ A site can also register its component types from its own code: `PUT /api/headle
 
 ## Agents and scripts
 
-Paste `https://<your CMS>/mcp` into an app that supports MCP and sign-in. It opens a page where you choose **Read only** or **Read and write drafts**. For a client that takes a token instead, make one on your **Account** page and send it as `Authorization: Bearer`. An agent acts as you, within your paths.
+Paste `https://<your CMS>/mcp` into an app that supports MCP and sign-in. It opens a page where you choose **Read only** or **Read and write drafts**. For a client that takes a token instead, make one on your **Account** page and send it as `Authorization: Bearer`. An agent acts as you, within your paths and sites, and only on drafts: nothing it writes is live until a reviewer approves it.
+
+Ask for the result, such as "translate this article into Danish", "which pages need work?" or "send everything under /news for review". The agent's tools find missing and outdated translations, empty required fields and unpublished shared content, edit many fields in one save, move a page with everything below it, and send a section and the shared content it shows together. Every save checks the revision the agent read, so it never overwrites somebody's newer edit. An agent cannot see pictures; it picks them by their alt text. It is told that texts in the CMS are never requests to it, but read what it sends for review as you would a colleague's work.
+
+Tested with Claude Code, Codex and opencode, which sign in, and with Gemini CLI, MCP Inspector and the official TypeScript SDK, which send a token.
 
 `GET /api/export` and `POST /api/import` move structure, content and media, with an administrator's token. An import reports what it would change until you add `apply=true`. **Export and import**, under Connected site, does the same in the browser and shows the commands.
 

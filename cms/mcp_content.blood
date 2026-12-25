@@ -1,0 +1,269 @@
+/// Pages and shared content as agents read and write them. Rich text goes out as HTML, which a model
+/// reads and edits more surely than a document in JSON. What an agent sends goes on top of the
+/// draft: a part it leaves out stays, null empties it, and rich text it sends back as it read it
+/// stays the very document it was.
+namespace sitegore
+
+/// A list as a JSON value.
+fn json_list(all: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.parse("[${std.text.join([v.encode() for v in all], ",")}]") ?? std.json.Value.Null
+}
+
+/// The members of a list, none for anything else.
+fn json_items(list: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if list.is_array() { for i in 0..list.len() { if list.at_view(i) is .Some(v) { out.push(v.to_owned()) } } }
+    out
+}
+
+fn as_json<T: std.Json>(value: T) -> std.json.Value { std.json.Value.parse(std.json.encode<T>(value)) ?? std.json.Value.Null }
+
+/// The names of an object's members, none for anything else.
+fn key_names(values: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if values is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+/// The member `name` of an object, null when it has none.
+fn member(values: std.json.Value, name: str) -> std.json.Value { (values.get_view(name) ?? std.json.Value.Null).to_owned() }
+
+/// `values` with the member `from` called `to`.
+fn renamed(values: std.json.Value, from: str, to: str) -> std.json.Value {
+    let .Object { keys, values: all } = values else { return values.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(if keys[i] == from { to } else { keys[i] }, all[i].clone()) }
+    out.finish()
+}
+
+// Reading
+
+/// The rich text `raw` of the field `def` as HTML that [[html_to_rich]] reads back, without what only
+/// a site needs.
+fn rich_shown(def: Field, raw: str) -> str {
+    let icons = [kit.RichIcon { id: i.id.clone(), label: "", src: "/" } for i in rich_icons(def)]
+    let html = sitegore.kit.rich_text_html(raw, "", icons).into_str()
+    for i in icons { html = html.replace("<img data-site-icon=\"${i.id}\" src=\"/\" alt=\"\" style=\"${kit.ICON_STYLE}\">", "<img data-site-icon=\"${i.id}\">") }
+    html.replace("<div data-site-table=\"\" tabindex=\"0\" style=\"${kit.TABLE_STYLE}\">", "").replace("</div>", "")
+        .replace("<tbody>", "").replace("</tbody>", "").replace("<th scope=\"col\">", "<th>").replace("<th scope=\"row\">", "<th>")
+}
+
+/// `values` with every rich text as `{"html": ...}`, in groups too.
+fn shown_values(defs: Vec<Field>, values: std.json.Value) -> std.json.Value {
+    let .Object { keys, values: all } = values else { return values.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let value = all[i]
+        let .Some(def) = defs.find({ d => d.name == keys[i] }) else { out.push(keys[i], value.clone()); continue }
+        if def.kind == .Richtext && value.is_str() {
+            let html = std.json.object()
+            html.push("html", std.json.Value.Str(rich_shown(def, value.as_str() ?? "")))
+            out.push(keys[i], html.finish())
+        } else if def.kind == .Group && value.is_array() {
+            out.push(keys[i], json_list([shown_values(def.fields, entry) for entry in json_items(value)]))
+        } else { out.push(keys[i], value.clone()) }
+    }
+    out.finish()
+}
+
+fn template_fields(k: Known, id: str) -> Vec<Field> { match k.template(id) { .Some(t) => t.fields, .None => [] } }
+fn component_fields(k: Known, id: str) -> Vec<Field> { match k.component_type(id) { .Some(t) => t.fields, .None => [] } }
+
+/// A draft as agents get it: links at their pages' present addresses, its site and language by name,
+/// and nothing only the CMS uses.
+fn page_json(page: Page, k: Known) -> std.json.Value needs { sql.Db } fails { sql.Error, Fault } {
+    let shown = followed_page(page, k)?
+    shown.fields = shown_values(template_fields(k, shown.template_id), shown.fields)
+    for c in mut shown.components { c.fields = shown_values(component_fields(k, c.type_id), c.fields) }
+    let .Object { keys, values } = as_json<Page>(shown) else { return std.json.Value.Null }
+    let out = std.json.object()
+    let site = site_label(page.site)?
+    if site.len() > 0 {
+        out.push("site", std.json.Value.Str(site_code(page.site)))
+        out.push("site_name", std.json.Value.Str(site))
+    }
+    for i in 0..keys.len() {
+        if keys[i] == "site" || keys[i] == "language" || keys[i] == "link_targets" { continue }
+        out.push(if keys[i] == "slug" { "path" } else { keys[i] }, values[i].clone())
+    }
+    let language = language_code(languages(page.site)?, page.language)
+    if language.len() > 0 { out.push("language", std.json.Value.Str(language)) }
+    out.finish()
+}
+
+fn item_json(item: Item, k: Known) -> std.json.Value needs { sql.Db } fails { sql.Error, Fault } {
+    let shown = followed_item(item, k.item_types)?
+    let defs: Vec<Field> = match k.item_type(item.type_id) { .Some(t) => t.fields, .None => [] }
+    shown.fields = shown_values(defs, shown.fields)
+    shown.translations = match shown.translations {
+        .Some(all) => .Some([ItemTranslation { language: t.language.clone(), name: t.name.clone(), fields: shown_values(defs, t.fields) } for t in all]),
+        .None => .None,
+    }
+    let .Object { keys, values } = as_json<Item>(shown) else { return std.json.Value.Null }
+    let out = std.json.object()
+    let site = site_label(item.site)?
+    if site.len() > 0 {
+        out.push("site", std.json.Value.Str(site_code(item.site)))
+        out.push("site_name", std.json.Value.Str(site))
+    }
+    for i in 0..keys.len() { if keys[i] != "site" && keys[i] != "link_targets" { out.push(keys[i], values[i].clone()) } }
+    out.finish()
+}
+
+// Writing
+
+/// The object an agent sent as `name`. Some models send one as text.
+fn object_arg(args: std.json.Value, name: str) -> std.json.Value fails { Fault } {
+    let value = member(args, name)
+    if value.as_str() is .Some(text) { value = std.json.Value.parse(text) ?? std.json.Value.Null }
+    if !value.is_object() { fail .Bad { message: "$name must be an object" } }
+    value
+}
+
+/// Refuses members of `sent` that are not among `names`, which would otherwise be lost without a word.
+fn only_known(sent: std.json.Value, names: Vec<str>, what: str) -> () fails { Fault } {
+    if !sent.is_object() { fail .Bad { message: "$what must be an object" } }
+    let odd = [key.clone() for key in key_names(sent) if !names.contains(key)]
+    if odd.len() > 0 { fail .Bad { message: "$what has no ${std.text.join(odd, ", ")}. It takes ${std.text.join(names, ", ")}. Nothing was saved" } }
+}
+
+/// `sent` as the values to store, once every name in it is a field's. `before` holds the states it
+/// may repeat a rich text from. In a group's `entry`, an image keeps the crop that it has there.
+priv fn taken(defs: Vec<Field>, sent: std.json.Value, before: Vec<std.json.Value>, what: str, entry: bool) -> std.json.Value fails { Fault } {
+    let .Object { keys, values } = sent else { fail .Bad { message: "$what must be an object of field names and values" } }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let value = values[i]
+        if value.is_null() { continue }
+        let .Some(def) = defs.find({ d => d.name == keys[i] }) else {
+            let known = defs.any({ d => d.kind == .Media && kit.crop_key(d.name) == keys[i] }) || before.any({ b => b.get_view(keys[i]) is .Some(_) })
+            if !known {
+                let names = std.text.join([d.name.clone() for d in defs], ", ")
+                fail .Bad { message: "$what has no field ${keys[i]}. ${if names.len() > 0 { "Its fields are $names" } else { "It has no fields" }}. Nothing was saved" }
+            }
+            out.push(keys[i], value.clone())
+            continue
+        }
+        if def.kind == .Richtext {
+            out.push(keys[i], taken_rich(def, value, before))
+        } else if def.kind == .Group && value.is_array() {
+            let entries: Vec<std.json.Value> = []
+            for b in before { for e in json_items(member(b, def.name)) { entries.push(e.clone()) } }
+            let next: Vec<std.json.Value> = []
+            for e in json_items(value) { next.push(taken(def.fields, e, entries, "An entry of ${def.name}", true)?) }
+            out.push(keys[i], json_list(next))
+        } else { out.push(keys[i], value.clone()) }
+        if entry && def.kind == .Media && sent.get_view(kit.crop_key(def.name)) is .None {
+            let same = before.find({ b => text_of(b, def.name) == (value.as_str() ?? "") && b.get_view(kit.crop_key(def.name)) is .Some(_) })
+            if same is .Some(b) { out.push(kit.crop_key(def.name), member(b, kit.crop_key(def.name))) }
+        }
+    }
+    out.finish()
+}
+
+/// A rich text as sent: the stored document when it is the text the agent read, and plain text as
+/// the Markdown or HTML it is.
+priv fn taken_rich(def: Field, value: std.json.Value, before: Vec<std.json.Value>) -> std.json.Value {
+    let raw = value.as_str() ?? ""
+    let html = if value.is_object() { text_of(value, "html") } else { raw }
+    for b in before {
+        let had = text_of(b, def.name)
+        if had.len() > 0 && (raw == had || html == rich_shown(def, had)) { return std.json.Value.Str(had) }
+    }
+    if !value.is_str() || raw.starts_with("{") || raw.trim().len() == 0 { return value.clone() }
+    let out = std.json.object()
+    out.push(if raw.trim().starts_with("<") { "html" } else { "markdown" }, value.clone())
+    out.finish()
+}
+
+/// `now` with the values an agent sent on top of it.
+fn values_with(defs: Vec<Field>, now: std.json.Value, sent: std.json.Value, what: str) -> std.json.Value fails { Fault } {
+    merge_fields(merge_fields(now, sent), taken(defs, sent, [now.clone()], what, false)?)
+}
+
+/// The components an agent sent: one that is on the page keeps what is left out, one without an ID
+/// gets one, and one of the page that is not in the list goes.
+priv fn components_with(now: Vec<Component>, sent: std.json.Value, k: Known) -> std.json.Value needs { std.sys.Random } fails { Fault } {
+    if !sent.is_array() { fail .Bad { message: "components must be a list of every component the page should have" } }
+    let out: Vec<std.json.Value> = []
+    for c in json_items(sent) {
+        only_known(c, ["id", "type_id", "region", "parent", "fields", "hidden"], "A component")?
+        let id = text_of(c, "id")
+        let old = now.find({ o => o.id == id && (c.get_view("type_id") is .None || o.type_id == text_of(c, "type_id")) })
+        let type_id: str = match old { .Some(o) => o.type_id, .None => text_of(c, "type_id") }
+        let .Some(def) = k.component_type(type_id) else {
+            if old is .Some(o) { out.push(merge_fields(as_json<Component>(o), c)); continue }
+            fail .Bad { message: "There is no component type \"$type_id\". The types are ${std.text.join([t.id.clone() for t in k.component_types], ", ")}. Nothing was saved" }
+        }
+        let base = match old { .Some(o) => as_json<Component>(o), .None => std.json.object().finish() }
+        let had = match old { .Some(o) => o.fields.clone(), .None => empty_fields() }
+        let fields = if c.get_view("fields") is .Some(f) { values_with(def.fields, had, f, "The component type $type_id")? } else { had }
+        let next = with_value(merge_fields(base, c), "fields", fields)
+        if id.len() == 0 { next = with_value(next, "id", std.json.Value.Str(random_hex(6))) }
+        if text_of(next, "region").len() == 0 { fail .Bad { message: "Say which region the $type_id component goes in, as region. get_schema lists the regions of the template. Nothing was saved" } }
+        out.push(next)
+    }
+    json_list(out)
+}
+
+const SEO_PARTS: [str; 3] = ["title", "description", "image"]
+
+fn seo_with(now: Seo, sent: std.json.Value) -> Seo fails { Fault } {
+    only_known(sent, [p.clone() for p in SEO_PARTS], "seo")?
+    std.json.decode<Seo>(merge_fields(as_json<Seo>(now), sent).encode()) catch { bad => fail .Bad { message: "seo is not valid: ${bad.format()}" } }
+}
+
+/// The draft `now` with the page an agent sent on top of it.
+fn draft_with(now: Page, sent: std.json.Value, k: Known) -> Page needs { std.sys.Random } fails { Fault } {
+    only_known(sent, ["id", "revision", "title", "path", "aliases", "template_id", "fields", "components", "seo",
+        "slug", "published_revision", "language", "translation_group", "site", "site_name"], "page")?
+    let raw = renamed(sent, "path", "slug")
+    let template_id = if raw.get_view("template_id") is .Some(_) { text_of(raw, "template_id") } else { now.template_id.clone() }
+    if raw.get_view("fields") is .Some(f) { raw = with_value(raw, "fields", values_with(template_fields(k, template_id), now.fields, f, "The template $template_id")?) }
+    if raw.get_view("components") is .Some(c) { raw = with_value(raw, "components", components_with(now.components, c, k)?) }
+    if raw.get_view("seo") is .Some(s) { if s.is_object() { raw = with_value(raw, "seo", as_json<Seo>(seo_with(now.seo, s)?)) } }
+    let all = merge_fields(as_json<Page>(now), raw)
+    std.json.decode<Page>(all.encode()) catch { bad => fail .Bad { message: "page is not valid: ${bad.format()}. Nothing was saved" } }
+}
+
+/// The shared item `now` with the item an agent sent on top of it. A translation it changes counts as
+/// brought in step with the main language, one it leaves alone stays as it was.
+fn item_with(now: Item, sent: std.json.Value, k: Known) -> Item fails { Fault } {
+    only_known(sent, ["id", "revision", "name", "fields", "translations", "all_sites", "type_id", "published_revision", "site", "site_name"], "item")?
+    let defs: Vec<Field> = match k.item_type(now.type_id) { .Some(t) => t.fields, .None => [] }
+    let what = "The type ${now.type_id}"
+    let raw = sent.clone()
+    if raw.get_view("fields") is .Some(f) { raw = with_value(raw, "fields", values_with(defs, now.fields, f, what)?) }
+    if raw.get_view("translations") is .Some(list) {
+        let texts = translatable(defs)
+        let had = now.translations ?? []
+        let next: Vec<std.json.Value> = []
+        for t in json_items(list) {
+            only_known(t, ["language", "name", "fields"], "A translation")?
+            let old = had.find({ o => o.language == text_of(t, "language") }) ?? ItemTranslation { language: text_of(t, "language"), fields: empty_fields() }
+            let new = ItemTranslation {
+                language: old.language.clone(), name: if t.get_view("name") is .Some(_) { text_of(t, "name") } else { old.name.clone() }, source: old.source.clone(),
+                fields: if t.get_view("fields") is .Some(f) { values_with(texts, old.fields, f, "A translation of $what")? } else { old.fields.clone() },
+            }
+            if new != old { new.source = "" }
+            next.push(as_json<ItemTranslation>(new))
+        }
+        for o in had { if !json_items(list).any({ t => text_of(t, "language") == o.language }) { next.push(as_json<ItemTranslation>(o)) } }
+        raw = with_value(raw, "translations", json_list(next))
+    }
+    let all = merge_fields(as_json<Item>(now), raw)
+    std.json.decode<Item>(all.encode()) catch { bad => fail .Bad { message: "item is not valid: ${bad.format()}. Nothing was saved" } }
+}
+
+fn problem_text(p: Problem) -> str { if p.at.len() > 0 { "${p.message} (component ${p.at})" } else { p.message.clone() } }
+
+/// Refuses a save with everything that is wrong with it at once, so that one more try is enough.
+fn refuse_problems(problems: Vec<Problem>) -> () fails { Fault } {
+    let wrong = [problem_text(p) for p in problems if !p.missing]
+    if wrong.len() > 0 { fail .Bad { message: "Nothing was saved. ${std.text.join(wrong, ". ")}" } }
+}
+
+/// Refuses a change made from another revision than the one stored.
+fn need_revision(now: i64, sent: i64, read: str) -> () fails { Fault } {
+    if now != sent { fail .Conflict { message: "It is at revision $now and you sent revision $sent. Someone saved it after you read it, or the number is wrong. Nothing was changed. Read it again with $read and redo your change on that" } }
+}

@@ -110,7 +110,7 @@ test "an agent writes Markdown into a rich-text field and the page stores a docu
                 let page = from_doc<Page>(home)?
                 let .Some(c) = page.components.find({ c => known()?.component_type(c.type_id) is .Some(t) && t.fields.any({ f => f.name == "body" && f.kind == .Richtext }) }) else { assert false; return }
                 provide { FilesInDb, Cms(Assets { files: [] }), http.Call.Loopback } {
-                    let args = "{\"page_id\":\"${page.id}\",\"revision\":${page.revision},\"component_id\":\"${c.id}\",\"fields\":{\"body\":{\"markdown\":\"Hello **there**\"}}}"
+                    let args = "{\"page_id\":\"${page.id}\",\"revision\":${page.revision},\"components\":{\"${c.id}\":{\"body\":{\"markdown\":\"Hello **there**\"}}}}"
                     let (_, failed) = tool(token, "set_fields", args)?
                     assert !failed
                 }

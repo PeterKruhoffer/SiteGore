@@ -7,19 +7,27 @@ struct MemberView { id: str, name: str, role: str, paths: Vec<str> }
 @derive(std.Json)
 struct NameView { id: str, name: str }
 
+/// A site the member works on, and an editor's paths there.
+@derive(std.Json)
+struct SiteWork { id: str, name: str, @std.Json(omit_empty: true) paths: Vec<str> = [] }
+
 @derive(std.Json)
 struct PageView {
-    id: str, path: str, title: str, template_id: str, revision: i64, published_revision: Option<i64>,
-    live_path: Option<str>, review: Option<str>, publish_at: Option<i64>, unpublish_at: Option<i64>,
-    @std.Json(omit_empty: true) language: str = "", @std.Json(omit_empty: true) translation_group: str = "",
+    id: str, path: str, title: str, template_id: str, revision: i64,
+    @std.Json(omit_empty: true) published_revision: Option<i64> = .None, @std.Json(omit_empty: true) live_path: Option<str> = .None,
+    @std.Json(omit_empty: true) review: Option<str> = .None, @std.Json(omit_empty: true) publish_at: Option<i64> = .None,
+    @std.Json(omit_empty: true) unpublish_at: Option<i64> = .None, @std.Json(omit_empty: true) language: str = "", @std.Json(omit_empty: true) translation_group: str = "",
     @std.Json(omit_empty: true) outdated: Option<bool> = .None,
 }
 
 @derive(std.Json)
 struct SiteView {
     /// The site below, and every site the member works on; left out while there is one.
-    @std.Json(omit_empty: true) site: str = "", @std.Json(omit_empty: true) sites: Vec<NameView> = [],
+    @std.Json(omit_empty: true) site: str = "", @std.Json(omit_empty: true) site_name: str = "",
+    @std.Json(omit_empty: true) sites: Vec<SiteWork> = [],
     member: MemberView, can_write: bool, preview_url: str, templates: Vec<NameView>, pages: Vec<PageView>,
+    /// Says that `pages` is not all of them.
+    @std.Json(omit_empty: true) more_pages: str = "",
     @std.Json(omit_empty: true) languages: Vec<Language> = [],
 }
 
@@ -33,7 +41,50 @@ struct ReviewView { status: str, revision: i64, submitted_by: str, feedback: str
 struct ScheduleView { revision: i64, publish_at: i64, unpublish_at: Option<i64>, error: str }
 
 @derive(std.Json)
-struct PageDetail { page: Page, live: Option<LiveView>, review: Option<ReviewView>, schedule: Option<ScheduleView>, problems: Vec<str> }
+struct PageDetail {
+    page: std.json.Value, live: Option<LiveView>, review: Option<ReviewView>, schedule: Option<ScheduleView>, problems: Vec<str>,
+    @std.Json(omit_empty: true) shared_not_live: Vec<SharedView> = [],
+    /// Asked for only: reading every page below takes time on a large site.
+    @std.Json(omit_empty: true) below: Option<Vec<BelowView>> = .None,
+    @std.Json(omit_empty: true) outdated: Option<OutdatedView> = .None,
+    /// Asked for, or because the save moved the page.
+    @std.Json(omit_empty: true) links_here: Option<Vec<LinkHere>> = .None,
+    @std.Json(omit_empty: true) moved: str = "",
+}
+
+/// A page or shared item that links to the page. `path` is empty for an item.
+@derive(std.Json)
+struct LinkHere { id: str, title: str, @std.Json(omit_empty: true) path: str = "" }
+
+/// Shared content on the page whose draft is not what sites get. `why_not` says why it cannot go along.
+@derive(std.Json)
+struct SharedView { id: str, name: str, type: str, revision: i64, state: str, @std.Json(omit_empty: true) why_not: str = "" }
+
+/// A page below with changes that are not live.
+@derive(std.Json)
+struct BelowView { page_id: str, path: str, title: str, revision: i64, @std.Json(omit_empty: true) why_not: str = "" }
+
+/// What changed in the page this one was translated from.
+@derive(std.Json)
+struct OutdatedView { translated_from: str, title: str, path: str, changes: Vec<ChangeView> }
+
+@derive(std.Json)
+struct ChangeView { @std.Json(omit_empty: true) component_id: str = "", field: str, was: std.json.Value, now: std.json.Value }
+
+@derive(std.Json)
+struct ItemDetail {
+    item: std.json.Value, live: bool, problems: Vec<str>, @std.Json(omit_empty: true) review: Option<ReviewView> = .None,
+    @std.Json(omit_empty: true) not_translated: Vec<str> = [], @std.Json(omit_empty: true) outdated_translations: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct WorkView { kind: str, id: str, @std.Json(omit_empty: true) path: str = "", title: str, needs: Vec<str> }
+
+@derive(std.Json)
+struct WorkList { @std.Json(omit_empty: true) site: str = "", total: u64, shown: u64, work: Vec<WorkView> }
+
+@derive(std.Json)
+struct Submitted { submitted: Vec<str>, @std.Json(omit_empty: true) not_live: Vec<str> = [], next: str }
 
 @derive(std.Json)
 struct Found { kind: str, id: str, title: str, path: str, excerpt: str, @std.Json(omit_empty: true) site: str = "" }
@@ -62,19 +113,25 @@ priv fn sent_revision(args: std.json.Value) -> str {
 @derive(std.Json)
 struct PreviewView { token: str, url: Option<str>, expires_in: i64 }
 
+/// How many pages `get_site` lists at once: more would fill much of what a model can hold.
+const MOST_PAGES: u64 = 200
+
 @derive(std.Json)
 struct Done { done: str }
 
-/// The site a tool is about: the one it names, or else the first the member works on.
-priv fn site_arg(actor: Actor, args: std.json.Value) -> str needs { sql.Db } fails { sql.Error, Fault } {
+/// The site a tool is about: the one it names, or else the first the member works on. What makes
+/// something new has to name it when the member works on several, so that nothing lands on a site
+/// nobody chose.
+priv fn site_arg(actor: Actor, args: std.json.Value, makes: bool = false) -> str needs { sql.Db } fails { sql.Error, Fault } {
     let code = text_of(args, "site")
-    if code.len() > 0 {
-        let site = site_id(code)
-        need_site(actor, site)?
-        return site
-    }
     let open = open_sites(actor)?
     if open.len() == 0 { fail .Forbidden { message: "You work on no site yet. An administrator decides which" } }
+    let names = std.text.join(["${site_code(s.id)} (${s.name})" for s in open], ", ")
+    if code.len() > 0 {
+        let .Some(site) = open.find({ s => site_code(s.id) == code }) else { fail .Forbidden { message: "You work on no site called $code. Your sites are $names" } }
+        return site.id.clone()
+    }
+    if makes && open.len() > 1 { fail .Bad { message: "You work on several sites: $names. Say which one this is for, as site" } }
     open[0].id.clone()
 }
 
@@ -85,26 +142,44 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
         let site = site_arg(actor, args)?
         let all = languages(site)?
         let old = outdated_translations()?
+        let under = text_of(args, "under")
+        let rows = [r.clone() for r in list_pages(actor, site)? if under.len() == 0 || is_within(r.slug, under)]
+        let total = rows.len()
+        rows.truncate(MOST_PAGES)
         let pages = [PageView {
             id: r.id.clone(), path: r.slug.clone(), title: r.title.clone(), template_id: r.template_id.clone(), revision: r.revision,
             published_revision: r.published_revision, live_path: r.live_slug.clone(), review: r.review.clone(), publish_at: r.publish_at, unpublish_at: r.unpublish_at,
             language: language_code(all, r.language), translation_group: if all.len() == 0 { "" } else { r.translation_group.clone() },
             outdated: if old.contains(r.id) { .Some(true) } else { .None },
-        } for r in list_pages(actor, site)?]
+        } for r in rows]
         return std.json.encode<SiteView>(SiteView {
-            site: if site_label(site)?.len() > 0 { site_code(site) } else { "" }, sites: if open.len() > 1 { [NameView { id: site_code(s.id), name: s.name.clone() } for s in open] } else { [] },
-            member: MemberView { id: actor.id.clone(), name: actor.name.clone(), role: actor.role.id().clone(), paths: actor.paths.clone() },
+            site: if site_label(site)?.len() > 0 { site_code(site) } else { "" }, site_name: site_label(site)?,
+            sites: if open.len() > 1 { [SiteWork { id: site_code(s.id), name: s.name.clone(), paths: paths_on(actor.paths, s.id) } for s in open] } else { [] },
+            member: MemberView { id: actor.id.clone(), name: actor.name.clone(), role: actor.role.id().clone(), paths: paths_on(actor.paths, site) },
             can_write: agent.write, preview_url: preview_url(site)?,
             templates: [NameView { id: t.id.clone(), name: t.name.clone() } for t in known()?.templates if t.serves(site)], pages, languages: all,
+            more_pages: if total > MOST_PAGES { "These are the first $MOST_PAGES of $total pages. Name a section as under, or use search or find_work" } else { "" },
         })
     }
-    if name == "get_page" { return std.json.encode<PageDetail>(page_detail(actor, page_id_of(actor, args)?)?) }
+    if name == "get_page" {
+        let id = page_id_of(actor, args)?
+        let page = load_page(actor, id)?
+        let out = page_detail(actor, page, .None, flag_arg(args, "below")?)?
+        if flag_arg(args, "links")? { out.links_here = .Some(links_here(actor, page)?) }
+        return std.json.encode<PageDetail>(out)
+    }
+    if name == "find_work" { return std.json.encode<WorkList>(find_work(actor, site_arg(actor, args)?, args)?) }
     if name == "search" { return std.json.encode<Vec<Found>>(search(actor, text_of(args, "query"), args)?) }
     if name == "get_schema" {
         let k = known()?
+        let open = open_sites(actor)?
+        // Only administrators may know of sites they do not work on.
+        let templates: Vec<Template> = if actor.is_admin() { k.templates } else {
+            [Template { sites: [site_code(s.id) for s in open if t.sites.contains(site_code(s.id))], ..t.clone() } for t in k.templates if open.any({ s => t.serves(s.id) })]
+        }
         return std.json.encode<SchemaView>(SchemaView {
             component_types: [with_revision<ComponentType>(t) for t in k.component_types],
-            templates: [with_revision<Template>(t) for t in k.templates],
+            templates: [with_revision<Template>(t) for t in templates],
             item_types: [with_revision<ItemType>(t) for t in k.item_types],
         })
     }
@@ -121,7 +196,8 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
     if name == "get_item" { // What every site may use, every member may read.
         let item = load_item(text_of(args, "id"))?
         if item.all_sites is .None { need_site(actor, item.site)? }
-        return std.json.encode<Item>(shown_item(item)?) }
+        return std.json.encode<ItemDetail>(item_detail(item)?)
+    }
     if name == "preview_link" {
         let id = text_of(args, "page_id")
         let page = load_page(actor, id)?
@@ -139,40 +215,71 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
 
 fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if name == "create_page" {
-        return std.json.encode<Page>(create_page(actor, site_arg(actor, args)?, text_of(args, "title"), text_of(args, "path"), text_of(args, "template_id"))?)
+        let page = create_page(actor, site_arg(actor, args, true)?, text_of(args, "title"), text_of(args, "path"), text_of(args, "template_id"))?
+        return std.json.encode<PageDetail>(page_detail(actor, page)?)
     }
     if name == "create_translation" {
-        return std.json.encode<Page>(shown_page(create_translation(actor, text_of(args, "page_id"), text_of(args, "language"), text_of(args, "title"), text_of(args, "path"))?)?)
+        let page = create_translation(actor, text_of(args, "page_id"), text_of(args, "language"), text_of(args, "title"), text_of(args, "path"))?
+        return std.json.encode<PageDetail>(page_detail(actor, page)?)
     }
     if name == "mark_translated" {
         mark_translated(actor, text_of(args, "page_id"))?
         return std.json.encode<Done>(Done { done: "Marked as up to date" })
     }
-    if name == "save_page" { return std.json.encode<Page>(shown_page(save_page(actor, filled<Page>(args, "page", load_page(actor, sent_id(args, "page"))?)?)?)?) }
+    if name == "save_page" {
+        let sent = object_arg(args, "page")?
+        let now = load_page(actor, text_of(sent, "id"))?
+        let revision = arg_revision(sent)?
+        let k = known_on(now.site)?
+        need_revision(now.revision, revision, "get_page")?
+        return std.json.encode<PageDetail>(save_draft(actor, draft_with(followed_page(now, k)?, sent, k)?, k)?)
+    }
     if name == "set_fields" {
-        let page = followed_page(load_page(actor, text_of(args, "page_id"))?, known()?)?
-        page.revision = arg_revision(args)?
-        let changes = args.get_view("fields") ?? std.json.Value.Null
-        let component = text_of(args, "component_id")
-        if component.len() == 0 {
-            page.fields = merge_fields(page.fields, changes)
-        } else {
-            let .Some(i) = page.components.find_index({ c => c.id == component }) else { fail .Bad { message: "The page has no component $component" } }
-            page.components[i].fields = merge_fields(page.components[i].fields, changes)
+        let page = load_page(actor, text_of(args, "page_id"))?
+        need_revision(page.revision, arg_revision(args)?, "get_page")?
+        let k = known_on(page.site)?
+        page = followed_page(page, k)?
+        if args.get_view("fields") is .Some(_) {
+            page.fields = values_with(template_fields(k, page.template_id), page.fields, object_arg(args, "fields")?, "The template ${page.template_id}")?
+        }
+        if args.get_view("components") is .Some(_) {
+            if object_arg(args, "components")? is .Object { keys, values } {
+                for n in 0..keys.len() {
+                    let .Some(at) = page.components.find_index({ c => c.id == keys[n] }) else {
+                        fail .Bad { message: "The page has no component ${keys[n]}. Its components are ${std.text.join(["${c.id} (${c.type_id})" for c in page.components], ", ")}. Nothing was saved" }
+                    }
+                    let c = page.components[at].clone()
+                    page.components[at].fields = values_with(component_fields(k, c.type_id), c.fields, values[n], "The component type ${c.type_id}")?
+                }
+            }
         }
         if args.get_view("title") is .Some(_) { page.title = text_of(args, "title") }
-        return std.json.encode<Page>(shown_page(save_page(actor, move page)?)?)
+        if args.get_view("path") is .Some(_) { page.slug = text_of(args, "path") }
+        if args.get_view("seo") is .Some(_) { page.seo = seo_with(page.seo, object_arg(args, "seo")?)? }
+        return std.json.encode<PageDetail>(save_draft(actor, move page, k)?)
     }
-    if name == "submit_for_review" {
-        submit_page(actor, text_of(args, "page_id"), arg_revision(args)?, arg_time(args, "publish_at"), arg_time(args, "unpublish_at"))?
-        return std.json.encode<Done>(Done { done: "Submitted. A reviewer decides whether it goes live" })
-    }
-    if name == "create_item" { return std.json.encode<Item>(create_item(actor, site_arg(actor, args)?, text_of(args, "type_id"), text_of(args, "name"))?) }
+    if name == "submit_for_review" { return std.json.encode<Submitted>(submit_drafts(actor, args)?) }
+    if name == "create_item" { return std.json.encode<ItemDetail>(item_detail(create_item(actor, site_arg(actor, args, true)?, text_of(args, "type_id"), text_of(args, "name"))?)?) }
     if name == "submit_item" {
-        submit_item(actor, text_of(args, "id"), arg_revision(args)?)?
-        return std.json.encode<Done>(Done { done: "Submitted. A reviewer decides whether it goes live" })
+        let item = open_item(actor, text_of(args, "id"))?
+        need_revision(item.revision, arg_revision(args)?, "get_item")?
+        submit_item(actor, item.id, item.revision)?
+        return std.json.encode<Submitted>(Submitted { submitted: [item.name.clone()], next: DECIDES })
     }
-    if name == "save_item" { return std.json.encode<Item>(shown_item(save_item(actor, filled<Item>(args, "item", open_item(actor, sent_id(args, "item"))?)?)?)?) }
+    if name == "save_item" {
+        let sent = object_arg(args, "item")?
+        let now = open_item(actor, text_of(sent, "id"))?
+        need_revision(now.revision, arg_revision(sent)?, "get_item")?
+        let k = known_on(now.site)?
+        let item = item_with(followed_item(now, k.item_types)?, sent, k)?
+        if k.item_type(now.type_id) is .Some(def) {
+            let shown = item.clone()
+            shown.fields = convert_markup(def.fields, shown.fields)
+            shown.translations = .Some([ItemTranslation { fields: convert_markup(def.fields, t.fields), ..t.clone() } for t in shown.translations ?? []])
+            refuse_problems(check_item(shown, def, k))?
+        }
+        return std.json.encode<ItemDetail>(item_detail(save_item(actor, move item)?)?)
+    }
     if name == "save_component_type" {
         let def = arg_as<ComponentType>(args, "definition")?
         def.fields = convert_starting_values(def.fields)
@@ -198,37 +305,22 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
     fail .Bad { message: "Unknown tool: $name" }
 }
 
-priv fn sent_id(args: std.json.Value, name: str) -> str { text_of(args.get_view(name) ?? std.json.Value.Null, "id") }
-
-/// The page or item in `args`, with what the agent left out as it is now, because leaving a part out
-/// is a slip more often than a wish to empty it. Only the revision must always be sent.
-priv fn filled<T: std.Json>(args: std.json.Value, name: str, now: T) -> T fails { Fault } {
-    let sent = args.get_view(name) ?? std.json.Value.Null
-    if sent.get_view("revision") is .None { fail .Bad { message: "Send the revision you read" } }
-    let all = merge_fields(std.json.Value.parse(std.json.encode<T>(now)) ?? std.json.Value.Null, sent)
-    std.json.decode<T>(all.encode()) catch { bad => fail .Bad { message: "$name is not valid: ${bad.format()}" } }
-}
-
-/// A draft as agents get it: links at their pages' present addresses, and nothing only the CMS uses.
-priv fn shown_page(page: Page) -> Page needs { sql.Db } fails { sql.Error, Fault } {
-    Page { link_targets: [], ..followed_page(page, known()?)? }
-}
-
-priv fn shown_item(item: Item) -> Item needs { sql.Db } fails { sql.Error, Fault } {
-    Item { link_targets: [], ..followed_item(item, known()?.item_types)? }
-}
-
 priv fn page_id_of(actor: Actor, args: std.json.Value) -> str needs { sql.Db } fails { sql.Error, Fault } {
     let id = text_of(args, "id")
     if id.len() > 0 { return id }
     let path = text_of(args, "path")
+    if path.len() == 0 { fail .Bad { message: "Give the page's id or path" } }
     let site = site_arg(actor, args)?
-    let .Some(found) = sql"SELECT id FROM pages WHERE site = $site AND slug = $path".scalar_opt<str>()? else { fail .Missing }
+    // Before looking, so that the answer does not tell which addresses elsewhere have a draft.
+    if !actor.can_edit(site, path) { fail .Forbidden { message: "You have no access to $path" } }
+    let .Some(found) = sql"SELECT id FROM pages WHERE site = $site AND slug = $path".scalar_opt<str>()? else { fail .Bad { message: "There is no page at $path. get_site lists the pages, and search finds words in them" } }
     found
 }
 
-fn page_detail(actor: Actor, id: str) -> PageDetail needs { sql.Db } fails { sql.Error, Fault } {
-    let page = load_page(actor, id)?
+/// The page with where it stands. `k` is as for [[save_page]].
+fn page_detail(actor: Actor, page: Page, known: Option<Known> = .None, with_below: bool = false) -> PageDetail needs { sql.Db } fails { sql.Error, Fault } {
+    let id = page.id.clone()
+    let k = match known { .Some(before) => before, .None => known_on(page.site)? }
     let live: Option<LiveView> = match live_page(id)? {
         .Some(l) => Option.Some(LiveView { path: l.slug.clone(), title: l.title.clone(), revision: l.revision, published_at: l.published_at, unpublish_at: l.unpublish_at }),
         .None => .None,
@@ -241,8 +333,204 @@ fn page_detail(actor: Actor, id: str) -> PageDetail needs { sql.Db } fails { sql
         .Some(s) => Option.Some(ScheduleView { revision: s.revision, publish_at: s.publish_at, unpublish_at: s.unpublish_at, error: s.error.clone() }),
         .None => .None,
     }
-    let problems = [if p.at.len() > 0 { "${p.message} (component ${p.at})" } else { p.message.clone() } for p in check_page(page, known_on(page.site)?)]
-    PageDetail { page: shown_page(page)?, live, review, schedule, problems }
+    let plan = publish_plan(actor, page, with_below, .Some(k.clone()))?
+    PageDetail {
+        page: page_json(page, k)?, live, review, schedule, problems: [problem_text(p) for p in check_page(page, k)],
+        shared_not_live: [shared_view(i) for i in plan.items if i.pages.contains(id)],
+        below: if with_below { .Some([BelowView { page_id: b.row.id.clone(), path: b.row.slug.clone(), title: b.row.title.clone(), revision: b.row.revision, why_not: b.why.clone() } for b in plan.below]) } else { .None },
+        outdated: outdated_view(page, k)?,
+    }
+}
+
+priv fn shared_view(i: RelatedItem) -> SharedView {
+    let state = if i.review == "submitted" { "Waits for a reviewer" } else if i.live { "Edited since it was published, so the page shows the older version" } else { "Never published, so the page shows without it" }
+    SharedView { id: i.id.clone(), name: i.name.clone(), type: i.kind.clone(), revision: i.revision, state: state.clone(), why_not: i.why.clone() }
+}
+
+/// What the page `page` was translated from says now and did not say then, when it is outdated.
+/// Whoever may edit the translation may read this, because sites show it.
+priv fn outdated_view(page: Page, k: Known) -> Option<OutdatedView> needs { sql.Db } fails { sql.Error, Fault } {
+    if page.translation_group.len() == 0 || !outdated_translations()?.contains(page.id) { return .None }
+    let .Some(before) = sql"SELECT doc FROM translation_sources WHERE page_id = ${page.id}".scalar_opt<str>()? else { return .None }
+    let .Some(doc) = sql"SELECT s.doc FROM snapshots s JOIN translation_sources t ON t.source_id = s.page_id WHERE t.page_id = ${page.id}".scalar_opt<str>()? else { return .None }
+    let live = followed_page(from_doc<Snapshot>(doc)?.page, k)?
+    let old = followed_page(from_doc<Page>(before)?, k)?
+    old.components = visible_components(old.components)
+    let changes: Vec<ChangeView> = []
+    add_change(mut changes, "", "title", std.json.Value.Str(old.title.clone()), std.json.Value.Str(live.title.clone()))
+    add_changes(mut changes, "", as_json<Seo>(old.seo), as_json<Seo>(live.seo), "seo.")
+    let defs = template_fields(k, live.template_id)
+    add_changes(mut changes, "", shown_values(defs, old.fields), shown_values(defs, live.fields), "")
+    for c in live.components {
+        let texts = component_fields(k, c.type_id)
+        let had = match old.components.find({ o => o.id == c.id }) { .Some(o) => o.fields.clone(), .None => empty_fields() }
+        add_changes(mut changes, c.id, shown_values(texts, had), shown_values(texts, c.fields), "")
+    }
+    for c in old.components {
+        if !live.components.any({ n => n.id == c.id }) { add_change(mut changes, c.id, "the whole component", shown_values(component_fields(k, c.type_id), c.fields), std.json.Value.Null) }
+    }
+    .Some(OutdatedView { translated_from: live.id.clone(), title: live.title.clone(), path: live.slug.clone(), changes })
+}
+
+priv fn add_change(mut out: Vec<ChangeView>, at: str, field: str, was: std.json.Value, now: std.json.Value) {
+    if was != now { out.push(ChangeView { component_id: at.clone(), field: field.clone(), was: was.clone(), now: now.clone() }) }
+}
+
+priv fn add_changes(mut out: Vec<ChangeView>, at: str, was: std.json.Value, now: std.json.Value, prefix: str) {
+    for key in key_names(merge_fields(was, now)) { add_change(mut out, at, "$prefix$key", member(was, key), member(now, key)) }
+}
+
+/// Saves a draft an agent changed, once nothing is wrong with it.
+priv fn save_draft(actor: Actor, move page: Page, k: Known) -> PageDetail needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let shown = page.clone()
+    convert_page_markup(mut shown, k)
+    refuse_problems(check_page(shown, k))?
+    let from = load_page(actor, page.id)?.slug
+    let saved = save_page(actor, move page, .Some(k.clone()))?
+    let out = page_detail(actor, saved, .Some(k.clone()))?
+    if saved.slug != from {
+        out.links_here = .Some(links_here(actor, saved)?)
+        out.moved = "From $from to ${saved.slug} in the draft. Everything in links_here follows by itself, so change nothing there. Once a reviewer publishes the page here, links on the site lead here and ${match live_page(saved.id)? { .Some(l) => l.slug.clone(), .None => from.clone() }} redirects here"
+    }
+    out
+}
+
+/// What links to the page, among the pages the actor may edit and the site's shared content.
+priv fn links_here(actor: Actor, page: Page) -> Vec<LinkHere> needs { sql.Db } fails { sql.Error, Fault } {
+    [LinkHere { id: u.id.clone(), title: u.name.clone(), path: u.slug.clone() } for u in links_to(page)? if u.slug.len() == 0 || actor.can_edit(page.site, u.slug)]
+}
+
+fn item_detail(item: Item) -> ItemDetail needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known_on(item.site)?
+    let out = ItemDetail { item: item_json(item, k)?, live: item.published_revision is .Some(_), problems: [] }
+    if item_review_of(item.id)? is .Some(r) { out.review = .Some(ReviewView { status: r.status.clone(), revision: r.revision, submitted_by: r.submitted_by.clone(), feedback: r.feedback.clone() }) }
+    let .Some(def) = k.item_type(item.type_id) else { return out }
+    out.problems = [problem_text(p) for p in check_item(item, def, k)]
+    let (missing, old) = item_languages(item, def, languages(item.site)?)
+    out.not_translated = missing
+    out.outdated_translations = old
+    out
+}
+
+/// The codes of the other languages that an item is not in, and of those whose text is outdated.
+priv fn item_languages(item: Item, def: ItemType, all: Vec<Language>) -> (Vec<str>, Vec<str>) {
+    let missing: Vec<str> = []
+    let old: Vec<str> = []
+    let digest = item_digest(item, def)
+    for n in 1..std.num.max(all.len(), 1) {
+        match (item.translations ?? []).find({ t => t.language == all[n].code }) {
+            .Some(t) => if t.source != digest { old.push(all[n].code.clone()) },
+            .None => missing.push(all[n].code.clone()),
+        }
+    }
+    (missing, old)
+}
+
+const DECIDES: str = "A reviewer decides whether it goes live"
+
+/// What an agent chose to send along: `[{id, revision}]`.
+priv fn chosen_arg(args: std.json.Value, name: str, key: str) -> Vec<Chosen> fails { Fault } {
+    let list = member(args, name)
+    if !list.is_null() && !list.is_array() { fail .Bad { message: "$name must be a list of {$key, revision}" } }
+    let out: Vec<Chosen> = []
+    for c in json_items(list) {
+        only_known(c, [key.clone(), "revision"], "An entry of $name")?
+        out.push(Chosen { id: text_of(c, key), revision: arg_revision(c)? })
+    }
+    out
+}
+
+priv fn submit_drafts(actor: Actor, args: std.json.Value) -> Submitted needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    let page = load_page(actor, text_of(args, "page_id"))?
+    need_revision(page.revision, arg_revision(args)?, "get_page")?
+    let below = chosen_arg(args, "with_below", "page_id")?
+    let items = chosen_arg(args, "with_shared", "id")?
+    let k = known_on(page.site)?
+    let plan = publish_plan(actor, page, below.len() > 0, .Some(k))?
+    submit_together(actor, page.id, page.revision, below, items, arg_time(args, "publish_at"), arg_time(args, "unpublish_at"))?
+    let sent: Vec<str> = ["${page.title} (${page.slug})"]
+    let ids: Vec<str> = [page.id.clone()]
+    for b in plan.below { if below.any({ c => c.id == b.row.id }) { sent.push("${b.row.title} (${b.row.slug})"); ids.push(b.row.id.clone()) } }
+    for i in plan.items { if items.any({ c => c.id == i.id }) { sent.push("${i.name}, shared content") } }
+    let left = ["${i.name}, shared content: ${shared_view(i).state}" for i in plan.items if i.review != "submitted" && !items.any({ c => c.id == i.id }) && i.pages.any({ p => ids.contains(p) })]
+    Submitted { submitted: sent, not_live: left, next: DECIDES }
+}
+
+@derive(sql.Row)
+struct FeedbackRow { page_id: str, feedback: str }
+
+/// Everything on a site that somebody has to do something about, as far as the actor may edit it.
+priv fn find_work(actor: Actor, site: str, args: std.json.Value) -> WorkList needs { sql.Db } fails { sql.Error, Fault } {
+    let under = text_of(args, "under")
+    let k = known_on(site)?
+    let all = languages(site)?
+    let old = outdated_translations()?
+    let rows = list_pages(actor, site)?
+    let docs = Map.new<str, str>()
+    for d in sql"SELECT id, doc FROM pages WHERE site = $site".query_as<IdDoc>()? { docs.insert(d.id.clone(), d.doc.clone()) }
+    let asked = Map.new<str, str>()
+    for r in sql"SELECT page_id, feedback FROM reviews WHERE status = 'changes_requested'".query_as<FeedbackRow>()? { asked.insert(r.page_id.clone(), r.feedback.clone()) }
+    // Shared content that sites do not get as it is drafted.
+    let items = list_items(site)?
+    let waiting = Map.new<str, str>()
+    for i in items { if i.published_revision != .Some(i.revision) { waiting.insert(i.id.clone(), i.name.clone()) } }
+    // The languages each page is in, as every page there is says it, not only the actor's.
+    let versions = Map.new<str, str>()
+    if all.len() > 1 { for r in page_rows(site)? { versions.insert(r.translation_group.clone(), "${versions.get_cloned(r.translation_group) ?? ""}|${language_code(all, r.language)}|") } }
+    let out: Vec<WorkView> = []
+    // Those that lack nothing but a translation go last, as a site may do without.
+    let untranslated: Vec<WorkView> = []
+    let seen = Set.new<str>()
+    for r in rows {
+        if under.len() > 0 && !is_within(r.slug, under) { continue }
+        let page = from_doc<Page>(docs.get_cloned(r.id) ?? "")?
+        let needs: Vec<str> = []
+        let problems = [problem_text(p) for p in check_page(page, k)]
+        if problems.len() > 0 { needs.push("Not ready to publish: ${std.text.join(problems, ". ")}") }
+        let template = k.template(page.template_id) ?? Template { id: "", name: "" }
+        if visible_components(page.components).len() == 0 && template.regions.len() > 0 { needs.push("Has no components, so nothing below its page fields") }
+        let review: str = match r.review { .Some(x) => x.clone(), .None => "" }
+        if review == "changes_requested" { needs.push("A reviewer asked for changes: ${asked.get_cloned(r.id) ?? ""}") }
+        else if review == "submitted" { needs.push("Waits for a reviewer") }
+        else if r.publish_at is .Some(_) { }
+        else if r.live_slug is .None { needs.push("Not live: nobody has sent it for review or published it") }
+        else if r.published_revision != .Some(r.revision) { needs.push("Has changes that are not live") }
+        let refs = page_refs(page, template, k.component_types).items
+        let late = [waiting.get_cloned(id) ?? "" for id in refs if waiting.contains(id)]
+        if late.len() > 0 { needs.push("Shows shared content that is not live as drafted: ${some_of(late)}") }
+        if old.contains(r.id) { needs.push("Outdated translation: get_page says what changed in the page it was translated from") }
+        if all.len() > 1 && seen.insert(r.translation_group.clone()) {
+            let has = versions.get_cloned(r.translation_group) ?? ""
+            let missing = [l.name.clone() for l in all if !has.contains("|${l.code}|")]
+            if missing.len() > 0 { needs.push("Not in ${std.text.join(missing, ", ")}") }
+        }
+        let entry = WorkView { kind: "page", id: r.id.clone(), path: r.slug.clone(), title: r.title.clone(), needs: needs.clone() }
+        if needs.len() == 1 && needs[0].starts_with("Not in ") { untranslated.push(entry) } else if needs.len() > 0 { out.push(entry) }
+    }
+    if under.len() == 0 {
+        for row in items {
+            // Another site's own people look after what it shares.
+            if !actor.can_open(row.site) { continue }
+            let item = load_item(row.id)?
+            let .Some(def) = k.item_type(item.type_id) else { continue }
+            let needs: Vec<str> = []
+            let problems = [problem_text(p) for p in check_item(item, def, k)]
+            if problems.len() > 0 { needs.push("Not ready to publish: ${std.text.join(problems, ". ")}") }
+            let review = item_review_of(item.id)?
+            if review is .Some(r) && r.status == "submitted" { needs.push("Waits for a reviewer") }
+            else if review is .Some(r) && r.status == "changes_requested" { needs.push("A reviewer asked for changes: ${r.feedback}") }
+            else if row.published_revision is .None { needs.push("Not live") } else if row.published_revision != .Some(row.revision) { needs.push("Has changes that are not live") }
+            let (missing, late) = item_languages(item, def, languages(row.site)?)
+            if late.len() > 0 { needs.push("Outdated translation: ${std.text.join(late, ", ")}") }
+            if missing.len() > 0 { needs.push("Not translated: ${std.text.join(missing, ", ")}") }
+            let entry = WorkView { kind: "item", id: item.id.clone(), title: "${item.name} (${def.name})", needs: needs.clone() }
+            if needs.len() == 1 && missing.len() > 0 { untranslated.push(entry) } else if needs.len() > 0 { out.push(entry) }
+        }
+    }
+    for w in untranslated { out.push(w.clone()) }
+    let total = out.len()
+    out.truncate(std.num.min(std.num.max(arg_time(args, "limit") ?? 50, 1), 200).to_u64())
+    WorkList { site: if site_label(site)?.len() > 0 { site_code(site) } else { "" }, total, shown: out.len(), work: out }
 }
 
 priv fn search(actor: Actor, query: str, args: std.json.Value) -> Vec<Found> needs { sql.Db } fails { sql.Error, Fault } {

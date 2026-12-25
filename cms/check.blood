@@ -337,6 +337,10 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
             let n = if def.kind == .Richtext { rich_length(raw) } else { text_length(raw) }
             if n > max { wrong(mut out, at, path, "${def.label} holds at most $max characters, and has $n") }
         }
+        if (def.kind == .Media || def.kind == .File || def.kind == .Page || def.kind == .Item) && !value.is_str() {
+            wrong(mut out, at, path, "${def.label} holds one ID as text, such as \"4f2a\"")
+            continue
+        }
         match def.kind {
             .Text | .Textarea => if !value.is_str() { wrong(mut out, at, path, "${def.label} must be text") },
             .Boolean => if !value.is_bool() { wrong(mut out, at, path, "${def.label} must be yes or no") },
@@ -347,7 +351,7 @@ fn check_values(defs: Vec<Field>, values: std.json.Value, known: Known, at: str,
                 if !known.media.contains(id) { gone(mut out, at, path, "${def.label} links to a file that is no longer in the library") }
             },
             .Date => if !is_date(raw) { wrong(mut out, at, path, "${def.label} must be a date such as 2026-12-24") },
-            .Select => if !def.options.any({ o => o.value == raw }) { wrong(mut out, at, path, "${def.label} must be one of its options") },
+            .Select => if !def.options.any({ o => o.value == raw }) { wrong(mut out, at, path, "${def.label} must be one of its options: ${std.text.join([o.value.clone() for o in def.options], ", ")}") },
             .Media => {
                 if !known.is_image(raw) { gone(mut out, at, path, "${def.label} names an image that is no longer in the library") }
                 if values.get_view(kit.crop_key(def.name)) is .Some(crop) {

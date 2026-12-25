@@ -83,7 +83,7 @@ test "an agent acts as its member, within their paths, and never publishes" {
                     assert create_outside
                     let (made, failed) = tool(token, "create_page", "{\"title\":\"Post\",\"path\":\"/blog/post\",\"template_id\":\"standard\"}")?
                     assert !failed
-                    let id = text_of(std.json.Value.parse(made)?, "id")
+                    let id = text_of(member(std.json.Value.parse(made)?, "page"), "id")
                     assert load_page(boss(), id)?.updated_by_eddie()?
 
                     // Saves carry the revision they read.
@@ -122,7 +122,7 @@ test "an agent acts as its member, within their paths, and never publishes" {
                     save_item_type(boss(), ItemType { id: "author", name: "Author" })?
                     let (made_item, item_failed) = tool(token, "create_item", "{\"type_id\":\"author\",\"name\":\"Ada\"}")?
                     assert !item_failed
-                    let item_id = text_of(std.json.Value.parse(made_item)?, "id")
+                    let item_id = text_of(member(std.json.Value.parse(made_item)?, "item"), "id")
                     let (_, item_stale) = tool(token, "submit_item", "{\"id\":\"$item_id\",\"revision\":9}")?
                     assert item_stale && item_review_of(item_id)? is .None
                     let (_, item_refused) = tool(reader, "submit_item", "{\"id\":\"$item_id\",\"revision\":1}")?

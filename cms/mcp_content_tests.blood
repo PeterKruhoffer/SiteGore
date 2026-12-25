@@ -1,0 +1,165 @@
+/// What agents read and send, and what they find and submit, through the real route.
+namespace sitegore
+
+/// What an agent got from `name`, once it worked.
+priv fn tool_answer(token: str, name: str, args: str) -> std.json.Value needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let (text, failed) = tool(token, name, args)?
+    if failed { assert text == "" } // Shows why.
+    assert !failed
+    std.json.Value.parse(text)?
+}
+
+/// Why an agent was refused.
+priv fn tool_refusal(token: str, name: str, args: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let (text, failed) = tool(token, name, args)?
+    assert failed
+    text
+}
+
+fn story_template() -> Template {
+    Template { id: "story", name: "Story", fields: [
+        Field { name: "body", label: "Body", kind: .Richtext, richtext: .Some(RichTextOptions { features: ["bold", "link", "table"] }) },
+        Field { name: "photo", label: "Photo", kind: .Media }, Field { name: "lead", label: "Lead", kind: .Text, required: true, max_length: .Some(20) },
+        Field { name: "rows", label: "Rows", kind: .Group, fields: [Field { name: "photo", label: "Row photo", kind: .Media }, Field { name: "text", label: "Row text", kind: .Text }] },
+    ], regions: [Region { name: "main", allowed_component_types: ["text", "hero"] }] }
+}
+
+test "an agent sends back what it read, and only what it changed is stored differently" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }), http.Call.Loopback } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            save_template(boss(), story_template())?
+            let pic = add_media(boss(), "", "a.png", b"\x89PNG\r\n\x1a\na")?.id
+            let token = create_agent_token(Actor { id: "eddie", name: "Eddie", role: .Editor, paths: ["/news"] }, "Claude", true, 30)?
+            let made = tool_answer(token, "create_page", "{\"title\":\"Prices\",\"path\":\"/news/prices\",\"template_id\":\"story\"}")?
+            let id = text_of(member(made, "page"), "id")
+            let crop = "{\"media\":\"$pic\",\"x\":0.5,\"width\":0.5}"
+            let first = "\"fields\":{\"lead\":\"Old lead\",\"body\":\"| Size | Price |\\n|---|---|\\n| Small | 10 |\\n| Large | 20 |\",\"photo\":\"$pic\",\"photo.crop\":$crop,\"rows\":[{\"photo\":\"$pic\",\"photo.crop\":$crop,\"text\":\"a\"}]}"
+            let _ = tool_answer(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":1,$first}")?
+            let before = load_page(boss(), id)?
+
+            // The whole page back as it was read, tables, crops and all, stores the same.
+            let read = member(tool_answer(token, "get_page", "{\"path\":\"/news/prices\"}")?, "page")
+            let html = text_of(member(member(read, "fields"), "body"), "html")
+            assert html.contains("<th>Price</th>") || html.contains("<th><p>Price</p></th>")
+            let _ = tool_answer(token, "save_page", "{\"page\":${read.encode()}}")?
+            assert load_page(boss(), id)?.fields == before.fields
+
+            // One price changed in the HTML leaves the rest of the table.
+            let next = std.json.Value.Str(html.replace("20", "25")).encode()
+            // A changed row without its crop keeps the crop, as the image is the same.
+            let _ = tool_answer(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":3,\"fields\":{\"body\":{\"html\":$next},\"rows\":[{\"photo\":\"$pic\",\"text\":\"b\"}]}}")?
+            let after = load_page(boss(), id)?
+            assert text_of(after.fields, "body") == text_of(before.fields, "body").replace("20", "25")
+            assert member(after.fields, "photo.crop") == member(before.fields, "photo.crop") && !member(after.fields, "photo.crop").is_null()
+            assert member(after.fields, "rows").encode().contains("photo.crop")
+
+            // A partial save keeps what it leaves out; a component left out of the list goes.
+            let two = "\"components\":[{\"type_id\":\"text\",\"region\":\"main\",\"fields\":{\"title\":\"One\"}},{\"type_id\":\"text\",\"region\":\"main\",\"fields\":{\"title\":\"Two\"}}]"
+            let _ = tool_answer(token, "save_page", "{\"page\":{\"id\":\"$id\",\"revision\":4,$two}}")?
+            let built = load_page(boss(), id)?
+            assert built.fields == after.fields && built.components.len() == 2
+            let kept = built.components[1].id.clone()
+            let _ = tool_answer(token, "save_page", "{\"page\":{\"id\":\"$id\",\"revision\":5,\"components\":[{\"id\":\"$kept\"}]}}")?
+            let left = load_page(boss(), id)?.components
+            assert left.len() == 1 && left[0] == built.components[1]
+
+            // What would be lost without a word is refused, with the names that work.
+            let odd = tool_refusal(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":6,\"fields\":{\"headline\":\"x\"}}")?
+            assert odd.contains("headline") && odd.contains("lead")
+            assert tool_refusal(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":6,\"feilds\":{}}")?.contains("components")
+            assert tool_refusal(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":6,\"components\":{\"nope\":{}}}")?.contains(kept)
+            assert tool_refusal(token, "set_fields", "{\"page_id\":\"$id\",\"revision\":6,\"fields\":{\"lead\":\"Much longer than twenty letters\"}}")?.contains("20")
+            assert load_page(boss(), id)?.revision == 6
+        }
+    }
+}
+
+test "an agent learns nothing about pages and sites its member does not work on" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }), http.Call.Loopback } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            let blog = two_sites()?
+            person_types()?
+            let _ = person("Main Mary", "")?
+            save_template(boss(), Template { sites: [MAIN_SITE], ..story_template() })?
+            let _ = ensure_admin("a-long-password")?
+            create_member(boss(), "bea", "Bea", "editor", ["$blog:/news"], "another-password")?
+            create_member(boss(), "both", "Both", "editor", ["/news", "$blog:/news"], "another-password")?
+            let _ = create_page(boss(), blog, "Secret plan", "/secret", "standard")?
+            let bea = create_agent_token(Actor { id: "bea", name: "Bea", role: .Editor, paths: ["$blog:/news"] }, "Claude", true, 30)?
+            let both = create_agent_token(Actor { id: "both", name: "Both", role: .Editor, paths: ["/news", "$blog:/news"] }, "Claude", true, 30)?
+            let main_page = page_at("Main news", "/news")?
+
+            // An address with a draft and one without are refused alike.
+            assert tool_refusal(bea, "get_page", "{\"path\":\"/secret\"}")?.replace("/secret", "") == tool_refusal(bea, "get_page", "{\"path\":\"/nothing\"}")?.replace("/nothing", "")
+            for call in [("find_work", "{}"), ("get_site", "{}"), ("list_items", "{}"), ("list_media", "{}"), ("get_schema", "{}"), ("search", "{\"query\":\"secret\"}"), ("search", "{\"query\":\"mary\"}")] {
+                let text = tool_answer(bea, call.0, call.1)?.encode()
+                assert !text.contains("Secret") && !text.contains("Main") && !text.contains("\"story\"")
+            }
+            for name in ["find_work", "get_site", "list_items", "list_media"] {
+                assert !tool_refusal(bea, name, "{\"site\":\"main\"}")?.contains("Main")
+            }
+            // Moving a page tells what links to it, among the pages the member may edit.
+            let target = create_page(boss(), blog, "Target", "/news/target", "standard")?
+            for path in ["/news/links", "/links"] {
+                let p = create_page(boss(), blog, "Links $path", path, "standard")?
+                p.components = [Component { id: "c", type_id: "hero", slot: "main", fields: values([("title", "T"), ("button_url", "/news/target")]) }]
+                let _ = save_page(boss(), move p)?
+            }
+            assert links_to(target)?.len() == 2
+            let moved = member(tool_answer(bea, "set_fields", "{\"page_id\":\"${target.id}\",\"revision\":1,\"path\":\"/news/there\"}")?, "links_here").encode()
+            assert moved.contains("/news/links") && !moved.contains("\"/links\"")
+            let _ = tool_refusal(bea, "set_fields", "{\"page_id\":\"${main_page.id}\",\"revision\":1,\"title\":\"x\"}")?
+
+            // With one site there is nothing to name; with two, the agent has to.
+            let one = tool_answer(bea, "create_page", "{\"title\":\"N\",\"path\":\"/news/n\",\"template_id\":\"standard\"}")?
+            assert text_of(member(one, "page"), "site") == blog && text_of(member(one, "page"), "site_name") == "Blog"
+            assert tool_refusal(both, "create_page", "{\"title\":\"N\",\"path\":\"/news/m\",\"template_id\":\"standard\"}")?.contains("Blog")
+            let there = tool_answer(both, "create_page", "{\"site\":\"$blog\",\"title\":\"N\",\"path\":\"/news/m\",\"template_id\":\"standard\"}")?
+            assert load_page(boss(), text_of(member(there, "page"), "id"))?.site == blog
+        }
+    }
+}
+
+test "an agent finds what needs work, and sends a page and its shared content for review together" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }), http.Call.Loopback } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_members()?
+            person_types()?
+            save_template(boss(), story_template())?
+            let eddie = Actor { id: "eddie", name: "Eddie", role: .Editor, paths: ["/news"] }
+            let token = create_agent_token(eddie, "Claude", true, 30)?
+            let reader = create_agent_token(eddie, "Reader", false, 30)?
+            let ann = person("Ann", "")?
+            let page = profile("/news/ann", ann.id)?
+            let gap = create_page(boss(), "", "Gap", "/news/ann/gap", "story")?
+            let elsewhere = page_at("Elsewhere", "/about")?
+
+            let work = tool_answer(token, "find_work", "{\"under\":\"/news\"}")?.encode()
+            assert work.contains("Lead is required") && work.contains("shared content that is not live as drafted: Ann") && !work.contains(elsewhere.id)
+            assert tool_answer(token, "get_page", "{\"id\":\"${page.id}\",\"below\":true}")?.encode().contains("\"why_not\":\"Lead is required\"")
+
+            // One page that cannot go stops them all.
+            let shared = "\"with_shared\":[{\"id\":\"${ann.id}\",\"revision\":${ann.revision}}]"
+            let _ = tool_refusal(token, "submit_for_review", "{\"page_id\":\"${page.id}\",\"revision\":${page.revision},$shared,\"with_below\":[{\"page_id\":\"${gap.id}\",\"revision\":${gap.revision}}]}")?
+            assert review_of(page.id)? is .None && item_review_of(ann.id)? is .None
+            // Without the shared content it goes, and says what is missing.
+            assert member(tool_answer(token, "submit_for_review", "{\"page_id\":\"${page.id}\",\"revision\":${page.revision}}")?, "not_live").encode().contains("Ann")
+            assert tool_answer(token, "submit_for_review", "{\"page_id\":\"${page.id}\",\"revision\":${page.revision},$shared}")?.get_view("not_live") is .None
+            assert item_review_of(ann.id)? is .Some(_) && live_title("/news/ann")? == ""
+            assert tool_refusal(reader, "submit_item", "{\"id\":\"${ann.id}\",\"revision\":${ann.revision}}")?.contains("read only")
+        }
+    }
+}

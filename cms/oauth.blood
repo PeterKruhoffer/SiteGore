@@ -181,14 +181,14 @@ priv fn authorize(req: http.Request, origin: str) -> http.Response needs { sql.D
     let step = f.get("step")
     if post && step == "sign_in" {
         let token: Option<str> = try { Option.Some(sign_in(f.get("username"), f.get("password"))?) } catch {
-            Fault.Bad { message } | Fault.Forbidden { message } => return sign_in_page(ask, client, f.get("username"), message),
+            Fault.Bad { message } | Fault.Forbidden { message } => return sign_in_page(ask, client, f.get("username"), message)?,
             _ => ?,
         }
         let .Some(session) = token else { fail .Missing }
         let again = "/api/oauth/authorize?${form_query(ask.pairs())}"
         return redirect(again).with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
     }
-    let .Some(session) = session_of(req)? else { return sign_in_page(ask, client, "", "") }
+    let .Some(session) = session_of(req)? else { return sign_in_page(ask, client, "", "")? }
     if !post { return approval_page(ask, client, session)? }
 
     if !std.crypto.ct_eq(f.get("csrf"), session.csrf) {
@@ -257,14 +257,19 @@ priv fn hidden(ask: Ask) -> kit.html.Html {
     kit.html"$out"
 }
 
-priv fn sign_in_page(ask: Ask, client: OAuthClient, username: str, problem: str) -> http.Response {
+priv fn sign_in_page(ask: Ask, client: OAuthClient, username: str, problem: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    // Single sign-on ends in the admin, so it runs in a tab of its own and the person comes back here.
+    let provider = match oidc_label()? {
+        .Some(label) => kit.html"<p class=\"or\">or</p><p><a class=\"button\" href=\"$OIDC_PATH\" target=\"_blank\">Sign in with $label in a new tab</a></p><p>Then come back to this page and <a href=\"/api/oauth/authorize?${form_query(ask.pairs())}\">continue</a>.</p>",
+        .None => kit.html"",
+    }
     let warn = kit.html.when(problem.len() > 0, kit.html"<p class=\"warn\" role=\"alert\">$problem</p>")
     oauth_page(if problem.len() > 0 { 401 } else { 200 }, "Sign in to connect ${client.name}", kit.html"""
         <p>Sign in to SiteGore first. Next you will see what ${client.name} asks for, and nothing is shared until you allow it.</p>$warn
         <form method="post" action="/api/oauth/authorize">${hidden(ask)}<input type="hidden" name="step" value="sign_in">
         <label class="field"><span>Username</span><input name="username" value="$username" autocomplete="username" autocapitalize="none" required autofocus></label>
         <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" required></label>
-        <p class="actions"><button class="primary">Sign in</button></p></form>
+        <p class="actions"><button class="primary">Sign in</button></p></form>$provider
         """)
 }
 
