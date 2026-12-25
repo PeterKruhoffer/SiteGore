@@ -64,17 +64,26 @@ struct FoundRow { id: str, slug: str, title: str, excerpt: str, site: str }
 /// A draft or a piece of shared content; the latter has no path. `excerpt` marks the found words.
 pub struct Find { id: str, site: str, slug: str, title: str, excerpt: str }
 
+/// How many matches are ranked by how well they match. Ranking reads every word of a page, and the first
+/// letters someone types match most of a large site. The rest follow in a fixed order, those with the
+/// words in their title first.
+priv const RANKED: i64 = 2000
+
 /// The drafts the actor may edit and the shared content that hold every word of `query`, on every site
 /// they work on: those of `site` first, and best first within each.
 pub fn find_content(actor: Actor, site: str, query: str, limit: u64) -> Vec<Find> needs { sql.Db } fails { sql.Error } {
     let out: Vec<Find> = []
     let options = "MaxFragments=1, MaxWords=22, MinWords=8, StartSel=$MARK_START, StopSel=$MARK_END"
-    // An editor's paths are checked here, so every match comes back; excerpts are only made for what is shown.
+    // An editor's paths are checked here, so every match comes back to them; excerpts are only made for what is shown.
+    let all_theirs = actor.is_admin()
     for r in sql"""
+        WITH m AS MATERIALIZED (
+            SELECT id, slug, title, site, strpos(lower(title), lower($query)) > 0 AS named, updated_at FROM pages WHERE words @@ search_query($query)),
+        n AS (SELECT *, row_number() OVER (ORDER BY site <> $site, named DESC, updated_at DESC, id) AS place FROM m)
         SELECT id, slug, title, '' AS excerpt, site FROM (
-            SELECT id, slug, title, site, ts_rank(words, search_query($query)) AS rank FROM pages WHERE words @@ search_query($query)
-            UNION ALL SELECT id, '', name, site, ts_rank(words, search_query($query)) FROM items WHERE words @@ search_query($query)) found
-        ORDER BY site <> $site, rank DESC, title, id
+            SELECT id, slug, title, site, named, CASE WHEN place <= $RANKED THEN (SELECT ts_rank(p.words, search_query($query)) FROM pages p WHERE p.id = n.id) ELSE 0 END AS rank FROM n
+            UNION ALL SELECT id, '', name, site, true, ts_rank(words, search_query($query)) FROM items WHERE words @@ search_query($query)) found
+        ORDER BY site <> $site, rank DESC, named DESC, title, id LIMIT CASE WHEN $all_theirs THEN ${limit.to_i64()} END
         """.query_as<FoundRow>()?
     {
         if !(if r.slug.len() > 0 { actor.can_edit(r.site, r.slug) } else { actor.can_open(r.site) }) { continue }
@@ -118,11 +127,13 @@ pub fn search_live(site: str, raw: str) -> SearchAnswer needs { sql.Db } fails {
     let snaps: Vec<Snapshot> = []
     let excerpts: Vec<str> = []
     for r in sql"""
+        WITH m AS MATERIALIZED (SELECT page_id, slug, strpos(lower(title), lower($value)) > 0 AS named FROM snapshots
+            WHERE site = $site AND words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template) AND ($any OR language = $language)),
+        n AS (SELECT *, row_number() OVER (ORDER BY named DESC, slug) AS place FROM m),
+        r AS (SELECT page_id, slug, named, CASE WHEN place <= $RANKED THEN (SELECT ts_rank(p.words, search_query($value)) FROM snapshots p WHERE p.page_id = n.page_id) ELSE 0 END AS rank
+            FROM n ORDER BY rank DESC, named DESC, slug LIMIT $limit OFFSET $offset)
         SELECT s.summary, ts_headline('simple', coalesce(s.search_text, ''), search_query($value), 'MaxFragments=1, MaxWords=30, MinWords=12, StartSel="", StopSel=""') AS excerpt
-        FROM (SELECT page_id, summary, search_text, slug, ts_rank(words, search_query($value)) AS rank FROM snapshots
-            WHERE site = $site AND words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template) AND ($any OR language = $language)
-            ORDER BY rank DESC, slug LIMIT $limit OFFSET $offset) s
-        ORDER BY s.rank DESC, s.slug
+        FROM r JOIN snapshots s ON s.page_id = r.page_id ORDER BY r.rank DESC, r.named DESC, r.slug
         """.query_as<LiveFound>()?
     {
         snaps.push(from_doc<Snapshot>(r.summary)?)

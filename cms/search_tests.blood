@@ -46,3 +46,42 @@ test "search finds every word by its beginning, keeps drafts from sites, and kee
         }
     }
 }
+
+test "a word on more pages than are ranked finds each of them once, and an editor's own among them" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            let page = write("/many", "Harbour", "Everything about ships")?
+            publish_now(page)?
+            let _ = sql"""
+                INSERT INTO pages(id, slug, title, template_id, doc, revision, updated_at, updated_by, search_text)
+                SELECT 'p' || n, '/many/p' || n, 'Page ' || n, template_id, (doc::jsonb || jsonb_build_object('id', 'p' || n, 'slug', '/many/p' || n))::text,
+                    revision, updated_at, updated_by, search_text FROM pages, generate_series(1, 2100) n WHERE slug = '/many'
+                """.exec()?
+            let _ = sql"""
+                INSERT INTO snapshots(page_id, slug, title, template_id, doc, summary, revision, published_at, published_by, search_text)
+                SELECT id, slug, title, template_id, doc, doc, revision, published_at, published_by, search_text FROM (
+                    SELECT 'p' || n AS id, '/many/p' || n AS slug, 'Page ' || n AS title, template_id, revision, published_at, published_by, search_text,
+                        jsonb_set(summary::jsonb, '{page}', summary::jsonb -> 'page' || jsonb_build_object('id', 'p' || n, 'slug', '/many/p' || n))::text AS doc
+                    FROM snapshots, generate_series(1, 2100) n WHERE slug = '/many') copies
+                """.exec()?
+            assert found(boss(), "ship")?.len() == 10
+            assert found(boss(), "harbour")? == ["Harbour"]
+            assert find_content(boss(), "", "ship", 5000)?.len() == 2101
+            // The page edited longest ago comes after those that are ranked, but its editor finds it.
+            let _ = sql"UPDATE pages SET updated_at = 0 WHERE id = 'p7'".exec()?
+            assert found(editor(["/many/p7"]), "ship")? == ["Page 7"]
+            let seen = Set.new<str>()
+            for start in 0u64..22 {
+                let answer = search_live("", "q=ship&limit=100&offset=${start * 100}")?
+                assert answer.total == 2101
+                for r in answer.results { assert seen.insert(r.id.clone()) }
+            }
+            assert seen.len() == 2101
+        }
+    }
+}
