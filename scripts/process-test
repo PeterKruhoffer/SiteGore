@@ -332,6 +332,44 @@ def workers_stop_with_the_process_that_started_them(cms):
     assert not left, f"workers {left} still ran without the process that started them"
 
 
+def slow_connections_get_whole_files(cms):
+    me = Member()
+    size, rate = 10_000_000, 140_000
+    file = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489") + os.urandom(size - 33)
+    headers = {"Cookie": me.cookie, "x-csrf": me.csrf}
+    status, _, body = request("POST", "/admin/media?name=whole.png", file, headers)
+    assert status == 200, f"uploading answered {status}"
+    media, went = json.loads(body)["id"], {}
+
+    def upload():
+        c = socket.create_connection(("127.0.0.1", PORT), timeout=60)
+        c.sendall(f"POST /admin/media?name=slow.png HTTP/1.1\r\nHost: x\r\nCookie: {me.cookie}\r\nx-csrf: {me.csrf}\r\nContent-Length: {size}\r\n\r\n".encode())
+        for at in range(0, size, rate // 2):
+            try:
+                c.sendall(file[at:at + rate // 2])
+            except OSError:
+                return
+            time.sleep(0.5)
+        went["upload"] = c.recv(100).split(b" ")[1] == b"200"
+
+    def download():
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        c.settimeout(60)
+        c.connect(("127.0.0.1", PORT))
+        c.sendall(f"GET /media/{media} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+        # As on a phone in a tunnel.
+        time.sleep(40)
+        got = b""
+        while part := c.recv(65536):
+            got += part
+        went["download"] = got.endswith(file)
+
+    for t in [together(1, lambda _: upload())[0], together(1, lambda _: download())[0]]:
+        t.join()
+    assert went == {"upload": True, "download": True}, f"a slow transfer was cut off: {went}"
+
+
 def far_request(port, headers):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
@@ -361,8 +399,9 @@ CHECKS = [
     lambda cms: saves_survive(cms, cut_connections),
     a_vanished_database_host_is_survived,
     workers_stop_with_the_process_that_started_them,
+    slow_connections_get_whole_files,
 ]
-NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "servers can start side by side", "killing workers loses no save", "losing the database connection loses no save", "a database host that vanishes is survived", "workers stop with the process that started them"]
+NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "servers can start side by side", "killing workers loses no save", "losing the database connection loses no save", "a database host that vanishes is survived", "workers stop with the process that started them", "slow connections get whole files"]
 
 
 def main():
