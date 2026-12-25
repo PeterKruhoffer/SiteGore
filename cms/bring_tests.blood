@@ -1,0 +1,156 @@
+/// Bringing a BaddieCore site over: what comes, what a second round does, and what other sites keep.
+namespace sitegore
+
+/// A small BaddieCore site, as its API writes it: a live home page whose draft has moved on, a page
+/// whose draft wants an address another is still live at, shared content, and a kind of ID and a
+/// component that SiteGore cannot hold.
+const HAUL: str = """
+    {"site": {
+        "component_types": [
+            {"id": "hero", "name": "Hero", "description": "", "renderer": "external", "fields": [{"name": "headline", "label": "Headline", "kind": "text", "required": true}]},
+            {"id": "my.box", "name": "Box", "description": "", "renderer": "external", "fields": [
+                {"name": "who", "label": "Who", "kind": "item", "required": false, "item_types": ["person"]},
+                {"name": "to", "label": "To", "kind": "page", "required": false}]}],
+        "templates": [{"id": "article", "name": "Article", "description": "", "regions": [{"name": "main", "allowed_component_types": ["hero", "my.box"], "max_components": 5}]}],
+        "item_types": [{"id": "person", "name": "Person", "description": "", "fields": [{"name": "role", "label": "Role", "kind": "text", "required": false}]}],
+        "items": [{"id": "ann", "type_id": "person", "name": "Ann", "fields": {"role": "Draft role"}, "revision": 3, "published_revision": 2}],
+        "pages": [
+            {"id": "home", "title": "Home draft", "slug": "/", "aliases": [], "template_id": "article", "seo": {"title": "", "description": "", "image": null}, "fields": {}, "revision": 5, "published_revision": 4,
+                "components": [{"id": "h", "type_id": "hero", "region": "main", "fields": {"headline": "Draft"}}]},
+            {"id": "mover", "title": "Mover", "slug": "/moved", "template_id": "article", "fields": {}, "revision": 3, "published_revision": 2, "components": []},
+            {"id": "side/1", "title": "Taker", "slug": "/spot", "template_id": "article", "fields": {}, "revision": 1, "published_revision": null,
+                "components": [{"id": "b", "type_id": "my.box", "region": "main", "fields": {"who": "ann", "to": "side/1"}}, {"id": "x", "type_id": "hero", "region": "gone", "fields": {"headline": "Nowhere"}}]}],
+        "media": [], "reviews": [{"id": "mover", "status": "submitted"}], "schedules": [{"page_id": "side/1", "revision": 1, "publish_at": 1900000000}],
+        "expiries": [{"page_id": "home", "unpublish_at": 1900000000, "set_by": "admin"}], "app_preview": true},
+     "live": [
+        {"page": {"id": "home", "title": "Home live", "slug": "/", "aliases": ["/start"], "template_id": "article", "fields": {}, "revision": 4, "published_revision": 4,
+            "components": [{"id": "h", "type_id": "hero", "region": "main", "fields": {"headline": "Live"}}]}, "template": @TEMPLATE, "component_types": [@HERO], "media": []},
+        {"page": {"id": "mover", "title": "Mover", "slug": "/spot", "template_id": "article", "fields": {}, "revision": 2, "published_revision": 2, "components": []}, "template": @TEMPLATE, "component_types": [], "media": []}],
+     "live_items": [{"item": {"id": "ann", "type_id": "person", "name": "Ann", "fields": {"role": "Live role"}, "revision": 2, "published_revision": 2},
+        "item_type": {"id": "person", "name": "Person", "description": "", "fields": [{"name": "role", "label": "Role", "kind": "text", "required": false}]}, "media": []}]}
+    """
+
+fn small_haul() -> Haul fails { Fault } {
+    let template = "{\"id\": \"article\", \"name\": \"Article\", \"description\": \"\", \"regions\": [{\"name\": \"main\", \"allowed_component_types\": [\"hero\", \"my.box\"], \"max_components\": 5}]}"
+    let hero = "{\"id\": \"hero\", \"name\": \"Hero\", \"description\": \"\", \"renderer\": \"external\", \"fields\": [{\"name\": \"headline\", \"label\": \"Headline\", \"kind\": \"text\", \"required\": true}]}"
+    let text = std.text.replace(std.text.replace(HAUL, "@TEMPLATE", template), "@HERO", hero)
+    std.json.decode<Haul>(text) catch { bad => fail .Bad { message: bad.format() } }
+}
+
+fn bring(site: str, h: Haul, make_room: bool = false) -> BringReport needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    bring_in(boss(), site, h, "https://old.example.com", make_room, true)?
+}
+
+fn told(r: BringReport, kind: str, name: str, words: str) -> bool { r.notes.any({ n => n.kind == kind && n.name == name && n.what.contains(words) }) }
+
+test "a site comes over as it is, live beside draft, and says by page what could not come" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let r = bring("", small_haul()?)?
+                assert r.pages == 3 && r.live_pages == 2 && r.live_items == 1 && r.scheduled == 1
+
+                assert live_title("/")? == "Home live" && sql"SELECT live_page_at_path('', '/start')".scalar<str>()? == "home"
+                let home = load_page(boss(), "home")?
+                assert home.title == "Home draft" && home.revision == 5 && home.published_revision == .Some(4)
+                assert live_page("home")?.map({ move l => l.unpublish_at }) == .Some(.Some(1_900_000_000))
+                assert load_item("ann")?.fields == values([("role", "Draft role")])
+                assert std.json.encode<Vec<PublishedItem>>(resolve_items(["ann"], false, audience("", "")?)?).contains("Live role")
+
+                // The live address wins, and the draft that wanted it stands beside it.
+                assert live_title("/spot")? == "Mover" && live_title("/moved")? == ""
+                let taker = load_page(boss(), safe_id("side/1"))?
+                assert taker.slug == "/spot-2" && told(r, "changed", "/spot", "/spot-2")
+
+                // An ID that changes does so everywhere it is named.
+                assert taker.components.len() == 1 && taker.components[0].type_id == safe_id("my.box")
+                assert taker.components[0].fields == values([("who", "ann"), ("to", taker.id)])
+                assert told(r, "changed", "Box (component)", "my.box")
+                assert told(r, "lost", "/spot-2", "A Hero.")
+                assert told(r, "lost", "/moved", "review")
+            }
+        }
+    }
+}
+
+test "another round adds nothing, brings what changed there and keeps what changed here" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let _ = bring("", small_haul()?)?
+                let events = sql"SELECT count(*) FROM history".scalar<i64>()?
+                let again = bring("", small_haul()?)?
+                assert again.added == 0 && again.changes.len() == 0
+                assert sql"SELECT count(*) FROM history".scalar<i64>()? == events
+                assert load_page(boss(), safe_id("side/1"))?.slug == "/spot-2"
+
+                let mine = load_page(boss(), "home")?
+                mine.title = "Edited here"
+                let _ = save_page(boss(), move mine)?
+                let next = small_haul()?
+                next.site.pages[0].title = "Edited there"
+                next.site.pages[0].revision = 6
+                next.site.pages[1].title = "Mover, edited there"
+                next.site.pages[1].revision = 4
+                let _ = next.site.pages.pop()?
+                next.site.schedules = []
+                let r = bring("", next)?
+                assert load_page(boss(), "home")?.title == "Edited here" && told(r, "kept", "/", "changed here")
+                assert load_page(boss(), "mover")?.title == "Mover, edited there"
+                assert told(r, "kept", "/spot-2", "no longer has it")
+
+                // A page made here keeps its address until an administrator makes room.
+                let _ = page_at("Mine", "/new")?
+                next.site.pages.push(Page { id: "new", title: "Theirs", slug: "/new", template_id: "article", fields: empty_fields(), revision: 1 })
+                let held = bring("", next)?
+                assert held.in_the_way == 1 && told(held, "lost", "/new", "Mine has the address")
+                let roomy = bring("", next, true)?
+                assert told(roomy, "replaced", "/new", "trash") && load_page(boss(), "new")?.title == "Theirs"
+                assert sql"SELECT title FROM trash".scalar<str>()? == "Mine"
+            }
+        }
+    }
+}
+
+test "one site's round leaves the pages and definitions of the others alone" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let blog = create_site(boss(), "Blog", "standard")?.id
+                let hero = known()?.component_type("hero")
+                let main_home = load_page(boss(), "home")?
+
+                // The main site's Hero has no headline, so BaddieCore's comes beside it.
+                let r = bring(blog, small_haul()?)?
+                assert known()?.component_type("hero") == hero && load_page(boss(), "home")? == main_home
+                assert told(r, "changed", "Hero (component)", "hero-blog") && told(r, "changed", "/", "home-blog")
+                let home = load_page(boss(), "home-blog")?
+                assert home.site == blog && home.components[0].type_id == "hero-blog"
+                assert sql"SELECT count(*) FROM pages WHERE site = $blog".scalar<i64>()? == 3
+                let .Some(live) = live_content(blog, "/")? else { assert false; return }
+                assert live.page.title == "Home live" && live.page.components[0].type_id == "hero-blog"
+
+                let again = bring(blog, small_haul()?)?
+                assert again.added == 0 && again.changes.len() == 0
+            }
+        }
+    }
+}
