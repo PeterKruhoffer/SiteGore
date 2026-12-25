@@ -1,33 +1,31 @@
 // Every published page. Nothing is cached, so a publish shows at once.
 import { notFound, permanentRedirect } from "next/navigation";
+import { cache } from "react";
 import { CmsError, view } from "@sitegore/kit";
 import { Page } from "../../components/Blocks";
 import { cms, publicUrl } from "../../cms";
 
 export const dynamic = "force-dynamic";
 
-export async function generateMetadata({ params }) {
-  const content = await load(params).catch(() => null);
-  return content && { title: content.page.seo.title || content.page.title, description: content.page.seo.description };
-}
-
-async function load(params) {
-  const { slug = [] } = await params;
-  return cms.content("/" + slug.join("/"));
-}
-
-export default async function Live({ params }) {
-  let content;
+const load = cache(async (path) => {
   try {
-    content = await load(params);
+    return await cms.content(path);
   } catch (error) {
-    // Only 404 means that nothing is live here. The log says what else is wrong, such as the API key.
-    if (!(error instanceof CmsError) || error.status !== 404) {
-      console.error(error);
-      return <p className="down">The site cannot reach its content. Try again in a minute.</p>;
-    }
+    // Only 404 means that nothing is live here. Next.js logs any other error, such as a wrong API key,
+    // answers 500 and shows app/error.jsx, so that nobody keeps the error as the page.
+    if (!(error instanceof CmsError) || error.status !== 404) throw error;
     if (error.redirect) permanentRedirect(error.redirect);
     notFound();
   }
-  return <Page view={view(content, { publicUrl })} />;
+});
+
+const pathOf = async (params) => "/" + ((await params).slug ?? []).join("/");
+
+export async function generateMetadata({ params }) {
+  const { page } = await load(await pathOf(params));
+  return { title: page.seo.title || page.title, description: page.seo.description };
+}
+
+export default async function Live({ params }) {
+  return <Page view={view(await load(await pathOf(params)), { publicUrl })} />;
 }

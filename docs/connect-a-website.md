@@ -135,6 +135,18 @@ export default async function Live(props: Props) {
 }
 ```
 
+When the site cannot get its content, that page answers with status 500, so search engines and caches do not keep the error as the real page. `app/error.tsx` is what visitors see in the meantime:
+
+```tsx
+"use client";
+
+export default function Failed() {
+  return <p>The site cannot reach its content. Try again in a minute.</p>;
+}
+```
+
+Do not add a `loading.tsx` or a `<Suspense>` around the page's content. Next.js then sends status 200 before it knows whether the content came, and cannot take it back.
+
 `app/preview/page.tsx` shows a draft inside SiteGore's editor:
 
 ```tsx
@@ -337,6 +349,7 @@ React calls the attribute `hrefLang`, and wants a `key` on the link. Menus and l
 1. Under **Connected site**, make an API key for the live site, and delete the ones you do not use.
 2. Give the site `SITEGORE_URL`, `SITEGORE_API_KEY` and, for Next.js, both of them during the build too.
 3. Set **Your site's preview page** to the live site's `/preview`. A page served over `https` can only frame another `https` page, so the CMS and the site both need it.
+4. Let your uptime monitoring open a page that SiteGore delivers, such as the start page, and warn you about any status but 200. That catches a stopped CMS and a refused key as well as a stopped site.
 
 [Run SiteGore on a server](deployment.md) covers the CMS itself.
 
