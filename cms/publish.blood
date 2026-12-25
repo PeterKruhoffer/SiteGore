@@ -29,9 +29,10 @@ pub fn live_page(id: str) -> Option<LiveRow> needs { sql.Db } fails { sql.Error 
 }
 
 /// The draft exactly as publishing would put it live. Fails while something required is missing.
-pub fn snapshot_page(page: Page, k: Known) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
+pub fn snapshot_page(page: Page, mut k: Known) -> Snapshot needs { sql.Db } fails { sql.Error, Fault } {
     let live = page.clone()
     live.components = visible_components(live.components)
+    k.note_pages([live.clone()])?
     let problems = check_page(live, k)
     if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
     snapshot_unchecked(move live, k)?
@@ -157,7 +158,8 @@ pub fn publish_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64
     let page = load_page(actor, id)?
     need_publisher(actor, page.site)?
     same_revision(page, revision)?
-    let snap = snapshot_page(page, match k { .Some(before) => before, .None => known_on(page.site)? })?
+    let k = match k { .Some(before) => before, .None => definitions_on(page.site)? }
+    let snap = snapshot_page(page, mut k)?
     match publish_at {
         .None => go_live(actor.id, move snap, unpublish_at, "")?,
         .Some(at) => {
@@ -285,7 +287,8 @@ pub fn submit_page(actor: Actor, id: str, revision: i64, publish_at: Option<i64>
     check_times(publish_at, unpublish_at)?
     let page = load_page(actor, id)?
     same_revision(page, revision)?
-    let doc = std.json.encode<Snapshot>(snapshot_page(page, known_on(page.site)?)?)
+    let k = definitions_on(page.site)?
+    let doc = std.json.encode<Snapshot>(snapshot_page(page, mut k)?)
     let submission = random_hex(8)
     let at = now()
     let _ = sql"""
@@ -318,7 +321,8 @@ pub fn decide_review(actor: Actor, id: str, submission: str, approve: bool, feed
         tell_submitter(review.submitted_by, actor.id, "changes_requested", reviewed_page(page), feedback, .None)?
         return
     }
-    let snap = snapshot_page(page, known_on(page.site)?)?
+    let k = definitions_on(page.site)?
+    let snap = snapshot_page(page, mut k)?
     if page.revision != review.revision || review_form(snap) != review_form(from_doc<Snapshot>(review.doc)?) {
         fail .Conflict { message: "The page changed after it was submitted. Ask for a new submission" }
     }

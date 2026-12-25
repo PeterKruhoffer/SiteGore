@@ -141,7 +141,7 @@ fn page_changes(old: Snapshot, page: Page, k: Known, ch: Choices, then: str, cur
 }
 
 fn history_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     let page = followed_page(load_page(ctx.actor, id)?, k)?
     let old = history_snapshot(ctx.actor, id, entry)?
     let then: Vec<Page> = [old.page.clone()]
@@ -152,7 +152,7 @@ fn history_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { 
 }
 
 fn item_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let item = followed_item(open_item(ctx.actor, id)?, known_on(ctx.site)?.item_types)?
+    let item = followed_item(open_item(ctx.actor, id)?, definitions_on(ctx.site)?.item_types)?
     let .Some(doc) = sql"SELECT doc FROM history WHERE id = $entry AND item_id = $id".scalar_opt<str>()? else { fail .Missing }
     let old = from_doc<ItemSnapshot>(doc)?
     old.item = followed_item(old.item, [old.item_type.clone()])?
@@ -163,7 +163,7 @@ fn item_entry_screen(ctx: Ctx, id: str, entry: i64) -> http.Response needs { sql
 
 /// What publishing the draft would change on the live site.
 fn live_changes_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     let page = followed_page(load_page(ctx.actor, id)?, k)?
     let .Some(doc) = sql"SELECT doc FROM snapshots WHERE page_id = $id".scalar_opt<str>()? else { fail .Missing }
     let live = from_doc<Snapshot>(doc)?

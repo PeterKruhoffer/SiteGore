@@ -44,7 +44,7 @@ fn pages_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { 
     // Each language has a tree of its own, below its own pages.
     if many { pages = by_language(ctx, pages) }
     let l = list_query(query)
-    let names = known_on(ctx.site)?
+    let names = definitions_on(ctx.site)?
     let rows: Vec<kit.html.Html> = []
     let end = kit.html.none()
     if l.q.len() > 0 {
@@ -120,7 +120,7 @@ priv fn fold_link(p: PageRow, is_open: bool, open: Vec<str>) -> kit.html.Html {
 }
 
 fn new_page_screen(ctx: Ctx, below: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     let places = places_to_pick(ctx)?
     let offered = [t.clone() for t in k.templates if t.serves(ctx.site)]
     let chosen = if offered.len() > 0 { offered[0].id.clone() } else { "" }
@@ -229,10 +229,11 @@ fn page_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     let typed_revision = std.num.parse_i64(f.get("revision")) ?? page.revision
     if f.has("title") {
         if typed_revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
-        let k = known_on(ctx.site)?
+        let k = definitions_on(ctx.site)?
         page = followed_page(page, k)?
         let next = page_from_form(page, f, k)?
         let anchor = change_components(mut next, k, verb, parts)?
+        k.note_pages([next.clone()])?
         if next != page {
             page = save_page(actor, move next, .Some(k.clone()))?
         }
@@ -545,8 +546,9 @@ priv fn tab(name: str, label: str, mark: kit.html.Html) -> kit.html.Html {
 }
 
 fn page_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     let page = followed_page(load_page(ctx.actor, id)?, k)?
+    k.note_pages([page.clone()])?
     let ch = choices(ctx.site)?
     let problems = check_page(page, k)
     let template = k.template(page.template_id) ?? Template { id: "", name: "Missing template" }

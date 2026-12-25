@@ -51,7 +51,7 @@ fn source_changes_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fa
     let page = load_page(ctx.actor, id)?
     let .Some(before) = sql"SELECT doc FROM translation_sources WHERE page_id = $id".scalar_opt<str>()? else { fail .Missing }
     let .Some(doc) = sql"SELECT s.doc FROM snapshots s JOIN translation_sources t ON t.source_id = s.page_id WHERE t.page_id = $id".scalar_opt<str>()? else { fail .Missing }
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     let live = followed_page(from_doc<Snapshot>(doc)?.page, k)?
     let old = followed_page(from_doc<Page>(before)?, k)?
     old.components = visible_components(old.components)
@@ -136,7 +136,7 @@ fn translations_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } f
         }
         lines.push(kit.html"<tr>$cells</tr>")
     }
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     for row in sql"SELECT doc FROM items WHERE site = ${ctx.site} ORDER BY lower(name), id".query_as<DocRow>()? {
         let item = from_doc<Item>(row.doc)?
         let .Some(def) = k.item_type(item.type_id) else { continue }

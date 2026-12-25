@@ -92,7 +92,7 @@ pub fn create_page(actor: Actor, site: str, title: str, slug: str, template_id: 
         language: language_above(site, slug)?, site: site.clone(),
     }
     if page.title.len() == 0 { fail .Bad { message: "Give the page a title" } }
-    let k = known_on(site)?
+    let k = definitions_on(site)?
     let .Some(template) = k.template(template_id) else { fail .Bad { message: "Choose a template" } }
     if !template.serves(site) { fail .Bad { message: "The template ${template.name} is for other sites" } }
     page.fields = starting_fields(template.fields, k)
@@ -135,7 +135,7 @@ fn draft_holding(site: str, id: str, path: str) -> Option<str> needs { sql.Db } 
 
 /// Saves an edited draft. `page.revision` is the revision the edit started from. A changed path
 /// takes every page below it along. Undo brings back the draft it replaces, whoever saves. `k` is
-/// what [[known_on]] said about its site earlier in this transaction, if it did.
+/// what [[definitions_on]] said about its site earlier in this transaction, if it did.
 pub fn save_page(actor: Actor, move page: Page, k: Option<Known> = .None) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let old = load_page(actor, page.id)?
     let saved = write_draft(actor, move page, k)?
@@ -150,8 +150,9 @@ fn write_draft(actor: Actor, move page: Page, k: Option<Known> = .None) -> Page 
     page.language = old.language.clone()
     page.translation_group = old.translation_group.clone()
     page.site = old.site.clone()
-    let k = match k { .Some(before) => before, .None => known_on(page.site)? }
+    let k = match k { .Some(before) => before, .None => definitions_on(page.site)? }
     convert_page_markup(mut page, k)
+    k.note_pages([page.clone()])?
     for p in check_page(page, k) {
         if !p.missing { fail .Bad { message: p.message.clone() } }
     }
@@ -198,7 +199,7 @@ pub fn duplicate_page(actor: Actor, id: str) -> Page needs { sql.Db, std.sys.Clo
     page.published_revision = .None
     fresh_ids(mut page.components)
     claim_paths(actor, page, .None)?
-    store_page(actor, page, known_on(page.site)?)?
+    store_page(actor, page, definitions_on(page.site)?)?
     page
 }
 

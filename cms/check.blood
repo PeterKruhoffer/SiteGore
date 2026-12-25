@@ -24,6 +24,8 @@ pub struct Refs {
 /// What exists now, for checking references: everything, or what content on `site` may use.
 pub struct Known {
     site: str = "",
+    /// Whether it holds all of that, or only what was looked up with [[Known.note]].
+    whole: bool = false,
     /// Whether there are other sites, where what this one lacks may be.
     several: bool = false,
     /// Shared content of the site that the other sites cannot show.
@@ -612,7 +614,7 @@ pub fn can_start(kind: Kind) -> bool {
     }
 }
 
-priv fn starting_values(defs: Vec<Field>) -> std.json.Value {
+fn starting_values(defs: Vec<Field>) -> std.json.Value {
     let out = std.json.object()
     for def in defs { if def.starting_value is .Some(v) { out.push(def.name, v.clone()) } }
     out.finish()

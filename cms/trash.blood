@@ -30,7 +30,7 @@ pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.
     if sql"SELECT id FROM pages WHERE id = $id UNION ALL SELECT id FROM items WHERE id = $id".scalar_opt<str>()? is .Some(_) {
         fail .Conflict { message: "It is already back" }
     }
-    let k = known()?
+    let k = definitions_on("")?
     let to = if kind == "page" {
         let page = from_doc<Page>(doc)?
         // The editor could not show it. It waits here until these are back.
@@ -41,7 +41,7 @@ pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.
         page.revision += 1
         page.published_revision = .None
         claim_paths(actor, page, .None)?
-        store_page(actor, page, known_on(page.site)?)?
+        store_page(actor, page, definitions_on(page.site)?)?
         note_imported([page.clone()])?
         "/admin/pages/$id"
     } else {

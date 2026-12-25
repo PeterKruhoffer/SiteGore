@@ -21,31 +21,105 @@ pub fn known() -> Known needs { sql.Db } fails { sql.Error, Fault } { read_known
 /// the shared content and files that are for every site.
 pub fn known_on(site: str) -> Known needs { sql.Db } fails { sql.Error, Fault } { read_known(site, false)? }
 
-/// Every save and most screens need this, so it takes two queries, however many kinds there are.
 priv fn read_known(site: str, everything: bool) -> Known needs { sql.Db } fails { sql.Error, Fault } {
+    let k = read_definitions(site)?
+    k.whole = true
+    if everything { k.several = false }
+    k.learn(sql"""
+        SELECT 'page' AS kind, id, '' AS value FROM pages WHERE $everything OR site = $site
+        UNION ALL SELECT CASE WHEN all_sites THEN 'item' ELSE 'private' END, id, type_id FROM items WHERE $everything OR all_sites OR site = $site
+        UNION ALL SELECT 'media', id, content_type FROM media WHERE $everything OR all_sites OR site = $site
+        """.query_as<KindRow>()?)
+    k
+}
+
+/// The definitions, for work on content of `site`. Of what the site has it knows only what new content
+/// starts with; [[Known.note]] looks up the rest by ID, so that a save takes as long on a site with
+/// many pages as on one with few.
+pub fn definitions_on(site: str) -> Known needs { sql.Db } fails { sql.Error, Fault } {
+    let k = read_definitions(site)?
+    let refs = Refs {}
+    for t in k.component_types { add_starting_refs(t.fields, mut refs) }
+    for t in k.item_types { add_starting_refs(t.fields, mut refs) }
+    for t in k.templates {
+        add_starting_refs(t.fields, mut refs)
+        for c in t.starting_components {
+            if k.component_type(c.type_id) is .Some(def) { collect_refs(def.fields, c.fields, mut refs) }
+        }
+    }
+    k.note(refs)?
+    k
+}
+
+priv fn add_starting_refs(fields: Vec<Field>, mut refs: Refs) {
+    collect_refs(fields, starting_values(fields), mut refs)
+    for f in fields { add_starting_refs(f.fields, mut refs) }
+}
+
+priv fn read_definitions(site: str) -> Known needs { sql.Db } fails { sql.Error, Fault } {
     let k = Known { site: site.clone(), component_types: [], templates: [], item_types: [] }
-    for row in sql"SELECT kind, id, doc AS value FROM definitions ORDER BY id".query_as<KindRow>()? {
+    for row in sql"SELECT kind, id, doc AS value FROM definitions UNION ALL SELECT 'site', id, '' FROM sites WHERE id <> '' ORDER BY id".query_as<KindRow>()? {
         if row.kind == COMPONENT_TYPE { k.component_types.push(from_doc<ComponentType>(row.value)?) }
         if row.kind == TEMPLATE { k.templates.push(from_doc<Template>(row.value)?) }
         if row.kind == ITEM_TYPE { k.item_types.push(from_doc<ItemType>(row.value)?) }
+        if row.kind == "site" { k.several = true }
     }
     k.component_types.sort_by { a, b => a.name.cmp(b.name) }
     k.templates.sort_by { a, b => a.name.cmp(b.name) }
     k.item_types.sort_by { a, b => a.name.cmp(b.name) }
-    for row in sql"""
-        SELECT 'page' AS kind, id, '' AS value FROM pages WHERE $everything OR site = $site
-        UNION ALL SELECT CASE WHEN all_sites THEN 'item' ELSE 'private' END, id, type_id FROM items WHERE $everything OR all_sites OR site = $site
-        UNION ALL SELECT 'media', id, content_type FROM media WHERE $everything OR all_sites OR site = $site
-        UNION ALL SELECT 'several', '', '' FROM sites WHERE id <> '' AND NOT $everything
-        """.query_as<KindRow>()?
-    {
-        if row.kind == "several" { k.several = true }
+    k
+}
+
+priv fn Known.learn(mut k: Known, rows: Vec<KindRow>) {
+    for row in rows {
         if row.kind == "page" { let _ = k.pages.insert(row.id.clone()) }
         if row.kind == "private" { let _ = k.private.insert(row.id.clone()) }
         if row.kind == "item" || row.kind == "private" { k.items.insert(row.id.clone(), row.value.clone()) }
         if row.kind == "media" { k.media.insert(row.id.clone(), row.value.clone()) }
     }
-    k
+}
+
+/// Finds out which of the pages, shared content and files in `refs` content on the site may use. This
+/// has to come before checking what names them: what `k` does not know counts as gone.
+fn Known.note(mut k: Known, refs: Refs) -> () needs { sql.Db } fails { sql.Error } {
+    if k.whole { return }
+    let ids: Vec<str> = []
+    for id in refs.pages { if !k.pages.contains(id) { ids.push(id.clone()) } }
+    for id in refs.items { if !k.items.contains(id) { ids.push(id.clone()) } }
+    for id in refs.media { if !k.media.contains(id) { ids.push(id.clone()) } }
+    k.look_up(ids)?
+}
+
+/// [[Known.note]] for everything these drafts name, and the pages their links lead to.
+fn Known.note_pages(mut k: Known, pages: Vec<Page>) -> () needs { sql.Db } fails { sql.Error } {
+    if k.whole { return }
+    let ids = Set.new<str>()
+    for page in pages {
+        let refs = page_refs(page, k.template(page.template_id) ?? Template { id: "", name: "" }, k.component_types)
+        for t in page.link_targets { refs.pages.push(t.page.clone()) }
+        for id in refs.pages { if !k.pages.contains(id) { let _ = ids.insert(id.clone()) } }
+        for id in refs.items { if !k.items.contains(id) { let _ = ids.insert(id.clone()) } }
+        for id in refs.media { if !k.media.contains(id) { let _ = ids.insert(id.clone()) } }
+    }
+    k.look_up(ids.items())?
+}
+
+fn Known.note_item(mut k: Known, item: Item) -> () needs { sql.Db } fails { sql.Error } {
+    let .Some(def) = k.item_type(item.type_id) else { return }
+    let refs = item_refs(item, def)
+    for t in item.link_targets { refs.pages.push(t.page.clone()) }
+    k.note(refs)?
+}
+
+priv fn Known.look_up(mut k: Known, ids: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 { return }
+    let wanted = std.json.encode<Vec<str>>(ids)
+    k.learn(sql"""
+        SELECT 'page' AS kind, id, '' AS value FROM pages WHERE id = ANY(ARRAY(SELECT jsonb_array_elements_text($wanted::jsonb))) AND site = ${k.site}
+        UNION ALL SELECT CASE WHEN all_sites THEN 'item' ELSE 'private' END, id, type_id FROM items
+            WHERE id = ANY(ARRAY(SELECT jsonb_array_elements_text($wanted::jsonb))) AND (all_sites OR site = ${k.site})
+        UNION ALL SELECT 'media', id, content_type FROM media WHERE id = ANY(ARRAY(SELECT jsonb_array_elements_text($wanted::jsonb))) AND (all_sites OR site = ${k.site})
+        """.query_as<KindRow>()?)
 }
 
 fn put_definition<T: std.Json>(kind: str, id: str, value: T) -> () needs { sql.Db } fails { sql.Error } {

@@ -45,7 +45,7 @@ priv fn held_by_review(actor: Actor, site: str, status: str) -> str {
 /// Everything `page` can be published with. Without `with_below`, only its shared content. `k` is as
 /// for [[save_page]].
 pub fn publish_plan(actor: Actor, page: Page, with_below: bool, k: Option<Known> = .None) -> Together needs { sql.Db } fails { sql.Error, Fault } {
-    let k = match k { .Some(before) => before, .None => known_on(page.site)? }
+    let k = match k { .Some(before) => before, .None => definitions_on(page.site)? }
     let plan = Together { below: [], current: 0, items: [] }
     let ready: Vec<Page> = [page.clone()]
     if with_below {
@@ -65,9 +65,16 @@ pub fn publish_plan(actor: Actor, page: Page, with_below: bool, k: Option<Known>
             for s in sql"SELECT r.page_id, r.status FROM reviews r JOIN pages p ON p.id = r.page_id AND p.revision = r.revision WHERE r.status <> 'approved'".query_as<ReviewStand>()? {
                 stands.insert(s.page_id.clone(), s.status.clone())
             }
+            let drafts: Vec<Page> = []
             for row in rows {
                 let draft = from_doc<Page>(docs.get_cloned(row.id) ?? "")?
                 draft.components = visible_components(draft.components)
+                drafts.push(draft)
+            }
+            k.note_pages(drafts)?
+            for i in 0..rows.len() {
+                let row = rows[i].clone()
+                let draft = drafts[i].clone()
                 let problems = check_page(draft, k)
                 let why = if timed.contains(row.id) { "It has its own time to go live, which stays as it is" }
                     else if problems.len() > 0 { std.text.join([p.message.clone() for p in problems], ". ") }
@@ -77,13 +84,13 @@ pub fn publish_plan(actor: Actor, page: Page, with_below: bool, k: Option<Known>
             }
         }
     }
-    plan.items = related_items(actor, ready, k)?
+    plan.items = related_items(actor, ready, mut k)?
     plan
 }
 
 /// The shared content `pages` show, directly or through other shared content, that is not live as
 /// saved. What is not live comes first.
-priv fn related_items(actor: Actor, pages: Vec<Page>, k: Known) -> Vec<RelatedItem> needs { sql.Db } fails { sql.Error, Fault } {
+priv fn related_items(actor: Actor, pages: Vec<Page>, mut k: Known) -> Vec<RelatedItem> needs { sql.Db } fails { sql.Error, Fault } {
     let shown: Vec<Vec<str>> = []
     let all: Vec<str> = []
     for page in pages {
@@ -94,6 +101,7 @@ priv fn related_items(actor: Actor, pages: Vec<Page>, k: Known) -> Vec<RelatedIt
         shown.push(refs)
     }
     let nodes = item_nodes(all, k)?
+    for node in nodes.values() { k.note_item(node.item)? }
     let out: Vec<RelatedItem> = []
     for n in 0..pages.len() {
         let queue: Vec<(str, str)> = [(id.clone(), "") for id in shown[n]]
@@ -208,7 +216,7 @@ pub fn publish_together(actor: Actor, id: str, revision: i64, below: Vec<Chosen>
 {
     let page = load_page(actor, id)?
     need_publisher(actor, page.site)?
-    let k = known_on(page.site)?
+    let k = definitions_on(page.site)?
     let plan = publish_plan(actor, page, below.len() > 0, .Some(k.clone()))?
     let pages = check_pages(plan, id, revision, below)?
     let ids = [p.id.clone() for p in pages]

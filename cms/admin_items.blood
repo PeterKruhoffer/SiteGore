@@ -2,7 +2,7 @@
 namespace sitegore
 
 fn items_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     let l = list_query(query)
     let kinds = Map.new<str, str>()
     for t in k.item_types { kinds.insert(t.id.clone(), t.name.clone()) }
@@ -47,8 +47,9 @@ fn create_item_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sy
 priv const SHOWN_ON: u64 = 20
 
 fn item_editor(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     let item = followed_item(open_item(ctx.actor, id)?, k.item_types)?
+    k.note_item(item)?
     let ch = choices(ctx.site)?
     let def = k.item_type(item.type_id) ?? ItemType { id: "", name: "Missing type" }
     let problems = [kit.html"<li>${p.message}</li>" for p in check_item(item, def, k)]
@@ -105,7 +106,7 @@ fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
         delete_item(ctx.actor, id)?
         return redirect("/admin/items?done=deleted")
     }
-    let k = known_on(ctx.site)?
+    let k = definitions_on(ctx.site)?
     let item = followed_item(open_item(ctx.actor, id)?, k.item_types)?
     let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its kind no longer exists" } }
     if (std.num.parse_i64(f.get("revision")) ?? 0) != item.revision { fail .Conflict { message: "Someone else saved this after you opened it. Reload to see their version" } }
@@ -129,6 +130,7 @@ fn item_action(ctx: Ctx, id: str, f: Form, quick: bool) -> http.Response needs {
     }
     if next != item { item = save_item(ctx.actor, move next)? }
     if quick {
+        k.note_item(item)?
         let problems = [SavedProblem { at: "", field: p.field.clone(), message: p.message.clone() } for p in check_item(item, def, k)]
         return http.Response.json<Saved>(200, Saved { revision: item.revision, saved: true, problems, undo: false })
     }

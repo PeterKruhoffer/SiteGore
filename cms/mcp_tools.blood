@@ -157,7 +157,7 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
             sites: if open.len() > 1 { [SiteWork { id: site_code(s.id), name: s.name.clone(), paths: paths_on(actor.paths, s.id) } for s in open] } else { [] },
             member: MemberView { id: actor.id.clone(), name: actor.name.clone(), role: actor.role.id().clone(), paths: paths_on(actor.paths, site) },
             can_write: agent.write, preview_url: preview_url(site)?,
-            templates: [NameView { id: t.id.clone(), name: t.name.clone() } for t in known()?.templates if t.serves(site)], pages, languages: all,
+            templates: [NameView { id: t.id.clone(), name: t.name.clone() } for t in definitions_on(site)?.templates if t.serves(site)], pages, languages: all,
             more_pages: if total > MOST_PAGES { "These are the first $MOST_PAGES of $total pages. Name a section as under, or use search or find_work" } else { "" },
         })
     }
@@ -233,14 +233,14 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
         let sent = object_arg(args, "page")?
         let now = load_page(actor, text_of(sent, "id"))?
         let revision = arg_revision(sent)?
-        let k = known_on(now.site)?
+        let k = definitions_on(now.site)?
         need_revision(now.revision, revision, "get_page")?
-        return std.json.encode<PageDetail>(save_draft(actor, draft_with(followed_page(now, k)?, sent, k)?, k)?)
+        return std.json.encode<PageDetail>(save_draft(actor, draft_with(followed_page(now, k)?, sent, k)?, mut k)?)
     }
     if name == "set_fields" {
         let page = load_page(actor, text_of(args, "page_id"))?
         need_revision(page.revision, arg_revision(args)?, "get_page")?
-        let k = known_on(page.site)?
+        let k = definitions_on(page.site)?
         page = followed_page(page, k)?
         if args.get_view("fields") is .Some(_) {
             page.fields = values_with(template_fields(k, page.template_id), page.fields, object_arg(args, "fields")?, "The template ${page.template_id}")?
@@ -259,7 +259,7 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
         if args.get_view("title") is .Some(_) { page.title = text_of(args, "title") }
         if args.get_view("path") is .Some(_) { page.slug = text_of(args, "path") }
         if args.get_view("seo") is .Some(_) { page.seo = seo_with(page.seo, object_arg(args, "seo")?)? }
-        return std.json.encode<PageDetail>(save_draft(actor, move page, k)?)
+        return std.json.encode<PageDetail>(save_draft(actor, move page, mut k)?)
     }
     if name == "submit_for_review" { return std.json.encode<Submitted>(submit_drafts(actor, args)?) }
     if name == "create_item" { return std.json.encode<ItemDetail>(item_detail(create_item(actor, site_arg(actor, args, true)?, text_of(args, "type_id"), text_of(args, "name"))?)?) }
@@ -273,12 +273,13 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
         let sent = object_arg(args, "item")?
         let now = open_item(actor, text_of(sent, "id"))?
         need_revision(now.revision, arg_revision(sent)?, "get_item")?
-        let k = known_on(now.site)?
+        let k = definitions_on(now.site)?
         let item = item_with(followed_item(now, k.item_types)?, sent, k)?
         if k.item_type(now.type_id) is .Some(def) {
             let shown = item.clone()
             shown.fields = convert_markup(def.fields, shown.fields)
             shown.translations = .Some([ItemTranslation { fields: convert_markup(def.fields, t.fields), ..t.clone() } for t in shown.translations ?? []])
+            k.note_item(shown)?
             refuse_problems(check_item(shown, def, k))?
         }
         return std.json.encode<ItemDetail>(item_detail(save_item(actor, move item)?)?)
@@ -323,7 +324,8 @@ priv fn page_id_of(actor: Actor, args: std.json.Value) -> str needs { sql.Db } f
 /// The page with where it stands. `k` is as for [[save_page]].
 fn page_detail(actor: Actor, page: Page, known: Option<Known> = .None, with_below: bool = false) -> PageDetail needs { sql.Db } fails { sql.Error, Fault } {
     let id = page.id.clone()
-    let k = match known { .Some(before) => before, .None => known_on(page.site)? }
+    let k = match known { .Some(before) => before, .None => definitions_on(page.site)? }
+    k.note_pages([page.clone()])?
     let live: Option<LiveView> = match live_page(id)? {
         .Some(l) => Option.Some(LiveView { path: l.slug.clone(), title: l.title.clone(), revision: l.revision, published_at: l.published_at, unpublish_at: l.unpublish_at }),
         .None => .None,
@@ -384,9 +386,10 @@ priv fn add_changes(mut out: Vec<ChangeView>, at: str, was: std.json.Value, now:
 }
 
 /// Saves a draft an agent changed, once nothing is wrong with it.
-priv fn save_draft(actor: Actor, move page: Page, k: Known) -> PageDetail needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+priv fn save_draft(actor: Actor, move page: Page, mut k: Known) -> PageDetail needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let shown = page.clone()
     convert_page_markup(mut shown, k)
+    k.note_pages([shown.clone()])?
     refuse_problems(check_page(shown, k))?
     let from = load_page(actor, page.id)?.slug
     let saved = save_page(actor, move page, .Some(k.clone()))?
@@ -404,7 +407,8 @@ priv fn links_here(actor: Actor, page: Page) -> Vec<LinkHere> needs { sql.Db } f
 }
 
 fn item_detail(item: Item) -> ItemDetail needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known_on(item.site)?
+    let k = definitions_on(item.site)?
+    k.note_item(item)?
     let out = ItemDetail { item: item_json(item, k)?, live: item.published_revision is .Some(_), problems: [] }
     if item_review_of(item.id)? is .Some(r) { out.review = .Some(ReviewView { status: r.status.clone(), revision: r.revision, submitted_by: r.submitted_by.clone(), feedback: r.feedback.clone() }) }
     let .Some(def) = k.item_type(item.type_id) else { return out }
@@ -448,7 +452,7 @@ priv fn submit_drafts(actor: Actor, args: std.json.Value) -> Submitted needs { s
     need_revision(page.revision, arg_revision(args)?, "get_page")?
     let below = chosen_arg(args, "with_below", "page_id")?
     let items = chosen_arg(args, "with_shared", "id")?
-    let k = known_on(page.site)?
+    let k = definitions_on(page.site)?
     let plan = publish_plan(actor, page, below.len() > 0, .Some(k))?
     submit_together(actor, page.id, page.revision, below, items, arg_number(args, "publish_at", "a time in Unix seconds")?, arg_number(args, "unpublish_at", "a time in Unix seconds")?)?
     let sent: Vec<str> = ["${page.title} (${page.slug})"]

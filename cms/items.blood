@@ -23,7 +23,7 @@ pub fn open_item(actor: Actor, id: str) -> Item needs { sql.Db } fails { sql.Err
 }
 
 priv fn store_item(actor: Actor, item: Item) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
-    let def = known()?.item_type(item.type_id) ?? ItemType { id: "", name: "" }
+    let def = definitions_on(item.site)?.item_type(item.type_id) ?? ItemType { id: "", name: "" }
     let doc = std.json.encode<Item>(item)
     let at = now()
     let _ = sql"""
@@ -51,7 +51,7 @@ pub fn create_item(actor: Actor, site: str, type_id: str, name: str) -> Item nee
     let item = Item { id: "${slug_or(name, "item")}-${random_hex(4)}", type_id: type_id.clone(), name: name.trim(), fields: empty_fields(), revision: 1, site: site.clone() }
     need_site(actor, site)?
     if item.name.len() == 0 { fail .Bad { message: "Give it a name" } }
-    let k = known_on(site)?
+    let k = definitions_on(site)?
     let .Some(def) = k.item_type(type_id) else { fail .Bad { message: "Choose what kind of content it is" } }
     item.fields = starting_fields(def.fields, k)
     item.link_targets = find_targets(item_links(item, def), [], k)?
@@ -72,12 +72,13 @@ pub fn save_item(actor: Actor, move item: Item) -> Item needs { sql.Db, std.sys.
         let inside = sql"SELECT name FROM items WHERE id <> ${item.id} AND all_sites AND strpos(doc, $quoted) > 0 LIMIT 1".scalar_opt<str>()?
         if inside is .Some(name) { fail .Conflict { message: "$name, which every site may use, still shows it" } }
     }
-    let k = known_on(item.site)?
+    let k = definitions_on(item.site)?
     let .Some(def) = k.item_type(old.type_id) else { fail .Bad { message: "Its kind no longer exists" } }
     item.fields = convert_markup(def.fields, item.fields)
     item.translations = kept_translations(item, old, def, languages(item.site)?)?
-    for p in check_item(item, def, k) { if !p.missing { fail .Bad { message: p.message.clone() } } }
     item.type_id = old.type_id.clone()
+    k.note_item(item)?
+    for p in check_item(item, def, k) { if !p.missing { fail .Bad { message: p.message.clone() } } }
     item.revision = old.revision + 1
     item.published_revision = old.published_revision
     item.link_targets = find_targets(item_links(item, def), old.link_targets, k)?
@@ -136,8 +137,9 @@ priv fn reviewed_item(item: Item) -> Reviewed { Reviewed { item_id: .Some(item.i
 
 /// The item's type, once nothing required is missing.
 priv fn ready_type(item: Item) -> ItemType needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known_on(item.site)?
+    let k = definitions_on(item.site)?
     let .Some(def) = k.item_type(item.type_id) else { fail .Bad { message: "Its kind no longer exists" } }
+    k.note_item(item)?
     let problems = check_item(item, def, k)
     if problems.len() > 0 { fail .Bad { message: "Not ready to publish. ${std.text.join([p.message.clone() for p in problems], ". ")}" } }
     def
@@ -284,7 +286,7 @@ pub fn published_item(s: ItemSnapshot, homes: Vec<Site>, v: Audience) -> Publish
 }
 
 fn draft_items(ids: Vec<str>, v: Audience) -> Vec<PublishedItem> needs { sql.Db } fails { sql.Error, Fault } {
-    let k = known()?
+    let k = definitions_on(v.site)?
     let homes = sites()?
     let out: Vec<PublishedItem> = []
     for row in sql"SELECT doc FROM items WHERE id IN ${sql.list(ids)} AND (site = ${v.site} OR all_sites)".query_as<DocRow>()? {

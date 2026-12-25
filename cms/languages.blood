@@ -133,7 +133,7 @@ pub fn create_translation(actor: Actor, id: str, code: str, title: str, slug: st
     page.language = language
     page.translation_group = source.group()
     claim_paths(actor, page, .None)?
-    store_page(actor, page, known_on(page.site)?)?
+    store_page(actor, page, definitions_on(page.site)?)?
     note_source(page.id, source)?
     page
 }
@@ -152,7 +152,7 @@ pub fn link_translation(actor: Actor, source_id: str, id: str, code: str) -> Pag
     page.translation_group = source.group()
     page.revision += 1
     claim_language(page)?
-    store_page(actor, page, known_on(page.site)?)?
+    store_page(actor, page, definitions_on(page.site)?)?
     note_source(id, source)?
     page
 }
@@ -164,7 +164,7 @@ pub fn unlink_translation(actor: Actor, id: str) -> () needs { sql.Db, std.sys.C
     page.translation_group = ""
     page.revision += 1
     claim_language(page)?
-    store_page(actor, page, known_on(page.site)?)?
+    store_page(actor, page, definitions_on(page.site)?)?
     let _ = sql"DELETE FROM translation_sources WHERE page_id = $id".exec()?
 }
 
