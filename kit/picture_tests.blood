@@ -17,6 +17,10 @@ test "a focus point goes on the img, and a crop in a box that any shape of place
     assert cropped.contains("left:calc(75cqw - 0.875 * max(200cqw, 300cqh));top:calc(50cqh - 0.5 * max(133.3333cqw, 200cqh));width:max(200cqw, 300cqh);height:max(133.3333cqw, 200cqh)")
     // Without the picture's size, the place shows as much as it can: the focus point.
     assert picture("", Media { width: 0, ..a_photo() }, half).as_str().contains("object-position:87.5% 50%")
+    // A picture with a smaller file of its full width never loads the original.
+    let drawing = Media { widths: [480, 3000], ..a_photo() }
+    assert picture("", drawing, .None).as_str().contains("src=\"/media/m1/a%20b.jpg?w=3000\"")
+    assert srcset("", drawing) == "/media/m1/a%20b.jpg?w=480 480w, /media/m1/a%20b.jpg?w=3000 3000w"
 }
 
 test "a crop for another picture, or one that is no crop, counts for nothing" {

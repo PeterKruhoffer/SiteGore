@@ -85,6 +85,6 @@ This has been tested against Azurite, Microsoft's emulator, but not yet with a r
 
 ## Move somewhere else later
 
-**Between a folder, a bucket and a container**, copy the files with the provider's own tool, such as `aws s3 sync` or `azcopy`, then change the settings and restart. Every place names a file by its ID, with no extension, so nothing else changes. An image's smaller versions have `.w480`, `.w960`, `.w1600` or `.w2400` after the ID, and SiteGore answers with the original where one was not copied.
+**Between a folder, a bucket and a container**, copy the files with the provider's own tool, such as `aws s3 sync` or `azcopy`, then change the settings and restart. Every place names a file by its ID, with no extension, so nothing else changes. An image's smaller versions have `.w480`, `.w960`, `.w1600` or `.w2400` after the ID, and a lighter one of the same size has `.full`, and SiteGore answers with the original where one was not copied.
 
 **Back to PostgreSQL** there is no switch. Export the content with its files, and import it into a new SiteGore without `SITEGORE_MEDIA_STORE`, both under **Connected site → Export and import**. An export has drafts only and at most 20 MB of files, so this suits small sites. For more, the same page shows the commands that send files one by one.

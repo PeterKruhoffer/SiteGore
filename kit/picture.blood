@@ -65,7 +65,7 @@ pub struct PictureOptions {
 /// it the same size and shape, as in `.card :is(img, [data-sg-crop])`. Without a shape of its own, it
 /// has the crop's.
 pub fn picture(public_url: str, m: Media, crop: Option<Crop>, o: PictureOptions = PictureOptions {}) -> html.Html {
-    let src = media_url(public_url, m)
+    let src = whole_url(public_url, m)
     let share = match crop { .Some(c) => c.width, .None => 1.0 }
     let srcset = if o.sizes.len() > 0 { srcset(public_url, m, share) } else { "" }
     let files = html.when(srcset.len() > 0, html" srcset=\"$srcset\" sizes=\"${o.sizes}\"")
@@ -91,8 +91,14 @@ pub fn srcset(public_url: str, m: Media, share: f64 = 1.0) -> str {
     if m.widths.len() == 0 { return "" }
     let src = media_url(public_url, m)
     let files = ["$src?w=$w ${wide(w, share)}w" for w in m.widths]
-    files.push("$src ${wide(m.width, share)}w")
+    if !m.widths.contains(m.width) { files.push("$src ${wide(m.width, share)}w") }
     std.text.join(files, ", ")
+}
+
+/// The whole picture: in the smaller file SiteGore made of it, if any, or else as it was uploaded.
+priv fn whole_url(public_url: str, m: Media) -> str {
+    let src = media_url(public_url, m)
+    if m.widths.contains(m.width) { "$src?w=${m.width}" } else { src }
 }
 
 priv fn wide(w: i64, share: f64) -> i64 { std.num.max<i64>(1, std.f64.round(w.to_f64() * share).to_i64()) }

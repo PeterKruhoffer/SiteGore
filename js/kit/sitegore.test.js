@@ -146,6 +146,9 @@ test("pictures come as the editor framed them, in the sizes there are", () => {
   const plain = shown(undefined);
   assert.deepEqual([plain.src, plain.style, plain.crop, plain.width, plain.height], [file, {}, null, 3000, 2000]);
   assert.equal(plain.srcset, `${file}?w=480 480w, ${file}?w=960 960w, ${file} 3000w`);
+  // A picture with a smaller file of its full width never loads the original.
+  const drawing = shown(undefined, { widths: [480, 3000] });
+  assert.deepEqual([drawing.src, drawing.srcset], [`${file}?w=3000`, `${file}?w=480 480w, ${file}?w=3000 3000w`]);
   assert.equal(shown(undefined, { widths: undefined, width: undefined }).srcset, "", "a CMS or picture without sizes");
   assert.deepEqual(shown({ media: "m1", focus_x: 0.875, focus_y: 0.2 }).style, { objectPosition: "87.5% 20%" });
 

@@ -280,9 +280,11 @@ export function view(content, { publicUrl }) {
       const cuts = !!crop && width > 0 && height > 0 && (crop.width < 1 || crop.height < 1);
       // A browser that needs 500 pixels for half a picture needs a file 1000 wide.
       const wide = (w) => `${Math.max(1, Math.round(w * (crop?.width ?? 1)))}w`;
+      // The whole picture may have a smaller file too, as WebP or JPEG in place of a PNG.
+      const whole = widths.includes(width);
       return {
-        src: shown ? url(m) : "", alt: shown ? m.alt ?? "" : "",
-        srcset: widths.length ? [...widths.map((w) => `${url(m)}?w=${w} ${wide(w)}`), `${url(m)} ${wide(width)}`].join(", ") : "",
+        src: shown ? url(m) + (whole ? `?w=${width}` : "") : "", alt: shown ? m.alt ?? "" : "",
+        srcset: widths.length ? [...widths.map((w) => `${url(m)}?w=${w} ${wide(w)}`), ...(whole ? [] : [`${url(m)} ${wide(width)}`])].join(", ") : "",
         width, height,
         style: crop && !cuts ? { objectPosition: `${four(crop.focus_x * 100)}% ${four(crop.focus_y * 100)}%` } : {},
         crop: cuts ? { ratio: (width * crop.width) / (height * crop.height), style: cropStyle(width / height, crop) } : null,

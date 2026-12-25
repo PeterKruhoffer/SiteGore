@@ -78,7 +78,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 19, name: "before sites", up: BEFORE_SITES },
         sql.Migration { version: 20, name: "bring over", up: BRING_OVER },
         sql.Migration { version: 21, name: "live changes", up: LIVE_CHANGES },
-        sql.Migration { version: 22, name: "contained changes", up: CONTAINED_CHANGES }])?
+        sql.Migration { version: 22, name: "contained changes", up: CONTAINED_CHANGES },
+        sql.Migration { version: 23, name: "picture formats", up: PICTURE_FORMATS }])?
 }
 
 /// Shared content that goes live with a scheduled page, as it was when the page was scheduled.
@@ -262,6 +263,9 @@ const LANGUAGES: str = """
         page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, source_id TEXT NOT NULL, revision BIGINT NOT NULL,
         doc TEXT NOT NULL);
     """
+
+/// Has the versions of images that are no JPEG made again, now as WebP or JPEG. The old ones serve until then.
+const PICTURE_FORMATS: str = "UPDATE media SET measure_at = 0, measure_tries = 0 WHERE content_type IN ('image/png', 'image/webp')"
 
 /// How large each image is, and its smaller versions, whose bytes are here unless a store has them. An
 /// image waits to be measured while `measure_at` is set, from that time on. See pictures.blood.

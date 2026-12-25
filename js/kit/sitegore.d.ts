@@ -43,7 +43,7 @@ export interface Media {
   /** An image's size in pixels. Left out when the CMS does not know it, or has not measured it yet. */
   width?: number;
   height?: number;
-  /** The widths there are smaller versions of. Add `?w=960` to its address for one. */
+  /** The widths there are smaller files of, up to its own. Add `?w=960` to its address for one. */
   widths?: number[];
 }
 /**

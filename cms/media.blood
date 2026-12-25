@@ -212,7 +212,7 @@ pub const READ_SLICE: i64 = 64 * 1024
 pub fn forget_file(id: str) needs { sql.Db, Files } fails { sql.Error, Fault } {
     if sql"SELECT id FROM media WHERE id = $id".scalar_opt<str>()? is .None {
         Files.forget(id)?
-        for w in PICTURE_WIDTHS { Files.forget(size_name(id, w.to_i64()))? }
+        for name in size_names(id) { Files.forget(name)? }
     }
 }
 
@@ -279,7 +279,8 @@ priv fn slow_request(req: http.Request, pattern: str) -> http.Response
 struct SizedRow { width: i64, content_type: str }
 
 /// `GET /media/{id}` and `/media/{id}/{filename}`. Files never change, so browsers keep them.
-/// `?w=960` asks for the smallest version at least that wide, and gets the original when there is none.
+/// `?w=960` asks for the smallest version at least that wide or as wide as the file itself, and gets the
+/// original when there is none.
 pub fn serve_media(id: str, w: str = "") -> http.Response needs { sql.Db, Files } fails { sql.Error, Fault } {
     let .Some(file) = sql"SELECT content_type, filename, size FROM media WHERE id = $id".query_opt<FileRow>()? else {
         return http.Response.text(404, "Not found")
@@ -288,9 +289,10 @@ pub fn serve_media(id: str, w: str = "") -> http.Response needs { sql.Db, Files 
     let keep = "public, max-age=31536000, immutable"
     let found: Option<Vec<u8>> = .None
     if (try std.num.parse_i64(w)).ok() is .Some(least) {
-        if sql"SELECT width, content_type FROM media_sizes WHERE media_id = $id AND width >= $least ORDER BY width LIMIT 1".query_opt<SizedRow>()? is .Some(size) {
+        if sql"SELECT width, content_type FROM media_sizes WHERE media_id = $id AND width >= least($least, (SELECT width FROM media WHERE id = $id)) ORDER BY width LIMIT 1".query_opt<SizedRow>()? is .Some(size) {
             found = load_size(id, size.width)?
-            if found is .Some(_) { content_type = size.content_type.clone() }
+            // One that is being made again may be missing for a moment.
+            if found is .Some(_) { content_type = size.content_type.clone() } else { keep = "public, max-age=60" }
         } else if sql"SELECT 1 FROM media WHERE id = $id AND measure_at IS NOT NULL AND measure_tries < $PICTURE_TRIES".scalar_opt<i64>()? is .Some(_) {
             // A smaller version may be ready in a moment.
             keep = "public, max-age=60"

@@ -44,10 +44,73 @@ test "a damaged file, a small one and an animation get no smaller versions" {
     let jpeg = image.jpeg_encode(two_halves(1000, 600), 95)?
     let cut = measure(jpeg[..jpeg.len() / 2], "image/jpeg")
     assert cut.sizes.len() == 0
-    assert measure(image.png_encode(two_halves(300, 300))?, "image/png").sizes.len() == 0
+    assert measure(image.jpeg_encode(two_halves(300, 300), 95)?, "image/jpeg").sizes.len() == 0
     let gif = measure(image.gif_encode(two_halves(1000, 600))?, "image/gif")
     assert gif.width == 1000 && gif.height == 600 && gif.sizes.len() == 0
     assert measure(b"", "image/webp").width == 0
+}
+
+/// A picture in which no two neighbors are alike, as in a photo.
+fn grainy(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    let seed: u32 = 1
+    for i in 0..w * h {
+        seed = (seed * 75 + 74) % 65_537
+        let shade = (i % w) * 200 / w + seed % 60
+        pixels.push_bytes([shade.to_u8(), (shade / 2).to_u8(), 90, 255])
+    }
+    image.Image { w, h, pixels }
+}
+
+test "a PNG comes in a smaller file too: exact for a drawing, a JPEG for a photo, transparent where it was" {
+    let photo = measure(image.png_encode(grainy(700, 400))?, "image/png")
+    assert [(s.width, s.content_type.clone()) for s in photo.sizes] == [(480, "image/jpeg"), (700, "image/jpeg")]
+
+    let clear = grainy(700, 400)
+    clear.pixels[3] = 0
+    for s in measure(image.png_encode(clear)?, "image/png").sizes { assert s.content_type != "image/jpeg" }
+
+    // A disc with a soft edge, which takes less room as WebP.
+    let drawing = image.Image { w: 400, h: 400, pixels: [] }
+    for y in 0..400i64 { for x in 0..400i64 {
+        let far = (x - 200) * (x - 200) + (y - 200) * (y - 200)
+        let red = if far < 22_000 { 200 } else if far > 22_600 { 20 } else { 200 - (far - 22_000) * 180 / 600 }
+        drawing.pixels.push_bytes([red.to_u8(), 40, (90 + red / 4).to_u8(), 255])
+    } }
+    let made = measure(image.png_encode(drawing)?, "image/png")
+    assert made.sizes.len() == 1 && made.sizes[0].width == 400 && made.sizes[0].content_type == "image/webp"
+    assert image.decode(made.sizes[0].bytes, image.Caps.default())?.pixels == drawing.pixels
+}
+
+test "making the versions again replaces the old ones and leaves none of them behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sitegore-again")?
+        defer dir.close() ?? ()
+        let folder = "${dir.path()}"
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { FilesInStore(.Folder { path: folder.clone() }) } {
+                let schema = fresh_schema()?
+                defer drop_schema(schema)
+                seed()?
+                let m = add_media(boss(), "", "a.png", image.png_encode(grainy(700, 400))?)?
+                // As an earlier SiteGore left it.
+                assert Files.put(size_name(m.id, 1600), "image/png", b"old")?
+                let _ = sql"INSERT INTO media_sizes(media_id, width, content_type, size) VALUES(${m.id}, 1600, 'image/png', 3)".exec()?
+                assert make_sizes()?
+                assert sql.column<i64>(sql"SELECT width FROM media_sizes ORDER BY width")? == [480, 700]
+                assert std.sys.Fs.list(folder)?.len() == 3
+                assert served(m.id, "700")?.0 == 700 && serve_media(m.id, "700")?.header("Content-Type") == .Some("image/jpeg")
+                // Asking for more than there is still gets the lighter file.
+                assert serve_media(m.id, "960")?.header("Content-Type") == .Some("image/jpeg")
+                assert serve_media(m.id)?.header("Content-Type") == .Some("image/png")
+                delete_media(boss(), m.id)?
+                forget_file(m.id)?
+                assert std.sys.Fs.list(folder)?.len() == 0
+            }
+        }
+    }
 }
 
 /// The file a browser gets for `w`, and how long it may keep it.
