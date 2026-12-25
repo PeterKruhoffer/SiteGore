@@ -29,6 +29,12 @@ Content, including uploaded media, lives in the `postgres_data` volume. With `SI
 
 For an Internet-facing machine, put a TLS reverse proxy in front of ports 3000 and 3001. Allow request bodies of at least 10 MiB for media uploads; nginx defaults to 1 MB.
 
+### Before you add a second site
+
+**Back up the database before you add a second site.** Versions of SiteGore from before [several sites](../README.md#several-sites) can start on a database that has them, but do not know about sites: they mix the sites' content, and any API key reads all of it. So once there is a second site, do not run an older version on that database.
+
+To go back, stop the CMS, restore the backup from before the second site into an empty database, and start the older version on that. Everything done since the backup is missing there, so keep the newer database too. With files outside PostgreSQL, back up the [media store](#media-storage) at the same time.
+
 ### What the image is
 
 The image is about 45 MB: the two programs, the admin's CSS and scripts in `/app/assets`, glibc and CA certificates from Google's distroless base, and BusyBox for the health check. It runs as the unprivileged `nonroot` user (uid 65532) and checks `GET /health` on `$PORT` every 30 seconds. `/health` answers 200 only when the database answers.
