@@ -31,6 +31,7 @@ h2 { font-size: 1.05rem; line-height: 1.35; font-weight: 650; }
 a { color: inherit; }
 ul, ol { padding: 0; list-style: none; }
 .bullets { list-style: disc; padding-left: 1.4em; margin-top: 6px; }
+.box > p + form { margin-top: 14px; } .row + .hint { margin-top: 12px; }
 code { font: .87em ui-monospace, "SF Mono", Menlo, monospace; background: var(--sunk); padding: .1em .35em; border-radius: 4px; overflow-wrap: anywhere; }
 small, .meta, .hint, .path { color: var(--soft); font-size: .867rem; }
 .path { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .8rem; overflow-wrap: anywhere; }

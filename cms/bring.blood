@@ -7,14 +7,15 @@
 /// SiteGore cannot hold as it is becomes a [[BringNote]] about the page it was on.
 namespace sitegore
 
-/// The one site being brought over, the files read ahead for it, and what earlier rounds brought:
+/// The one site being brought over, what was read of it, the files read ahead for it, and what earlier rounds brought:
 /// `digest` tells whether somebody changed it here since. See [[here_digest]].
 const BRING_OVER: str = """
     CREATE TABLE bring_over(
         id INT PRIMARY KEY CHECK (id = 1), run TEXT NOT NULL, site TEXT NOT NULL, source TEXT NOT NULL, started_by TEXT NOT NULL, started_at BIGINT NOT NULL,
         step TEXT NOT NULL, progress TEXT NOT NULL DEFAULT '', beat_at BIGINT NOT NULL DEFAULT 0, tries BIGINT NOT NULL DEFAULT 0,
         cookie TEXT NOT NULL DEFAULT '', content_key TEXT NOT NULL DEFAULT '', make_room BOOLEAN NOT NULL DEFAULT false,
-        haul TEXT NOT NULL DEFAULT '', report TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '');
+        report TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '');
+    CREATE TABLE bring_haul(n BIGINT PRIMARY KEY, part BYTEA NOT NULL);
     CREATE TABLE bring_files(id TEXT PRIMARY KEY, content_type TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL, bytes BYTEA);
     CREATE TABLE brought(kind TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (kind, id));
     """
@@ -791,7 +792,7 @@ fn bring_in(actor: Actor, site: str, h: Haul, source: str, make_room: bool, with
     // Pages that trade addresses first leave the ones they are live at.
     for snap in a.live {
         for path in snap.page.all_paths() {
-            let holder = sql"SELECT page_id FROM snapshots WHERE page_id <> ${snap.page.id} AND site = $site AND (slug = $path OR page_id IN (SELECT page_id FROM live_aliases WHERE site = $site AND path = $path))".scalar_opt<str>()?
+            let holder = sql"SELECT page_id FROM snapshots WHERE page_id <> ${snap.page.id} AND page_id IN (SELECT page_id FROM snapshots WHERE site = $site AND slug = $path UNION SELECT page_id FROM live_aliases WHERE site = $site AND path = $path)".scalar_opt<str>()?
             if holder is .Some(id) { let _ = sql"DELETE FROM snapshots WHERE page_id = $id".exec()? }
         }
     }

@@ -206,6 +206,8 @@ Paste `https://<your CMS>/mcp` into an app that supports MCP and sign-in. It ope
 
 `GET /api/export` and `POST /api/import` move structure, content and media, with an administrator's token. An import reports what it would change until you add `apply=true`. **Export and import**, under Connected site, does the same in the browser and shows the commands.
 
+**From BaddieCore**, a whole site comes over with its images, PDFs, addresses and what is live, after a check that lists by page what will not. BaddieCore stays as it is. See [Bring a site over from BaddieCore](docs/from-baddiecore.md).
+
 ## What is not Blood
 
 - **PostgreSQL** stores the data. Blood has a PostgreSQL client but no MySQL one, which BaddieCore uses.

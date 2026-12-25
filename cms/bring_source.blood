@@ -246,7 +246,7 @@ fn start_bringing(actor: Actor, site: str, s: Source) -> () needs { sql.Db, std.
         INSERT INTO bring_over(id, run, site, source, started_by, started_at, step, cookie, content_key)
         VALUES(1, ${random_hex(8)}, $site, ${s.base}, ${actor.id}, ${now()}, 'read', ${s.cookie}, ${s.key})
         ON CONFLICT (id) DO UPDATE SET run = excluded.run, site = excluded.site, source = excluded.source, started_by = excluded.started_by, started_at = excluded.started_at,
-            step = 'read', progress = '', beat_at = 0, tries = 0, cookie = excluded.cookie, content_key = excluded.content_key, make_room = false, haul = '', report = '', error = ''
+            step = 'read', progress = '', beat_at = 0, tries = 0, cookie = excluded.cookie, content_key = excluded.content_key, make_room = false, report = '', error = ''
         WHERE bring_over.step IN ('failed', 'done', 'ready')
         """.exec()?
     if started == 0 { fail .Conflict { message: "Somebody is bringing a site over already" } }
@@ -296,7 +296,7 @@ pub fn bring_step() -> bool needs { Files, sql.Db, http.Client, std.sys.Clock, s
     }
     if why.len() > 0 {
         std.sys.Stdio.eprintln("error: bringing ${b.source} over failed: $why")
-        let _ = sql"UPDATE bring_over SET step = CASE WHEN step = 'apply' AND haul <> '' THEN 'ready' ELSE 'failed' END, error = $why, cookie = '', content_key = '' WHERE run = ${b.run}".exec()?
+        let _ = sql"UPDATE bring_over SET step = CASE WHEN step = 'apply' THEN 'ready' ELSE 'failed' END, error = $why, cookie = '', content_key = '' WHERE run = ${b.run}".exec()?
     }
     true
 }
@@ -313,14 +313,36 @@ priv fn read_step(b: BringTurn) -> () needs { Files, sql.Db, http.Client, std.sy
     read_files(s, b.run, mut h)?
     leave_source(s)
     done = true
-    if sql"UPDATE bring_over SET step = 'check', beat_at = 0, tries = 0, progress = 'Checking', haul = ${std.json.encode<Haul>(h)}, cookie = '', content_key = '' WHERE run = ${b.run}".exec()? == 0 { fail Stopped {} }
+    say(b.run, "Keeping what was read")?
+    keep_haul(std.json.encode<Haul>(h))?
+    if sql"UPDATE bring_over SET step = 'check', beat_at = 0, tries = 0, progress = 'Checking', cookie = '', content_key = '' WHERE run = ${b.run}".exec()? == 0 { fail Stopped {} }
+}
+
+/// Stores what was read, in slices for the reason [[READ_SLICE]] gives: a large site is tens of megabytes.
+priv fn keep_haul(text: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM bring_haul".exec()?
+    let bytes = std.bytes.of_str(text)
+    let slice = READ_SLICE.to_u64()
+    loop (n: u64 = 0) {
+        let from = n * slice
+        if from >= bytes.len() { break }
+        let part = bytes[from..std.num.min(from + slice, bytes.len())].to_vec()
+        let _ = sql"INSERT INTO bring_haul(n, part) VALUES(${n.to_i64()}, $part)".exec()?
+        continue(n + 1)
+    }
+}
+
+priv fn kept_haul() -> str needs { sql.Db } fails { sql.Error, Fault } {
+    let all: Vec<u8> = []
+    for n in 0..sql"SELECT count(*) FROM bring_haul".scalar<i64>()? { all.push_bytes(sql"SELECT part FROM bring_haul WHERE n = $n".scalar<Vec<u8>>()?) }
+    std.text.from_utf8(all) catch { _ => fail Fault.Bad { message: "What was read is damaged" } }
 }
 
 /// Runs the import in one transaction. A check rolls it back and keeps only what it found.
 priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault, Stopped } {
     let apply = b.step == "apply"
     say(b.run, if apply { "Bringing it over" } else { "Checking" })?
-    let text = sql"SELECT haul FROM bring_over WHERE run = ${b.run}".scalar<str>()?
+    let text = kept_haul()?
     // Nobody agreed yet to what the check did not show.
     let shown = std.json.decode<BringReport>(sql"SELECT report FROM bring_over WHERE run = ${b.run}".scalar<str>()?) ?? BringReport {}
     let h = std.json.decode<Haul>(text) catch { bad => fail Fault.Bad { message: "What was read is damaged: ${bad.format()}" } }
@@ -339,7 +361,8 @@ priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.
         }
         if apply && report.blocked.len() == 0 && !report.beyond(shown) {
             let _ = sql"DELETE FROM bring_files".exec()?
-            if sql"UPDATE bring_over SET step = 'done', haul = '', progress = '', report = ${std.json.encode<BringReport>(report)} WHERE run = ${b.run} AND step = 'apply'".exec()? == 0 { fail Stopped {} }
+            let _ = sql"DELETE FROM bring_haul".exec()?
+            if sql"UPDATE bring_over SET step = 'done', progress = '', report = ${std.json.encode<BringReport>(report)} WHERE run = ${b.run} AND step = 'apply'".exec()? == 0 { fail Stopped {} }
         }
         report
     }
@@ -360,5 +383,6 @@ priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.
 priv fn drop_step() -> () needs { Files, sql.Db } fails { sql.Error, Fault } {
     for id in sql.column<str>(sql"SELECT id FROM bring_files f WHERE bytes IS NULL AND NOT EXISTS (SELECT 1 FROM media WHERE id = f.id)")? { Files.forget(id)? }
     let _ = sql"DELETE FROM bring_files".exec()?
+    let _ = sql"DELETE FROM bring_haul".exec()?
     let _ = sql"DELETE FROM bring_over".exec()?
 }

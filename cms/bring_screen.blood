@@ -34,7 +34,9 @@ priv fn bring_progress(ctx: Ctx, b: BringRow) -> kit.html.Html {
     let what = if b.progress.len() == 0 { "Starting" } else { b.progress.clone() }
     let applying = b.step == "apply"
     let stop = kit.html.when(!applying && b.step != "drop", kit.html"<form method=\"post\" action=\"/admin/bring\">${token(ctx)}<input type=\"hidden\" name=\"run\" value=\"${b.run}\"><button name=\"do\" value=\"drop\">Stop</button></form>")
-    let hint = if applying { "Everything goes in at once, or nothing does. Others cannot save while it runs." } else { "You can leave this page and come back." }
+    let hint = if applying { "Everything goes in at once, or nothing does. Others cannot save until it is done, which takes a minute or two for thousands of pages." }
+        else if b.step == "check" { "Nothing changes here, but others cannot save until it is done. That takes a minute or two for thousands of pages." }
+        else { "You can leave this page and come back." }
     kit.html"<section class=\"box\" data-working><h2>${b.source}${target_name(ctx, b.site)}</h2><p role=\"status\">$what…</p><p class=\"hint\">$hint This page follows along.</p>$stop</section>"
 }
 
