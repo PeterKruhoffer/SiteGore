@@ -84,8 +84,12 @@ pub fn Answers.list(mut a: Answers, site: str, q: Query) -> Listing needs { sql.
         let next = match a.pages.remove(site) {
             .Some(k) if k.addresses == a.addresses => {
                 let pages = k.pages
-                for s in live_summaries(site, k.version)? {
-                    if pages.find_index({ p => p.page.id == s.page.id }) is .Some(i) { pages[i] = s.clone() } else { pages.push(s.clone()) }
+                let changed = live_summaries(site, k.version)?
+                let places = Map.new<str, u64>()
+                for i in 0..changed.len() { places.insert(changed[i].page.id.clone(), i) }
+                // A page that came or went would have changed an address.
+                if changed.len() > 0 {
+                    for i in 0..pages.len() { if places.get_cloned(pages[i].page.id) is .Some(n) { pages[i] = changed[n].clone() } }
                 }
                 pages
             },

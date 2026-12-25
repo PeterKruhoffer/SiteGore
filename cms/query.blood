@@ -232,9 +232,32 @@ fn Query.pick(q: Query, fields: std.json.Value) -> std.json.Value {
 /// [[query_pages]].
 pub fn live_summaries(site: str, since: i64 = -1) -> Vec<Snapshot> needs { sql.Db } fails { sql.Error, Fault } {
     let out: Vec<Snapshot> = []
-    for row in sql"SELECT summary AS doc FROM snapshots WHERE site = $site AND changed > $since".query_as<DocRow>()? { out.push(from_doc<Snapshot>(row.doc)?) }
-    follow_live(mut out)?
+    let ids = sql.column<str>(sql"SELECT page_id FROM snapshots WHERE site = $site AND changed > $since")?
+    // A part at a time: memory that all of them took at once would stay with the server.
+    let start: u64 = 0
+    while start < ids.len() {
+        let end = std.num.min(start + 500, ids.len())
+        let part: Vec<Snapshot> = []
+        for row in sql"SELECT summary AS doc FROM snapshots WHERE page_id IN ${sql.list(ids.slice(start, end))}".query_as<DocRow>()? {
+            part.push(from_doc<Snapshot>(row.doc)?)
+        }
+        follow_live(mut part)?
+        for s in part {
+            // Servers keep these for every page of a site, and most of each was a copy of its template.
+            let slim = s.clone()
+            slim.template = Template { id: "", name: "", fields: naming_fields(s.template.fields) }
+            slim.page.seo = Seo {}
+            out.push(slim)
+        }
+        start = end
+    }
     out
+}
+
+/// Those of `fields` that can name other content, with only what [[collect_refs]] reads of them.
+priv fn naming_fields(fields: Vec<Field>) -> Vec<Field> {
+    [Field { name: f.name.clone(), label: "", kind: f.kind, fields: naming_fields(f.fields), richtext: f.richtext.clone() } for f in fields
+        if !(f.kind is .Text | .Textarea | .Boolean | .Number | .Date | .Select)]
 }
 
 pub fn query_pages(site: str, q: Query, snaps: Vec<Snapshot>) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
