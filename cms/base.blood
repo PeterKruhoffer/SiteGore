@@ -8,6 +8,10 @@ namespace sitegore
 /// that vanishes while it holds the lock loses it after 5 minutes.
 pub fn lock() -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql"SELECT set_config('lock_timeout', '15s', true) || set_config('idle_in_transaction_session_timeout', '5min', true)".scalar<str>()?
+    // The row alone goes to whichever waiter wakes first, so some waited for many others. This lets them
+    // in as they came. The row still holds off a version from before this, which only knows the row.
+    // 727274 is for starting up, and 727275 for bringing a site over, which takes minutes.
+    let _ = sql"SELECT 1::bigint FROM pg_advisory_xact_lock(727276)".scalar<i64>()?
     let _ = sql"UPDATE cms_lock SET id = 1".exec()?
 }
 
