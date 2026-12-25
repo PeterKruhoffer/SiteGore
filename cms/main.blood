@@ -106,6 +106,26 @@ priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
     sql.pg.Pool.open(config)?
 }
 
+/// Why the database cannot be used, in words, or "" when it can. The pool tells only that it cannot,
+/// so this connects once by itself.
+priv fn database_problem(url: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let plain = url.contains("sslmode=disable")
+    let hint = if plain { "" } else { ". Add ?sslmode=disable to DATABASE_URL when the server has no certificate from a public authority" }
+    try {
+        let conn = pg.connect(pg.Config.from_url(url)?)?
+        conn.close()
+        ""
+    } catch {
+        pg.Error.Config(message) => "DATABASE_URL is wrong: $message",
+        pg.Error.Server(e) => if e.is_invalid_password() {
+            "PostgreSQL refuses the user name or password in DATABASE_URL. With Docker Compose, POSTGRES_PASSWORD counts only when the database is new"
+        } else { "PostgreSQL refuses the connection: ${e.message}" },
+        pg.Error.Auth(message) => "Cannot sign in to PostgreSQL: $message",
+        pg.Error.Tls(message) => "Cannot make a secure connection to PostgreSQL: $message$hint",
+        _ => "PostgreSQL does not answer at the address in DATABASE_URL. Check that it runs and that this machine reaches it",
+    }
+}
+
 /// Tables, starter content, the first administrator and the settings given by the environment.
 /// Returns why the CMS cannot start, or "".
 fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -117,7 +137,11 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
     migrate()?
     bring_up_to_date()?
     if config.demo { install_demo()? }
-    if !ensure_admin(config.admin_password)? { return "Set SITEGORE_ADMIN_PASSWORD to create the first administrator, called admin" }
+    let has_admin = ensure_admin(config.admin_password) catch {
+        Fault.Bad { message } => return "SITEGORE_ADMIN_PASSWORD does not work. $message",
+        e => fail e,
+    }
+    if !has_admin { return "Set SITEGORE_ADMIN_PASSWORD to create the first administrator, called admin" }
     if config.api_key.len() > 0 {
         if config.api_key.len() < 24 { return "SITEGORE_API_KEY needs at least 24 characters" }
         store_key("environment", "SITEGORE_API_KEY", config.api_key, "environment")?
@@ -126,7 +150,7 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
     if config.structure_key.len() > 0 && config.structure_key.len() < 24 { return "SITEGORE_STRUCTURE_KEY needs at least 24 characters" }
     if config.structure_key.len() > 0 && config.structure_key == config.api_key { return "SITEGORE_STRUCTURE_KEY must not be the same key as SITEGORE_API_KEY" }
     environment_key("environment-structure", "SITEGORE_STRUCTURE_KEY", config.structure_key, "structure")?
-    if config.preview_url.len() > 0 { set_preview_url("", config.preview_url)? }
+    preview_url_from_environment(config.preview_url)?
     let mail_problem = configure_mail(mail_server(config)?, config.public_url)?
     if mail_problem.len() > 0 { return mail_problem }
     configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?
@@ -410,11 +434,12 @@ pub fn main() -> u8 {
                 }
             }
         } catch {
-            sql.Error.Connection => "Cannot connect to PostgreSQL. Check DATABASE_URL, and add ?sslmode=disable when the server has no trusted certificate",
-            pg.Error.Config(message) => "DATABASE_URL is wrong: $message",
             Fault.Bad { message } => message,
             std.sys.IoError { path, kind } => "Cannot use $path: $kind",
-            _ => "The database refused the CMS's tables",
+            _ => {
+                let problem = database_problem(config.database_url)
+                if problem.len() > 0 { problem } else { "The database refused the CMS's tables" }
+            },
         }
         if why.len() > 0 {
             std.sys.Stdio.eprintln("SiteGore cannot start. $why")
@@ -474,10 +499,11 @@ priv fn reset_admin_command(database_url: str, username: str) -> u8 needs { std.
         }
         ""
     } catch {
-        sql.Error.Connection => "Cannot connect to PostgreSQL. Check DATABASE_URL",
-        pg.Error.Config(message) => "DATABASE_URL is wrong: $message",
         Fault.Bad { message } => message,
-        _ => "The database refused the change",
+        _ => {
+            let problem = database_problem(database_url)
+            if problem.len() > 0 { problem } else { "The database refused the change" }
+        },
     }
     if why.len() > 0 {
         std.sys.Stdio.eprintln("Nothing changed. $why")
