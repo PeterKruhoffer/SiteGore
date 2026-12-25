@@ -20,37 +20,46 @@ pub struct Answer { body: Vec<u8>, etag: str }
 /// A key found valid: when, on the monotonic clock, and the site it reads.
 struct KeySeen { at: u64, site: str }
 
+/// [[live_summaries]] of a site as they were at `version`, when addresses had last changed at `addresses`.
+struct KeptPages { pages: Vec<Snapshot>, version: i64, addresses: i64 }
+
+@derive(sql.Row)
+struct VersionRow { version: i64, addresses: i64 }
+
 pub struct Answers {
     priv kept: cache.Cache<str, Answer>,
     /// Hashes of keys found valid.
     priv keys: Map<str, KeySeen>,
-    /// [[live_summaries]] by site, from the first listing after a change on.
-    priv pages: Map<str, Vec<Snapshot>>,
+    /// By site, from its first listing on.
+    priv pages: Map<str, KeptPages>,
     priv version: i64,
+    priv addresses: i64,
     /// When the last look at the version began.
     priv looked_at: Option<u64>,
 }
 
 pub fn no_answers() -> std.sync.Mutex<Answers> fails { cache.Error } {
     let kept = cache.Cache.new<str, Answer>(cache.Config { max_weight: ANSWER_BYTES })?
-    std.sync.Mutex.new<Answers>(Answers { kept, keys: Map.new(), pages: Map.new(), version: -1, looked_at: .None })
+    std.sync.Mutex.new<Answers>(Answers { kept, keys: Map.new(), pages: Map.new(), version: -1, addresses: -1, looked_at: .None })
 }
 
 /// Goes up with every change to what visitors get. Inside a transaction it counts that one's changes,
 /// so someone who saw it before and after making a change knows whether to [[settle]].
 pub fn live_version() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT version FROM live_version".scalar<i64>()? }
 
-/// Forgets everything if something live changed. Returns the version that answers now count for.
+/// Forgets every answer if something live changed. Returns the version that answers now count for.
 pub fn Answers.refresh(mut a: Answers) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let t = std.sys.Clock.now()
     if a.looked_at is .Some(at) { if t - at < SETTLE.ns.to_u64() { return a.version } }
-    let version = live_version()?
+    let VersionRow { version, addresses } = sql"SELECT version, addresses FROM live_version".query_one<VersionRow>()?
     a.looked_at = .Some(t)
     if version != a.version {
         a.kept.clear()
         a.keys.clear()
-        a.pages.clear()
+        // Only a database put back from a backup counts backwards.
+        if version < a.version { a.pages.clear() }
         a.version = version
+        a.addresses = addresses
     }
     version
 }
@@ -66,11 +75,26 @@ pub fn Answers.note_key(mut a: Answers, version: i64, hash: str, site: str) need
 }
 
 /// A listing of live pages of `site`. Reading and decoding all of them costs far more than one listing does, so
-/// they stay in memory too.
+/// they stay in memory too, and after a change only the changed ones are read again. An address that
+/// changed can change the links in any page, so then all are.
 pub fn Answers.list(mut a: Answers, site: str, q: Query) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
-    if !a.pages.contains(site) { a.pages.insert(site.clone(), live_summaries(site)?) }
-    let .Some(pages) = a.pages.get_view(site) else { fail .Missing }
-    query_pages(site, q, pages)?
+    let current = match a.pages.get_view(site) { .Some(k) => k.version == a.version, .None => false }
+    if !current {
+        // Taken out, so that a failure on the way leaves nothing half changed behind.
+        let next = match a.pages.remove(site) {
+            .Some(k) if k.addresses == a.addresses => {
+                let pages = k.pages
+                for s in live_summaries(site, k.version)? {
+                    if pages.find_index({ p => p.page.id == s.page.id }) is .Some(i) { pages[i] = s.clone() } else { pages.push(s.clone()) }
+                }
+                pages
+            },
+            _ => live_summaries(site)?,
+        }
+        a.pages.insert(site.clone(), KeptPages { pages: next, version: a.version, addresses: a.addresses })
+    }
+    let .Some(kept) = a.pages.get_view(site) else { fail .Missing }
+    query_pages(site, q, kept.pages)?
 }
 
 pub fn Answers.find(mut a: Answers, target: str) -> Option<Answer> { a.kept.get(target) }

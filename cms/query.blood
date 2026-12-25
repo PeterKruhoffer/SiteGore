@@ -228,10 +228,11 @@ fn Query.pick(q: Query, fields: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
-/// Every live page of `site` without its components, for [[query_pages]].
-pub fn live_summaries(site: str) -> Vec<Snapshot> needs { sql.Db } fails { sql.Error, Fault } {
+/// The live pages of `site` that changed after version `since`, or all, without their components, for
+/// [[query_pages]].
+pub fn live_summaries(site: str, since: i64 = -1) -> Vec<Snapshot> needs { sql.Db } fails { sql.Error, Fault } {
     let out: Vec<Snapshot> = []
-    for row in sql"SELECT summary AS doc FROM snapshots WHERE site = $site".query_as<DocRow>()? { out.push(from_doc<Snapshot>(row.doc)?) }
+    for row in sql"SELECT summary AS doc FROM snapshots WHERE site = $site AND changed > $since".query_as<DocRow>()? { out.push(from_doc<Snapshot>(row.doc)?) }
     follow_live(mut out)?
     out
 }

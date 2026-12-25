@@ -87,3 +87,73 @@ test "a shared item shows its new text on pages that were already in memory, and
         }
     }
 }
+
+/// What a server that has the listing in memory says, checked against reading every page.
+fn listing_in(kept: std.sync.Mutex<Answers>, site: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    settle()
+    let q = Query.parse("under=/&sort=slug", true)?
+    let _ = kept.with({ mut a => a.refresh()? })
+    let warm = std.json.encode<Listing>(kept.with({ mut a => a.list(site, q)? }))
+    if warm != std.json.encode<Listing>(query_pages(site, q, live_summaries(site)?)?) { fail .Bad { message: "The listing in memory is old: $warm" } }
+    warm
+}
+
+test "a listing in memory has every edit, and links to pages that moved, came or went" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            let blog = two_sites()?
+            save_template(boss(), Template { id: "landing", name: "Landing", fields: [Field { name: "url", label: "Link", kind: .Url }] })?
+            let target = page_at("Target", "/target")?
+            publish_now(target)?
+            let landing = create_page(boss(), "", "Landing", "/landing", "landing")?
+            landing.fields = values([("url", "/target")])
+            let landing = save_page(boss(), move landing)?
+            publish_now(landing)?
+            let kept = no_answers()?
+            defer { let _ = std.sync.Mutex.into_inner<Answers>(move kept) }
+            assert listing_in(kept, "")?.contains("\"url\":\"/target\"")
+            assert listing_in(kept, blog)?.contains("Blog about")
+
+            let edited = load_page(boss(), target.id)?
+            edited.title = "Edited"
+            let _ = save_page(boss(), move edited)?
+            publish_now(target)?
+            assert listing_in(kept, "")?.contains("Edited")
+            assert !listing_in(kept, blog)?.contains("Edited")
+
+            move_to(target.id, "/moved")?
+            publish_now(target)?
+            assert listing_in(kept, "")?.contains("\"url\":\"/moved\"")
+
+            // Another page takes the old address, then an alias, and the first one goes offline.
+            let heir = page_at("Heir", "/target")?
+            publish_now(heir)?
+            let _ = listing_in(kept, "")?
+            let named = load_page(boss(), heir.id)?
+            named.aliases = ["/also"]
+            let _ = save_page(boss(), move named)?
+            publish_now(heir)?
+            let _ = listing_in(kept, "")?
+            unpublish_page(boss(), target.id, "")?
+            assert !listing_in(kept, "")?.contains("Edited")
+            assert alias_target("", "/also")? == .Some("/target")
+
+            // Publishing again with the same alias keeps it, and leaving it out lets it go.
+            let again = load_page(boss(), heir.id)?
+            again.title = "Heir again"
+            let _ = save_page(boss(), move again)?
+            publish_now(heir)?
+            assert listing_in(kept, "")?.contains("Heir again") && alias_target("", "/also")? == .Some("/target")
+            let bare = load_page(boss(), heir.id)?
+            bare.aliases = []
+            let _ = save_page(boss(), move bare)?
+            publish_now(heir)?
+            assert alias_target("", "/also")? is .None
+            assert !listing_in(kept, blog)?.contains("Heir")
+        }
+    }
+}

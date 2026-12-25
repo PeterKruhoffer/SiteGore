@@ -97,10 +97,13 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
             published_by = excluded.published_by, unpublish_at = excluded.unpublish_at, unpublish_by = excluded.unpublish_by,
             search_text = excluded.search_text, template_id = excluded.template_id
         """.exec()?
-    let _ = sql"DELETE FROM live_aliases WHERE page_id = $id".exec()?
-    for alias in snap.page.aliases {
-        let _ = sql"INSERT INTO live_aliases(site, path, page_id) VALUES(${snap.page.site}, $alias, $id)".exec()?
-    }
+    // Aliases that stay are left alone, because a changed address makes every listing be read again.
+    let aliases = std.json.encode<Vec<str>>(snap.page.aliases)
+    let _ = sql"DELETE FROM live_aliases WHERE page_id = $id AND path NOT IN (SELECT jsonb_array_elements_text($aliases::jsonb))".exec()?
+    let _ = sql"""
+        INSERT INTO live_aliases(site, path, page_id) SELECT ${snap.page.site}, path, $id FROM jsonb_array_elements_text($aliases::jsonb) AS a(path)
+        WHERE NOT EXISTS (SELECT 1 FROM live_aliases l WHERE l.page_id = $id AND l.path = a.path)
+        """.exec()?
     let _ = sql"DELETE FROM schedules WHERE page_id = $id".exec()?
     set_published(id, .Some(revision))?
     // Publishing without the queue answers a submission of what is now live.
