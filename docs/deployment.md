@@ -33,7 +33,7 @@ For an Internet-facing machine, put a TLS reverse proxy in front of ports 3000 a
 
 **Back up the database before you add a second site.** Versions of SiteGore from before [several sites](../README.md#several-sites) can start on a database that has them, but do not know about sites: they mix the sites' content, and any API key reads all of it. So once there is a second site, do not run an older version on that database.
 
-To go back, stop the CMS, restore the backup from before the second site into an empty database, and start the older version on that. Everything done since the backup is missing there, so keep the newer database too. With files outside PostgreSQL, back up the [media store](#media-storage) at the same time.
+To go back, stop the CMS, restore the backup from before the second site into an empty database, and start the older version on that. A version from before several sites can publish only on a backup from before [that upgrade](#upgrades). Everything done since the backup is missing there, so keep the newer database too. With files outside PostgreSQL, back up the [media store](#media-storage) at the same time.
 
 ### What the image is
 
@@ -49,7 +49,9 @@ docker build --build-arg BLOOD_CPU=x86-64-v3 .
 
 ### Upgrades
 
-The new version upgrades the database when it starts, in transactions, so an upgrade that is cut off changes nothing and runs again at the next start. A host that starts the new version before it stops the old one, as Railway does, has the old one answer visitors meanwhile. When the upgrade brings several sites (database version 18), publishing from the old version fails with an error until the new one has taken over. Nothing is lost: drafts still save, and a page scheduled for those seconds goes live from the new version. The same holds when the new version does not start and the old one stays.
+The new version upgrades the database when it starts, in transactions, so an upgrade that is cut off changes nothing and runs again at the next start. A host that starts the new version before it stops the old one, as Railway does, has the old one answer visitors meanwhile.
+
+When the upgrade brings several sites (database version 18), the old version still reads, edits and saves drafts on the upgraded database, but it cannot publish, take a page offline or run a schedule. Each fails and changes nothing, and what was due happens as soon as the new version runs. So **back up the database before this upgrade**: when the new version does not start and you have to stay on the old one, restore that backup to publish again.
 
 ### Workers
 
