@@ -312,7 +312,7 @@ You can also define component types in code and keep all structure in Git, so th
 
 ## 6. Images
 
-Editors upload images under **Media** or straight from a field, then crop them and choose the point that must stay visible. The kit's `Image` applies that. Give it `sizes`, as above, and browsers load a smaller version when that is enough.
+Editors upload images under **Media** or straight from a field, then crop them and choose the point that must stay visible. The kit's `Image` applies that, and takes its alternative text from the description of the file under **Media**. Give it `sizes`, as above, and browsers load a smaller version when that is enough.
 
 A cropped image arrives as a `div` with `data-sg-crop` instead of an `img`, so style the two alike:
 
@@ -322,7 +322,7 @@ A cropped image arrives as a `div` with `data-sg-crop` instead of an `img`, so s
 
 ## 7. More than one language
 
-Under **Connected site → Languages**, write one language per line with the main one first, such as `en English` and `da Dansk`. Open a page and choose **Translate** to make its Danish version, which gets its own address and is published by itself.
+Under **Connected site → Languages**, write one language per line with the main one first, such as `en English` and `da Dansk`. Open a page and choose **+ Dansk** above its form to make its Danish version, which gets its own address and is published by itself.
 
 A page then comes with its `language` and with its other live versions in `translations`. The code above already sets `lang`. For a language switcher, add this to `Page.tsx` or `Page.astro`:
 

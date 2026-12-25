@@ -41,5 +41,5 @@ If your site has several, the languages are above the form. Choose **+ Dansk**, 
 ## When something went wrong
 
 - **History** on a page has every version that was published. Compare one with the draft, or restore it into the draft.
-- An administrator can bring back a deleted page or deleted shared content for 30 days, from the trash. Before a page is deleted, SiteGore lists what links to it.
+- An administrator can bring back a deleted page or deleted shared content for 30 days, under **Pages → Deleted**. It comes back as a draft, without its history. Before a page is deleted, SiteGore lists what links to it.
 - If a colleague has saved the same page meanwhile, SiteGore refuses your save instead of overwriting theirs, and keeps what you typed on the screen.

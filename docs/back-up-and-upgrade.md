@@ -48,7 +48,7 @@ docker compose up --build -d
 docker compose logs -f cms
 ```
 
-Building takes a few minutes, and the old version keeps running meanwhile. Then SiteGore is away for a few seconds. The new version changes the database when it starts. Each change happens completely or not at all, so an upgrade that is cut off goes on at the next start. `SiteGore worker 0 listens on port 3000` in the log means that it is done.
+Building takes a few minutes, and the old version keeps running meanwhile. Then SiteGore is away for a few seconds. The new version changes the database when it starts. Each change happens completely or not at all, so an upgrade that is cut off goes on at the next start. `SiteGore worker 0 listens on port 3000` in the log means that it is done, and `Ctrl+C` leaves the log.
 
 If your website uses the JavaScript kit, [install the new one](connect-a-website.md#1-install-the-kit) as well.
 
