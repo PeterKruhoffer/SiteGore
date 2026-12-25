@@ -164,3 +164,65 @@ test "a folder takes files over from PostgreSQL, keeps new ones and loses delete
         }
     }
 }
+
+test "a file deleted or moved to the store while it is read is not an error" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let s = fresh_schema()?
+            defer drop_schema(s)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec()
+                while bytes.len() < 3 * READ_SLICE.to_u64() { bytes.push(7) }
+                let m = add_media(boss(), "", "big.png", bytes)?
+                let _ = sql"INSERT INTO media_sizes(media_id, width, content_type, size, bytes) VALUES(${m.id}, 320, 'image/webp', ${bytes.len().to_i64()}, $bytes)".exec()?
+                // Each table shows its row for the first two queries only: the size and one slice.
+                let _ = sql"ALTER TABLE media_bytes RENAME TO kept_media_bytes".exec()?
+                let _ = sql"CREATE SEQUENCE reads_media_bytes".exec()?
+                let _ = sql"CREATE VIEW media_bytes AS SELECT * FROM kept_media_bytes WHERE nextval('reads_media_bytes') <= 2".exec()?
+                let _ = sql"ALTER TABLE media_sizes RENAME TO kept_media_sizes".exec()?
+                let _ = sql"CREATE SEQUENCE reads_media_sizes".exec()?
+                let _ = sql"CREATE VIEW media_sizes AS SELECT * FROM kept_media_sizes WHERE nextval('reads_media_sizes') <= 2".exec()?
+                assert load_size(m.id, 320)? is .None
+                assert serve_media(m.id)?.status == 404
+                let _ = sql"ALTER SEQUENCE reads_media_bytes RESTART".exec()?
+                provide { http.Client.Stub(http.ClientStubConfig.empty()), FilesInStore(.S3 { bucket: Bucket.from_settings("s3://media", "https://files.example", "", "key", "secret", false)? }) } {
+                    http.ClientStubCtrl.on_get("/media/${m.id}", 200, "moved")
+                    assert load_file(m.id)? == .Some(b"moved".to_vec())
+                }
+            }
+        }
+    }
+}
+
+test "a file deleted while it moves to the store does not stay there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sitegore-media")?
+        defer dir.close() ?? ()
+        let store = Store.Folder { path: "${dir.path()}/media" }
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let s = fresh_schema()?
+            defer drop_schema(s)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                assert check_store(store) == ""
+                let _ = add_media(boss(), "", "a.png", b"\x89PNG\r\n\x1a\na")?
+                // Someone deletes the file after it was copied and before its row goes.
+                let _ = sql"""
+                    CREATE FUNCTION deleted_first() RETURNS trigger LANGUAGE plpgsql AS
+                    'BEGIN DELETE FROM media WHERE id = OLD.media_id; RETURN NULL; END'
+                    """.exec()?
+                let _ = sql"CREATE TRIGGER deleted_first BEFORE DELETE ON media_bytes FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION deleted_first()".exec()?
+                let _ = move_to_store(store, 20)?
+                assert sql"SELECT count(*) FROM media".scalar<i64>()? == 0
+                assert std.sys.Fs.list("${dir.path()}/media")?.len() == 0
+            }
+        }
+    }
+}

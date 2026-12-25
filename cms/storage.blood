@@ -91,27 +91,26 @@ pub fn load_file(id: str) -> Option<Vec<u8>> needs { sql.Db, Files } fails { sql
 /// The bytes of a picture's smaller version, from `media_sizes` or the store.
 fn load_size(id: str, width: i64) -> Option<Vec<u8>> needs { sql.Db, Files } fails { sql.Error, Fault } {
     let .Some(size) = sql"SELECT length(bytes)::bigint FROM media_sizes WHERE media_id = $id AND width = $width AND bytes IS NOT NULL".scalar_opt<i64>()? else { return Files.read(size_name(id, width))? }
-    let bytes = read_slices<sql.Error>(size) { from => sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_sizes WHERE media_id = $id AND width = $width".scalar<Vec<u8>>()? }?
-    .Some(bytes)
+    read_slices<sql.Error>(size) { from => sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_sizes WHERE media_id = $id AND width = $width".scalar_opt<Vec<u8>>()? }?
 }
 
 /// A file's bytes from `media_bytes`.
 priv fn read_db_bytes(id: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
     let .Some(size) = sql"SELECT length(bytes)::bigint FROM media_bytes WHERE media_id = $id".scalar_opt<i64>()? else { return .None }
-    let bytes = read_slices<sql.Error>(size) { from => sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar<Vec<u8>>()? }?
-    .Some(bytes)
+    read_slices<sql.Error>(size) { from => sql"SELECT substring(bytes FROM $from::int FOR $READ_SLICE::int) FROM media_bytes WHERE media_id = $id".scalar_opt<Vec<u8>>()? }?
 }
 
 /// `size` bytes, read in slices for the reason [[READ_SLICE]] gives. `slice` reads the one that starts
-/// at its number, counted from 1.
-priv fn read_slices<E>(size: i64, slice: |i64| -> Vec<u8> fails E) -> Vec<u8> fails E {
+/// at its number, counted from 1. `None` when one is gone: the file was deleted or moved meanwhile.
+priv fn read_slices<E>(size: i64, slice: |i64| -> Option<Vec<u8>> fails E) -> Option<Vec<u8>> fails E {
     let out = std.bytes.Bytes.with_capacity(size.to_u64())
     loop (from: i64 = 1) {
         if from > size { break }
-        out.push_bytes(slice(from)?)
+        let .Some(part) = slice(from)? else { return .None }
+        out.push_bytes(part)
         continue(from + READ_SLICE)
     }
-    std.bytes.Bytes.into_vec(move out)
+    .Some(std.bytes.Bytes.into_vec(move out))
 }
 
 /// Moves up to `n` files that are still in `media_bytes` into the store, and returns how many
@@ -121,13 +120,16 @@ pub fn move_to_store(store: Store, n: u64) -> u64 needs { sql.Db, http.Client, s
     let moved: u64 = 0
     for id in sql.column<str>(sql"SELECT b.media_id FROM media_bytes b ORDER BY b.media_id LIMIT ${n.to_i64()}")? {
         let .Some(bytes) = read_db_bytes(id)? else { continue }
-        let kind = sql"SELECT content_type FROM media WHERE id = $id".scalar<str>()?
+        let .Some(kind) = sql"SELECT content_type FROM media WHERE id = $id".scalar_opt<str>()? else { continue }
         store_put(store, id, kind, bytes)?
         let back = store_get(store, id)? ?? []
         if std.crypto.sha256(back) != std.crypto.sha256(bytes) {
             fail .Unavailable { message: "The media ${store.name()} did not give back file $id as stored; it stays in PostgreSQL" }
         }
-        let _ = sql"DELETE FROM media_bytes WHERE media_id = $id".exec()?
+        if sql"DELETE FROM media_bytes WHERE media_id = $id".exec()? == 0 && sql"SELECT 1 FROM media WHERE id = $id".scalar_opt<i64>()? is .None {
+            // Deleted while it was copied, so nothing else deletes the copy.
+            store_delete(store, id)?
+        }
         moved += 1
     }
     moved
