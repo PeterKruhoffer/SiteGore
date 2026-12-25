@@ -323,3 +323,22 @@ test "the version before sites still finds the main site's pages while a deploy 
         }
     }
 }
+
+test "a preview page chosen in the admin outlives a restart, until the environment names another" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            preview_url_from_environment("http://localhost:3001/preview")?
+            set_preview_url("", "http://localhost:4000/preview")?
+            preview_url_from_environment("http://localhost:3001/preview")?
+            assert preview_url("")? == "http://localhost:4000/preview"
+            preview_url_from_environment("")?
+            assert preview_url("")? == "http://localhost:4000/preview"
+            preview_url_from_environment("https://www.example.com/preview")?
+            assert preview_url("")? == "https://www.example.com/preview"
+        }
+    }
+}

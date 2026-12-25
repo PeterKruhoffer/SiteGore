@@ -122,6 +122,14 @@ pub fn set_preview_url(site: str, url: str) -> () needs { sql.Db } fails { sql.E
     let _ = sql"UPDATE sites SET preview_url = $url WHERE id = $site".exec()?
 }
 
+/// Takes the first site's preview page from the environment when that changed since the last start, so
+/// that one an administrator chose in the admin meanwhile stays.
+fn preview_url_from_environment(url: str) -> () needs { sql.Db } fails { sql.Error } {
+    if url.len() == 0 || setting("environment_preview_url")? == url { return }
+    set_preview_url("", url)?
+    set_setting("environment_preview_url", url)?
+}
+
 /// The name of a site for people, or "" while there is only one, which needs none.
 pub fn site_label(id: str) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT name FROM sites WHERE id = $id AND (SELECT count(*) FROM sites) > 1".scalar_opt<str>()? ?? ""
