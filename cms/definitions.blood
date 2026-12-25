@@ -14,9 +14,16 @@ struct IdPair { id: str, value: str }
 @derive(sql.Row)
 struct KindRow { kind: str, id: str, value: str }
 
+/// The definitions and everything on every site, for work on the definitions, which all sites share.
+pub fn known() -> Known needs { sql.Db } fails { sql.Error, Fault } { read_known("", true)? }
+
+/// The definitions and what content on `site` may use: its own pages, shared content and files, and
+/// the shared content and files that are for every site.
+pub fn known_on(site: str) -> Known needs { sql.Db } fails { sql.Error, Fault } { read_known(site, false)? }
+
 /// Every save and most screens need this, so it takes two queries, however many kinds there are.
-pub fn known() -> Known needs { sql.Db } fails { sql.Error, Fault } {
-    let k = Known { component_types: [], templates: [], item_types: [] }
+priv fn read_known(site: str, everything: bool) -> Known needs { sql.Db } fails { sql.Error, Fault } {
+    let k = Known { site: site.clone(), component_types: [], templates: [], item_types: [] }
     for row in sql"SELECT kind, id, doc AS value FROM definitions ORDER BY id".query_as<KindRow>()? {
         if row.kind == COMPONENT_TYPE { k.component_types.push(from_doc<ComponentType>(row.value)?) }
         if row.kind == TEMPLATE { k.templates.push(from_doc<Template>(row.value)?) }
@@ -26,12 +33,16 @@ pub fn known() -> Known needs { sql.Db } fails { sql.Error, Fault } {
     k.templates.sort_by { a, b => a.name.cmp(b.name) }
     k.item_types.sort_by { a, b => a.name.cmp(b.name) }
     for row in sql"""
-        SELECT 'page' AS kind, id, '' AS value FROM pages UNION ALL SELECT 'item', id, type_id FROM items
-        UNION ALL SELECT 'media', id, content_type FROM media
+        SELECT 'page' AS kind, id, '' AS value FROM pages WHERE $everything OR site = $site
+        UNION ALL SELECT CASE WHEN all_sites THEN 'item' ELSE 'private' END, id, type_id FROM items WHERE $everything OR all_sites OR site = $site
+        UNION ALL SELECT 'media', id, content_type FROM media WHERE $everything OR all_sites OR site = $site
+        UNION ALL SELECT 'several', '', '' FROM sites WHERE id <> '' AND NOT $everything
         """.query_as<KindRow>()?
     {
+        if row.kind == "several" { k.several = true }
         if row.kind == "page" { let _ = k.pages.insert(row.id.clone()) }
-        if row.kind == "item" { k.items.insert(row.id.clone(), row.value.clone()) }
+        if row.kind == "private" { let _ = k.private.insert(row.id.clone()) }
+        if row.kind == "item" || row.kind == "private" { k.items.insert(row.id.clone(), row.value.clone()) }
         if row.kind == "media" { k.media.insert(row.id.clone(), row.value.clone()) }
     }
     k
@@ -118,21 +129,31 @@ fn recheck_drafts(before: Known) -> () needs { sql.Db } fails { sql.Error, Fault
             fail .Conflict { message: "This would break what the template ${t.name} starts new pages with: $why" }
         }
     }
-    for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
-        let page = from_doc<Page>(row.doc)?
-        for p in check_page(page, k) {
-            if !p.missing && !check_page(page, before).contains(p) { fail .Conflict { message: "This would break the page ${page.slug}: ${p.message}" } }
+    for site in sites()? {
+        let here = known_on(site.id)?
+        let was = Known { component_types: before.component_types.clone(), templates: before.templates.clone(), item_types: before.item_types.clone(), ..here.clone() }
+        for row in sql"SELECT doc FROM pages WHERE site = ${site.id} ORDER BY slug".query_as<DocRow>()? {
+            let page = from_doc<Page>(row.doc)?
+            for p in check_page(page, here) {
+                if !p.missing && !check_page(page, was).contains(p) { fail .Conflict { message: "This would break the page ${path_name(page.site, page.slug)?}: ${p.message}" } }
+            }
+        }
+        for row in sql"SELECT doc FROM items WHERE site = ${site.id} ORDER BY name".query_as<DocRow>()? {
+            let item = from_doc<Item>(row.doc)?
+            let .Some(def) = here.item_type(item.type_id) else { continue }
+            for p in check_item(item, def, here) {
+                if p.missing { continue }
+                if was.item_type(item.type_id) is .Some(old) { if check_item(item, old, was).contains(p) { continue } }
+                fail .Conflict { message: "This would break ${item.name}: ${p.message}" }
+            }
         }
     }
-    for row in sql"SELECT doc FROM items ORDER BY name".query_as<DocRow>()? {
-        let item = from_doc<Item>(row.doc)?
-        let .Some(def) = k.item_type(item.type_id) else { continue }
-        for p in check_item(item, def, k) {
-            if p.missing { continue }
-            if before.item_type(item.type_id) is .Some(old) { if check_item(item, old, before).contains(p) { continue } }
-            fail .Conflict { message: "This would break ${item.name}: ${p.message}" }
-        }
-    }
+}
+
+/// A page's path, with the name of its site when there are several.
+fn path_name(site: str, slug: str) -> str needs { sql.Db } fails { sql.Error } {
+    let name = site_label(site)?
+    if name.len() == 0 { slug.clone() } else { "$slug on $name" }
 }
 
 priv fn delete_definition(kind: str, id: str, users: Vec<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
@@ -153,14 +174,18 @@ pub fn delete_component_type(actor: Actor, id: str, going: Vec<str> = []) -> () 
     }
     for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
         let page = from_doc<Page>(row.doc)?
-        if page.components.any({ c => c.type_id == id }) { users.push("the page ${page.slug}") }
+        if page.components.any({ c => c.type_id == id }) { users.push("the page ${path_name(page.site, page.slug)?}") }
     }
     delete_definition(COMPONENT_TYPE, id, users)?
 }
 
 pub fn delete_template(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
-    let users = sql.column<str>(sql"SELECT 'the page ' || slug FROM pages WHERE template_id = $id ORDER BY slug")?
+    let users: Vec<str> = []
+    for row in sql"SELECT doc FROM pages WHERE template_id = $id ORDER BY slug".query_as<DocRow>()? {
+        let page = from_doc<Page>(row.doc)?
+        users.push("the page ${path_name(page.site, page.slug)?}")
+    }
     delete_definition(TEMPLATE, id, users)?
 }
 

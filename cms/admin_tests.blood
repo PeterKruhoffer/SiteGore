@@ -202,8 +202,8 @@ test "a long page list folds, opens around a page and finds words in any order" 
             defer drop_schema(schema)
             seed_members()?
             let v = visit("admin")?
-            let _ = create_page(boss(), "News", "/news", "standard")?
-            let last = create_page(boss(), "Øl på havnen", "/news/zz", "standard")?
+            let _ = create_page(boss(), "", "News", "/news", "standard")?
+            let last = create_page(boss(), "", "Øl på havnen", "/news/zz", "standard")?
             assert get(v, "/admin").body_text()?.contains("/news/zz")
             // Enough of them that the last one is not among the first that an open section shows.
             let _ = sql"""
@@ -236,7 +236,7 @@ test "every screen of the admin opens on a small site" {
             defer drop_schema(schema)
             seed_members()?
             save_item_type(boss(), ItemType { id: "author", name: "Author", fields: [Field { name: "role", label: "Role", kind: .Text }] })?
-            let ana = create_item(boss(), "author", "Ana")?
+            let ana = create_item(boss(), "", "author", "Ana")?
             publish_item(boss(), ana.id, 1)?
             let v = visit("admin")?
             for path in [

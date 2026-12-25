@@ -17,6 +17,8 @@ struct PageView {
 
 @derive(std.Json)
 struct SiteView {
+    /// The site below, and every site the member works on; left out while there is one.
+    @std.Json(omit_empty: true) site: str = "", @std.Json(omit_empty: true) sites: Vec<NameView> = [],
     member: MemberView, can_write: bool, preview_url: str, templates: Vec<NameView>, pages: Vec<PageView>,
     @std.Json(omit_empty: true) languages: Vec<Language> = [],
 }
@@ -34,13 +36,13 @@ struct ScheduleView { revision: i64, publish_at: i64, unpublish_at: Option<i64>,
 struct PageDetail { page: Page, live: Option<LiveView>, review: Option<ReviewView>, schedule: Option<ScheduleView>, problems: Vec<str> }
 
 @derive(std.Json)
-struct Found { kind: str, id: str, title: str, path: str, excerpt: str }
+struct Found { kind: str, id: str, title: str, path: str, excerpt: str, @std.Json(omit_empty: true) site: str = "" }
 
 @derive(std.Json)
 struct HistoryView { event: str, revision: i64, title: str, path: str, by: str, at: i64, note: str }
 
 @derive(std.Json)
-struct ItemView { id: str, type_id: str, name: str, revision: i64, published_revision: Option<i64> }
+struct ItemView { id: str, type_id: str, name: str, revision: i64, published_revision: Option<i64>, @std.Json(omit_empty: true) site: str = "", @std.Json(omit_empty: true) all_sites: Option<bool> = .None }
 
 @derive(std.Json)
 struct SchemaView { component_types: Vec<std.json.Value>, templates: Vec<std.json.Value>, item_types: Vec<std.json.Value> }
@@ -63,24 +65,40 @@ struct PreviewView { token: str, url: Option<str>, expires_in: i64 }
 @derive(std.Json)
 struct Done { done: str }
 
+/// The site a tool is about: the one it names, or else the first the member works on.
+priv fn site_arg(actor: Actor, args: std.json.Value) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    let code = text_of(args, "site")
+    if code.len() > 0 {
+        let site = site_id(code)
+        need_site(actor, site)?
+        return site
+    }
+    let open = open_sites(actor)?
+    if open.len() == 0 { fail .Forbidden { message: "You work on no site yet. An administrator decides which" } }
+    open[0].id.clone()
+}
+
 fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let actor = agent.actor
     if name == "get_site" {
-        let all = languages()?
+        let open = open_sites(actor)?
+        let site = site_arg(actor, args)?
+        let all = languages(site)?
         let old = outdated_translations()?
         let pages = [PageView {
             id: r.id.clone(), path: r.slug.clone(), title: r.title.clone(), template_id: r.template_id.clone(), revision: r.revision,
             published_revision: r.published_revision, live_path: r.live_slug.clone(), review: r.review.clone(), publish_at: r.publish_at, unpublish_at: r.unpublish_at,
             language: language_code(all, r.language), translation_group: if all.len() == 0 { "" } else { r.translation_group.clone() },
             outdated: if old.contains(r.id) { .Some(true) } else { .None },
-        } for r in list_pages(actor)?]
+        } for r in list_pages(actor, site)?]
         return std.json.encode<SiteView>(SiteView {
+            site: if site_label(site)?.len() > 0 { site_code(site) } else { "" }, sites: if open.len() > 1 { [NameView { id: site_code(s.id), name: s.name.clone() } for s in open] } else { [] },
             member: MemberView { id: actor.id.clone(), name: actor.name.clone(), role: actor.role.id().clone(), paths: actor.paths.clone() },
-            can_write: agent.write, preview_url: setting("preview_url")?,
-            templates: [NameView { id: t.id.clone(), name: t.name.clone() } for t in known()?.templates], pages, languages: all,
+            can_write: agent.write, preview_url: preview_url(site)?,
+            templates: [NameView { id: t.id.clone(), name: t.name.clone() } for t in known()?.templates if t.serves(site)], pages, languages: all,
         })
     }
-    if name == "get_page" { return std.json.encode<PageDetail>(page_detail(actor, page_id_of(args)?)?) }
+    if name == "get_page" { return std.json.encode<PageDetail>(page_detail(actor, page_id_of(actor, args)?)?) }
     if name == "search" { return std.json.encode<Vec<Found>>(search(actor, text_of(args, "query"), args)?) }
     if name == "get_schema" {
         let k = known()?
@@ -90,21 +108,25 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
             item_types: [with_revision<ItemType>(t) for t in k.item_types],
         })
     }
-    if name == "list_media" { return std.json.encode<Vec<Media>>(list_media()?) }
+    if name == "list_media" { return std.json.encode<Vec<Media>>(list_media(site_arg(actor, args)?)?) }
     if name == "get_history" {
         let rows = page_history(actor, text_of(args, "page_id"))?
         return std.json.encode<Vec<HistoryView>>([HistoryView { event: h.event.clone(), revision: h.revision, title: h.title.clone(), path: h.slug.clone(), by: h.by_member.clone(), at: h.at, note: h.note.clone() } for h in rows])
     }
     if name == "list_items" {
         let type_id = text_of(args, "type_id")
-        return std.json.encode<Vec<ItemView>>([ItemView { id: i.id.clone(), type_id: i.type_id.clone(), name: i.name.clone(), revision: i.revision, published_revision: i.published_revision } for i in list_items()? if type_id.len() == 0 || i.type_id == type_id])
+        let several = sites()?.len() > 1
+        return std.json.encode<Vec<ItemView>>([ItemView { id: i.id.clone(), type_id: i.type_id.clone(), name: i.name.clone(), revision: i.revision, published_revision: i.published_revision, site: if several { site_code(i.site) } else { "" }, all_sites: if i.all_sites { .Some(true) } else { .None } } for i in list_items(site_arg(actor, args)?)? if type_id.len() == 0 || i.type_id == type_id])
     }
-    if name == "get_item" { return std.json.encode<Item>(shown_item(load_item(text_of(args, "id"))?)?) }
+    if name == "get_item" { // What every site may use, every member may read.
+        let item = load_item(text_of(args, "id"))?
+        if item.all_sites is .None { need_site(actor, item.site)? }
+        return std.json.encode<Item>(shown_item(item)?) }
     if name == "preview_link" {
         let id = text_of(args, "page_id")
         let page = load_page(actor, id)?
         let token = preview_token(actor, id, false)?
-        let base = setting("preview_url")?
+        let base = preview_url(page.site)?
         let url: Option<str> = if base.len() == 0 { .None } else {
             let slug = ""
             std.url.encode_component(mut slug, page.slug)
@@ -117,7 +139,7 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
 
 fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if name == "create_page" {
-        return std.json.encode<Page>(create_page(actor, text_of(args, "title"), text_of(args, "path"), text_of(args, "template_id"))?)
+        return std.json.encode<Page>(create_page(actor, site_arg(actor, args)?, text_of(args, "title"), text_of(args, "path"), text_of(args, "template_id"))?)
     }
     if name == "create_translation" {
         return std.json.encode<Page>(shown_page(create_translation(actor, text_of(args, "page_id"), text_of(args, "language"), text_of(args, "title"), text_of(args, "path"))?)?)
@@ -145,12 +167,12 @@ fn write_tool(actor: Actor, name: str, args: std.json.Value) -> str needs { sql.
         submit_page(actor, text_of(args, "page_id"), arg_revision(args)?, arg_time(args, "publish_at"), arg_time(args, "unpublish_at"))?
         return std.json.encode<Done>(Done { done: "Submitted. A reviewer decides whether it goes live" })
     }
-    if name == "create_item" { return std.json.encode<Item>(create_item(actor, text_of(args, "type_id"), text_of(args, "name"))?) }
+    if name == "create_item" { return std.json.encode<Item>(create_item(actor, site_arg(actor, args)?, text_of(args, "type_id"), text_of(args, "name"))?) }
     if name == "submit_item" {
         submit_item(actor, text_of(args, "id"), arg_revision(args)?)?
         return std.json.encode<Done>(Done { done: "Submitted. A reviewer decides whether it goes live" })
     }
-    if name == "save_item" { return std.json.encode<Item>(shown_item(save_item(actor, filled<Item>(args, "item", load_item(sent_id(args, "item"))?)?)?)?) }
+    if name == "save_item" { return std.json.encode<Item>(shown_item(save_item(actor, filled<Item>(args, "item", open_item(actor, sent_id(args, "item"))?)?)?)?) }
     if name == "save_component_type" {
         let def = arg_as<ComponentType>(args, "definition")?
         def.fields = convert_starting_values(def.fields)
@@ -196,11 +218,12 @@ priv fn shown_item(item: Item) -> Item needs { sql.Db } fails { sql.Error, Fault
     Item { link_targets: [], ..followed_item(item, known()?.item_types)? }
 }
 
-priv fn page_id_of(args: std.json.Value) -> str needs { sql.Db } fails { sql.Error, Fault } {
+priv fn page_id_of(actor: Actor, args: std.json.Value) -> str needs { sql.Db } fails { sql.Error, Fault } {
     let id = text_of(args, "id")
     if id.len() > 0 { return id }
     let path = text_of(args, "path")
-    let .Some(found) = sql"SELECT id FROM pages WHERE slug = $path".scalar_opt<str>()? else { fail .Missing }
+    let site = site_arg(actor, args)?
+    let .Some(found) = sql"SELECT id FROM pages WHERE site = $site AND slug = $path".scalar_opt<str>()? else { fail .Missing }
     found
 }
 
@@ -218,7 +241,7 @@ fn page_detail(actor: Actor, id: str) -> PageDetail needs { sql.Db } fails { sql
         .Some(s) => Option.Some(ScheduleView { revision: s.revision, publish_at: s.publish_at, unpublish_at: s.unpublish_at, error: s.error.clone() }),
         .None => .None,
     }
-    let problems = [if p.at.len() > 0 { "${p.message} (component ${p.at})" } else { p.message.clone() } for p in check_page(page, known()?)]
+    let problems = [if p.at.len() > 0 { "${p.message} (component ${p.at})" } else { p.message.clone() } for p in check_page(page, known_on(page.site)?)]
     PageDetail { page: shown_page(page)?, live, review, schedule, problems }
 }
 
@@ -226,10 +249,11 @@ priv fn search(actor: Actor, query: str, args: std.json.Value) -> Vec<Found> nee
     let words = query.trim()
     if words.len() == 0 { fail .Bad { message: "Say what to look for" } }
     let limit = std.num.min(std.num.max(arg_time(args, "limit") ?? 20, 1), 50).to_u64()
+    let several = sites()?.len() > 1
     [Found {
         kind: if f.slug.len() == 0 { "item" } else { "page" }, id: f.id.clone(), title: f.title.clone(), path: f.slug.clone(),
-        excerpt: plain_excerpt(f.excerpt),
-    } for f in find_content(actor, words, limit)?]
+        excerpt: plain_excerpt(f.excerpt), site: if several { site_code(f.site) } else { "" },
+    } for f in find_content(actor, site_arg(actor, args)?, words, limit)?]
 }
 
 /// `base` with the members of `changes` set, and those set to null removed.

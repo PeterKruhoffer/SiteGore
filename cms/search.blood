@@ -59,29 +59,30 @@ fn draft_text(page: Page, k: Known) -> str {
 }
 
 @derive(sql.Row)
-struct FoundRow { id: str, slug: str, title: str, excerpt: str }
+struct FoundRow { id: str, slug: str, title: str, excerpt: str, site: str }
 
 /// A draft or a piece of shared content; the latter has no path. `excerpt` marks the found words.
-pub struct Find { id: str, slug: str, title: str, excerpt: str }
+pub struct Find { id: str, site: str, slug: str, title: str, excerpt: str }
 
-/// The drafts the actor may edit and the shared content that hold every word of `query`, best first.
-pub fn find_content(actor: Actor, query: str, limit: u64) -> Vec<Find> needs { sql.Db } fails { sql.Error } {
+/// The drafts the actor may edit and the shared content that hold every word of `query`, on every site
+/// they work on: those of `site` first, and best first within each.
+pub fn find_content(actor: Actor, site: str, query: str, limit: u64) -> Vec<Find> needs { sql.Db } fails { sql.Error } {
     let out: Vec<Find> = []
     let options = "MaxFragments=1, MaxWords=22, MinWords=8, StartSel=$MARK_START, StopSel=$MARK_END"
     // An editor's paths are checked here, so every match comes back; excerpts are only made for what is shown.
     for r in sql"""
-        SELECT id, slug, title, '' AS excerpt FROM (
-            SELECT id, slug, title, ts_rank(words, search_query($query)) AS rank FROM pages WHERE words @@ search_query($query)
-            UNION ALL SELECT id, '', name, ts_rank(words, search_query($query)) FROM items WHERE words @@ search_query($query)) found
-        ORDER BY rank DESC, title, id
+        SELECT id, slug, title, '' AS excerpt, site FROM (
+            SELECT id, slug, title, site, ts_rank(words, search_query($query)) AS rank FROM pages WHERE words @@ search_query($query)
+            UNION ALL SELECT id, '', name, site, ts_rank(words, search_query($query)) FROM items WHERE words @@ search_query($query)) found
+        ORDER BY site <> $site, rank DESC, title, id
         """.query_as<FoundRow>()?
     {
-        if r.slug.len() > 0 && !actor.can_edit(r.slug) { continue }
+        if !(if r.slug.len() > 0 { actor.can_edit(r.site, r.slug) } else { actor.can_open(r.site) }) { continue }
         if out.len() >= limit { break }
         let excerpt = if r.slug.len() == 0 {
             sql"SELECT ts_headline('simple', coalesce(search_text, ''), search_query($query), $options) FROM items WHERE id = ${r.id}".scalar<str>()?
         } else { sql"SELECT ts_headline('simple', coalesce(search_text, ''), search_query($query), $options) FROM pages WHERE id = ${r.id}".scalar<str>()? }
-        out.push(Find { id: r.id.clone(), slug: r.slug.clone(), title: r.title.clone(), excerpt })
+        out.push(Find { id: r.id.clone(), site: r.site.clone(), slug: r.slug.clone(), title: r.title.clone(), excerpt })
     }
     out
 }
@@ -96,8 +97,8 @@ pub struct SearchAnswer { results: Vec<SearchResult>, total: i64, offset: i64, l
 @derive(sql.Row)
 struct LiveFound { summary: str, excerpt: str }
 
-/// `GET /api/headless/search`: live pages with every word of `q`, best first.
-pub fn search_live(raw: str) -> SearchAnswer needs { sql.Db } fails { sql.Error, Fault } {
+/// `GET /api/headless/search`: live pages of `site` with every word of `q`, best first.
+pub fn search_live(site: str, raw: str) -> SearchAnswer needs { sql.Db } fails { sql.Error, Fault } {
     let value = fn_param(raw, "q")
     if value.trim().len() == 0 { fail .Bad { message: "send the words to look for as q" } }
     let under = fn_param(raw, "under")
@@ -107,19 +108,19 @@ pub fn search_live(raw: str) -> SearchAnswer needs { sql.Db } fails { sql.Error,
     let limit = whole(raw, "limit", 20)?
     if limit < 1 || limit > 100 { fail .Bad { message: "limit must be a number from 1 to 100" } }
     let offset = whole(raw, "offset", 0)?
-    let all = languages()?
+    let all = languages(site)?
     let code = fn_param(raw, "language")
     let any = code.len() == 0
     let language = if any { "" } else { stored_language(all, code)? }
     let total = sql"""
-        SELECT count(*) FROM snapshots WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template) AND ($any OR language = $language)
+        SELECT count(*) FROM snapshots WHERE site = $site AND words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template) AND ($any OR language = $language)
         """.scalar<i64>()?
     let snaps: Vec<Snapshot> = []
     let excerpts: Vec<str> = []
     for r in sql"""
         SELECT s.summary, ts_headline('simple', coalesce(s.search_text, ''), search_query($value), 'MaxFragments=1, MaxWords=30, MinWords=12, StartSel="", StopSel=""') AS excerpt
         FROM (SELECT page_id, summary, search_text, slug, ts_rank(words, search_query($value)) AS rank FROM snapshots
-            WHERE words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template) AND ($any OR language = $language)
+            WHERE site = $site AND words @@ search_query($value) AND starts_with(slug, $below) AND ($template = '' OR template_id = $template) AND ($any OR language = $language)
             ORDER BY rank DESC, slug LIMIT $limit OFFSET $offset) s
         ORDER BY s.rank DESC, s.slug
         """.query_as<LiveFound>()?
@@ -170,11 +171,11 @@ pub fn index_missing() -> () needs { sql.Db } fails { sql.Error, Fault } {
 fn find_screen(ctx: Ctx, query: str, bare: bool) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let rows: Vec<kit.html.Html> = []
     if query.trim().len() > 0 {
-        for r in find_content(ctx.actor, query, 30)? {
+        for r in find_content(ctx.actor, ctx.site, query, 30)? {
             let to = if r.slug.len() == 0 { "/admin/items/${r.id}" } else { "/admin/pages/${r.id}" }
-            rows.push(kit.html"<li><a href=\"$to\"><b>${r.title}</b><span class=\"path\">${if r.slug.len() == 0 { "Shared content" } else { r.slug }}</span><span class=\"excerpt\">${marked(r.excerpt)}</span></a></li>")
+            rows.push(kit.html"<li><a href=\"$to\"><b>${r.title}</b><span class=\"path\">${if r.slug.len() == 0 { "Shared content" } else { r.slug }}${ctx.on_site(r.site)}</span><span class=\"excerpt\">${marked(r.excerpt)}</span></a></li>")
         }
-        for m in find_media(query.trim(), 5)? {
+        for m in find_media(ctx.site, query.trim(), 5)? {
             rows.push(kit.html"<li><a href=\"/media/${m.id}\" target=\"_blank\" rel=\"noopener\"><b>${m.filename}</b><span class=\"path\">Media</span><span class=\"excerpt\">${m.alt}</span></a></li>")
         }
     }
@@ -183,7 +184,7 @@ fn find_screen(ctx: Ctx, query: str, bare: bool) -> http.Response needs { sql.Db
         else { kit.html"<ul class=\"found\">$rows</ul>" }
     if bare { return list.page(200) }
     screen(ctx, "Find", "/admin/find", false, kit.html"""
-        <header class="head"><h1>Find</h1></header><form class="inline-form" action="/admin/find"><label class="field"><span>Words</span><input type="search" name="q" value="$query" autofocus></label><button class="primary">Find</button></form>$list
+        <header class="head"><h1>Find</h1></header><form class="inline-form" action="/admin/find">${site_field(ctx)}<label class="field"><span>Words</span><input type="search" name="q" value="$query" autofocus></label><button class="primary">Find</button></form>$list
         """)
 }
 

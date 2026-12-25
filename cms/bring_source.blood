@@ -226,25 +226,26 @@ priv fn read_files(s: Source, run: str, mut h: Haul) -> () needs { Files, sql.Db
 pub struct Stopped {}
 
 @derive(sql.Row)
-pub struct BringRow { run: str, source: str, started_by: str, started_at: i64, step: str, progress: str, make_room: bool, report: str, error: str }
+pub struct BringRow { run: str, site: str, source: str, started_by: str, started_at: i64, step: str, progress: str, make_room: bool, report: str, error: str }
 
 @derive(sql.Row)
-priv struct BringTurn { run: str, source: str, started_by: str, step: str, tries: i64, cookie: str, content_key: str, make_room: bool }
+priv struct BringTurn { run: str, site: str, source: str, started_by: str, step: str, tries: i64, cookie: str, content_key: str, make_room: bool }
 
 fn bring_row() -> Option<BringRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT run, source, started_by, started_at, step, progress, make_room, report, error FROM bring_over".query_opt<BringRow>()?
+    sql"SELECT run, site, source, started_by, started_at, step, progress, make_room, report, error FROM bring_over".query_opt<BringRow>()?
 }
 
 /// Whether a round is at work, so that nobody can start another.
 fn BringRow.working(b: BringRow) -> bool { b.step == "read" || b.step == "check" || b.step == "apply" || b.step == "drop" }
 
-/// Starts reading the BaddieCore that `s` is signed in to.
-fn start_bringing(actor: Actor, s: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+/// Starts reading the BaddieCore that `s` is signed in to, for `site`.
+fn start_bringing(actor: Actor, site: str, s: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     need_admin(actor)?
+    let _ = site_of(site)?
     let started = sql"""
-        INSERT INTO bring_over(id, run, source, started_by, started_at, step, cookie, content_key)
-        VALUES(1, ${random_hex(8)}, ${s.base}, ${actor.id}, ${now()}, 'read', ${s.cookie}, ${s.key})
-        ON CONFLICT (id) DO UPDATE SET run = excluded.run, source = excluded.source, started_by = excluded.started_by, started_at = excluded.started_at,
+        INSERT INTO bring_over(id, run, site, source, started_by, started_at, step, cookie, content_key)
+        VALUES(1, ${random_hex(8)}, $site, ${s.base}, ${actor.id}, ${now()}, 'read', ${s.cookie}, ${s.key})
+        ON CONFLICT (id) DO UPDATE SET run = excluded.run, site = excluded.site, source = excluded.source, started_by = excluded.started_by, started_at = excluded.started_at,
             step = 'read', progress = '', beat_at = 0, tries = 0, cookie = excluded.cookie, content_key = excluded.content_key, make_room = false, haul = '', report = '', error = ''
         WHERE bring_over.step IN ('failed', 'done', 'ready')
         """.exec()?
@@ -272,7 +273,7 @@ pub fn bring_step() -> bool needs { Files, sql.Db, http.Client, std.sys.Clock, s
     let turn = sql"""
         UPDATE bring_over SET beat_at = $t, tries = tries + 1 WHERE step IN ('read', 'check', 'apply', 'drop') AND beat_at < ${t - SILENT}
             AND (step IN ('read', 'drop') OR pg_try_advisory_xact_lock(727275))
-        RETURNING run, source, started_by, step, tries, cookie, content_key, make_room
+        RETURNING run, site, source, started_by, step, tries, cookie, content_key, make_room
         """.returning_opt<BringTurn>()?
     let .Some(b) = turn else { return false }
     let why = if b.tries > 3 { "SiteGore stopped three times in the middle of this. Its log says why" } else {
@@ -283,8 +284,13 @@ pub fn bring_step() -> bool needs { Files, sql.Db, http.Client, std.sys.Clock, s
             Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => message,
             Fault.Missing => "Something it needed is gone",
             Stopped { .. } => "",
-            sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Decode | sql.Error.NotFound
-                | sql.Error.Transaction | sql.Error.Internal => "The database refused it",
+            // SiteGore's own mistake, so its log says which kind.
+            sql.Error.UniqueViolation => misfit("two things would have the same ID or address"),
+            sql.Error.ForeignKeyViolation => misfit("something names what is not there"),
+            sql.Error.Constraint => misfit("a value is not allowed"),
+            sql.Error.Decode => misfit("a stored value is not what SiteGore expects"),
+            sql.Error.NotFound => misfit("something it looked up is gone"),
+            sql.Error.Transaction | sql.Error.Internal => misfit("the database gave up on the change"),
             _ => ?,
         }
     }
@@ -294,6 +300,8 @@ pub fn bring_step() -> bool needs { Files, sql.Db, http.Client, std.sys.Clock, s
     }
     true
 }
+
+priv fn misfit(why: str) -> str { "It did not fit in the database: $why. This is a mistake in SiteGore, and nothing was changed" }
 
 priv fn read_step(b: BringTurn) -> () needs { Files, sql.Db, http.Client, std.sys.Clock, std.tasks.Tasks } fails { sql.Error, Fault, Stopped } {
     let s = Source { base: b.source.clone(), cookie: b.cookie.clone(), key: b.content_key.clone() }
@@ -324,7 +332,7 @@ priv fn bring_all(b: BringTurn) -> () needs { Files, sql.Db, std.sys.Clock, std.
         lock()?
         // It says nothing while it works, and this tells other servers that it does. See [[bring_step]].
         let _ = sql"SELECT 1::bigint FROM pg_advisory_xact_lock(727275)".scalar<i64>()?
-        let report = try { bring_in(actor, h, b.source, b.make_room, apply)? } catch {
+        let report = try { bring_in(actor, b.site, h, b.source, b.make_room, apply)? } catch {
             Fault.Bad { message } | Fault.Conflict { message } | Fault.Forbidden { message } | Fault.Unavailable { message } => BringReport { blocked: message, app_preview: h.site.app_preview },
             Fault.Missing => BringReport { blocked: "Something it needed is gone", app_preview: h.site.app_preview },
             _ => ?,

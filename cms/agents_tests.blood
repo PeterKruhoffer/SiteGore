@@ -113,7 +113,7 @@ test "an agent acts as its member, within their paths, and never publishes" {
                     assert !submit_failed
                     let .Some(review) = review_of(id)? else { assert false; return }
                     assert review.status == "submitted"
-                    assert live_content("/blog/post")? is .None
+                    assert live_content("", "/blog/post")? is .None
                     let (_, publish) = tool(token, "publish_page", "{\"page_id\":\"$id\",\"revision\":3}")?
                     assert publish
                     let (_, structure) = tool(token, "save_template", "{\"definition\":{\"id\":\"x\",\"name\":\"X\"}}")?
@@ -223,8 +223,8 @@ test "a site registers its component types with a key that can do nothing else" 
             provide { std.sys.Clock.Test } {
                 start_clock()
                 seed()?
-                let register = create_key(boss(), "Shop", "components")?
-                let content = create_key(boss(), "Site", "content")?
+                let register = create_key(boss(), "", "Shop", "components")?
+                let content = create_key(boss(), "", "Site", "content")?
                 provide { Cms(Assets { files: [] }), http.Call.Loopback } {
                     let promo = "{\"id\":\"shop-promo\",\"name\":\"Promotion\",\"renderer\":\"external\",\"fields\":[{\"name\":\"headline\",\"label\":\"Headline\",\"kind\":\"text\",\"required\":true}]}"
                     assert put_type(register, "shop-promo", promo)? == 201

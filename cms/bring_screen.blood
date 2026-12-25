@@ -16,10 +16,11 @@ fn bring_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, F
 
 priv fn bring_form(ctx: Ctx, source: str, error: str) -> kit.html.Html {
     let failed = kit.html.when(error.len() > 0, kit.html"<section class=\"box\" role=\"status\"><h2>That did not work</h2><p>$error</p><p class=\"hint\">Nothing here was changed.</p></section>")
+    let where = kit.html.when(ctx.several, kit.html"<p>It comes to <b>${ctx.site_name()}</b>, and nothing on the other sites changes. To give it a site of its own, <a href=\"/admin/sites\">add one</a> and open it first.</p>")
     kit.html"""
         $failed<section class="box"><h2>Where is it?</h2>
         <p class="hint">SiteGore reads the whole site first and shows what would come over and what would not. Nothing changes here until you say so, and nothing changes in BaddieCore at all.</p>
-        <form method="post" action="/admin/bring">${token(ctx)}
+        $where<form method="post" action="/admin/bring">${token(ctx)}${site_field(ctx)}
         <label class="field"><span>BaddieCore's address</span><input name="address" type="url" value="$source" required placeholder="https://cms.example.com"></label>
         <label class="field"><span>Username of an administrator there</span><input name="username" required autocomplete="off"></label>
         <label class="field"><span>Password</span><input name="password" type="password" required autocomplete="off"></label>
@@ -34,7 +35,13 @@ priv fn bring_progress(ctx: Ctx, b: BringRow) -> kit.html.Html {
     let applying = b.step == "apply"
     let stop = kit.html.when(!applying && b.step != "drop", kit.html"<form method=\"post\" action=\"/admin/bring\">${token(ctx)}<input type=\"hidden\" name=\"run\" value=\"${b.run}\"><button name=\"do\" value=\"drop\">Stop</button></form>")
     let hint = if applying { "Everything goes in at once, or nothing does. Others cannot save while it runs." } else { "You can leave this page and come back." }
-    kit.html"<section class=\"box\" data-working><h2>${b.source}</h2><p role=\"status\">$what…</p><p class=\"hint\">$hint This page follows along.</p>$stop</section>"
+    kit.html"<section class=\"box\" data-working><h2>${b.source}${target_name(ctx, b.site)}</h2><p role=\"status\">$what…</p><p class=\"hint\">$hint This page follows along.</p>$stop</section>"
+}
+
+/// Where it comes to, when there are several sites.
+priv fn target_name(ctx: Ctx, site: str) -> str {
+    if !ctx.several { return "" }
+    match ctx.sites.find({ s => s.id == site }) { .Some(s) => " → ${s.name}", .None => "" }
 }
 
 priv fn count_text(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
@@ -57,7 +64,7 @@ priv fn bring_result(ctx: Ctx, b: BringRow, r: BringReport) -> kit.html.Html {
     let head = if done { "The site is here" } else { "This comes over" }
     let next = if done {
         kit.html"""
-            <section class="box"><h2>What is next</h2><p>Make an API key for the website under <a href="/admin/connect">Connected site</a>, and give the website that key and this address in place of BaddieCore's. Set the preview page, webhooks and <a href="/admin/members">members</a> up again here.</p>
+            <section class="box"><h2>What is next</h2><p>Make an API key for the website under <a href="/admin/connect?site=${site_code(b.site)}">Connected site</a>, and give the website that key and this address in place of BaddieCore's. Set the preview page, webhooks and <a href="/admin/members">members</a> up again here.</p>
             <p class="hint">BaddieCore is as it was. If people go on working there, bring the site over again: what changed there comes along, and what was changed here stays.</p>
             <form method="post" action="/admin/bring">$hidden<button name="do" value="drop">Close this report</button></form></section>
             """
@@ -72,7 +79,7 @@ priv fn bring_result(ctx: Ctx, b: BringRow, r: BringReport) -> kit.html.Html {
     let nothing_lost = kit.html.when(lost.len() == 0, kit.html"<p>Everything on the pages comes along.</p>")
     let alone = kit.html.when(!r.app_preview, kit.html"<li>The website. BaddieCore shows these pages itself, and SiteGore only hands them to a website of their own.</li>")
     kit.html"""
-        $error<section class="box" role="status"><h2>$head</h2><p class="path">${b.source}</p><ul class="lines">$rows</ul><p class="hint">$same</p></section>
+        $error<section class="box" role="status"><h2>$head</h2><p class="path">${b.source}${target_name(ctx, b.site)}</p><ul class="lines">$rows</ul><p class="hint">$same</p></section>
         <section class="box"><h2>${if done { "What did not come along" } else { "What does not come along" }}</h2>$nothing_lost${note_lines(r.notes, "lost")}
         <p>These never do:</p><ul class="bullets">$alone<li>Members, groups and what they may edit</li><li>API keys, webhooks, connected agents and the preview address</li><li>Earlier versions of pages and shared content, and who made them</li></ul></section>
         ${note_box("What becomes different", r.notes, "changed")}
@@ -141,8 +148,10 @@ fn bring_action(req: http.Request) -> http.Response needs { sql.Db, http.Client,
     let act = f.get("do")
     if act == "read" {
         if bring_row()? is .Some(b) { if b.working() { fail .Conflict { message: "Somebody is bringing a site over already. Reload to follow it" } } }
+        let site = site_id(f.get("site"))
+        let _ = site_of(site)?
         let source = enter_source(f.get("address"), f.get("username"), f.get("password"), f.get("key"))?
-        try { start_bringing(session.actor, source)? } catch { e => {
+        try { start_bringing(session.actor, site, source)? } catch { e => {
             leave_source(source)
             fail e
         } }

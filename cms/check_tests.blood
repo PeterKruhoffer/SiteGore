@@ -116,7 +116,7 @@ test "a PDF linked from rich text cannot be deleted, and a link to a missing fil
             provide { std.sys.Clock.Test } {
                 start_clock()
                 seed()?
-                let pdf = add_media(boss(), "price-list.pdf", b"%PDF-1.7 prices")?
+                let pdf = add_media(boss(), "", "price-list.pdf", b"%PDF-1.7 prices")?
                 let p = page_at("Prices", "/prices")?
                 p.components = [Component { id: "c1", type_id: "text", slot: "main", fields: link_text("/media/${pdf.id}/price-list.pdf") }]
                 let saved = save_page(boss(), move p)?

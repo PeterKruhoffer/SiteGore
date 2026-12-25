@@ -25,9 +25,10 @@ fn query_value(req: http.Request, name: str) -> str {
     std.url.query_param(std.bytes.to_str(req.query()) ?? "", name) ?? ""
 }
 
-/// `GET /api/export?parts=structure,content,media&under=/news` and
+/// `GET /api/export?parts=structure,content,media&under=/news&site=blog` and
 /// `POST /api/import?apply=true&prune=true`, for scripts, with an administrator's agent token.
-/// An import only reports what it would change unless `apply=true`. With `files=separate`, the
+/// An import only reports what it would change unless `apply=true`. Without `site`, both are
+/// about the main site. With `files=separate`, the
 /// export names files without their bytes, so it stays small: fetch each from `/media/{id}` and
 /// send it to `POST /api/import/media/{id}` before the import.
 priv fn transfer(req: http.Request, pattern: str) -> http.Response needs { Files, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
@@ -38,12 +39,12 @@ priv fn transfer(req: http.Request, pattern: str) -> http.Response needs { Files
     if pattern == "/api/export" {
         if req.method() != .Get { return http.Response.text(405, "Use GET").with_header("Allow", "GET") }
         let inline = query_value(req, "files") != "separate"
-        return bundle_response(export_bundle(agent.actor, parse_parts(query_value(req, "parts"))?, query_value(req, "under"), inline)?)
+        return bundle_response(export_bundle(agent.actor, site_id(query_value(req, "site")), parse_parts(query_value(req, "parts"))?, query_value(req, "under"), inline)?)
     }
     if req.method() != .Post { return http.Response.text(405, "Use POST").with_header("Allow", "POST") }
     if !agent.write { fail .Forbidden { message: "This token may only read" } }
     let b = read_bundle(std.bytes.to_str(req.body_bytes()) ?? "")?
-    let plan = run_import(agent.actor, move b, query_value(req, "apply") == "true", query_value(req, "prune") == "true")?
+    let plan = run_import(agent.actor, site_id(query_value(req, "site")), move b, query_value(req, "apply") == "true", query_value(req, "prune") == "true")?
     http.Response.json<Plan>(200, plan).with_header("Cache-Control", "no-store")
 }
 
@@ -73,7 +74,7 @@ priv fn import_file(req: http.Request) -> http.Response needs { Files, sql.Db, s
     let done = false
     defer { if !done { let _ = (try sql.Db.rollback(tx)).ok() } }
     let added = provide { sql.InTx(tx) } {
-        import_media(actor, m, req.body_bytes())?
+        import_media(actor, site_id(query_value(req, "site")), m, req.body_bytes(), query_value(req, "all_sites") == "true")?
     }
     sql.Db.commit(tx)?
     done = true

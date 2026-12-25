@@ -7,8 +7,8 @@ fn write(slug: str, title: str, body: str) -> Page needs { sql.Db, std.sys.Clock
     save_page(boss(), move p)?
 }
 
-fn found(a: Actor, q: str) -> Vec<str> needs { sql.Db } fails { sql.Error } { [f.title.clone() for f in find_content(a, q, 10)?] }
-fn sites_find(q: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } { [r.title.clone() for r in search_live(q)?.results] }
+fn found(a: Actor, q: str) -> Vec<str> needs { sql.Db } fails { sql.Error } { [f.title.clone() for f in find_content(a, "", q, 10)?] }
+fn sites_find(q: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Fault } { [r.title.clone() for r in search_live("", q)?.results] }
 
 test "search finds every word by its beginning, keeps drafts from sites, and keeps editors to their paths" {
     provide { std.sys.Host } {

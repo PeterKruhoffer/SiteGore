@@ -17,12 +17,15 @@ priv const KEY_SECONDS: u64 = 60
 
 pub struct Answer { body: Vec<u8>, etag: str }
 
+/// A key found valid: when, on the monotonic clock, and the site it reads.
+struct KeySeen { at: u64, site: str }
+
 pub struct Answers {
     priv kept: cache.Cache<str, Answer>,
-    /// Hashes of keys found valid, and when, on the monotonic clock.
-    priv keys: Map<str, u64>,
-    /// [[live_summaries]], from the first listing after a change on.
-    priv pages: Option<Vec<Snapshot>>,
+    /// Hashes of keys found valid.
+    priv keys: Map<str, KeySeen>,
+    /// [[live_summaries]] by site, from the first listing after a change on.
+    priv pages: Map<str, Vec<Snapshot>>,
     priv version: i64,
     /// When the last look at the version began.
     priv looked_at: Option<u64>,
@@ -30,7 +33,7 @@ pub struct Answers {
 
 pub fn no_answers() -> std.sync.Mutex<Answers> fails { cache.Error } {
     let kept = cache.Cache.new<str, Answer>(cache.Config { max_weight: ANSWER_BYTES })?
-    std.sync.Mutex.new<Answers>(Answers { kept, keys: Map.new(), pages: .None, version: -1, looked_at: .None })
+    std.sync.Mutex.new<Answers>(Answers { kept, keys: Map.new(), pages: Map.new(), version: -1, looked_at: .None })
 }
 
 /// Forgets everything if something live changed. Returns the version that answers now count for.
@@ -42,26 +45,28 @@ pub fn Answers.refresh(mut a: Answers) -> i64 needs { sql.Db, std.sys.Clock } fa
     if version != a.version {
         a.kept.clear()
         a.keys.clear()
-        a.pages = .None
+        a.pages.clear()
         a.version = version
     }
     version
 }
 
-pub fn Answers.knows_key(a: Answers, hash: str) -> bool needs { std.sys.Clock } {
-    match a.keys.get_view(hash) { .Some(at) => std.sys.Clock.now() - at < KEY_SECONDS * 1_000_000_000, .None => false }
+/// The site that a key read content from less than a minute ago.
+pub fn Answers.site_of_key(a: Answers, hash: str) -> Option<str> needs { std.sys.Clock } {
+    let .Some(k) = a.keys.get_view(hash) else { return .None }
+    if std.sys.Clock.now() - k.at < KEY_SECONDS * 1_000_000_000 { .Some(k.site.clone()) } else { .None }
 }
 
-pub fn Answers.note_key(mut a: Answers, version: i64, hash: str) needs { std.sys.Clock } {
-    if version == a.version { let _ = a.keys.put(hash.clone(), std.sys.Clock.now()) }
+pub fn Answers.note_key(mut a: Answers, version: i64, hash: str, site: str) needs { std.sys.Clock } {
+    if version == a.version { let _ = a.keys.put(hash.clone(), KeySeen { at: std.sys.Clock.now(), site: site.clone() }) }
 }
 
-/// A listing of live pages. Reading and decoding all of them costs far more than one listing does, so
+/// A listing of live pages of `site`. Reading and decoding all of them costs far more than one listing does, so
 /// they stay in memory too.
-pub fn Answers.list(mut a: Answers, q: Query) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
-    if a.pages is .None { a.pages = .Some(live_summaries()?) }
-    let .Some(pages) = a.pages else { fail .Missing }
-    query_pages(q, pages)?
+pub fn Answers.list(mut a: Answers, site: str, q: Query) -> Listing needs { sql.Db } fails { sql.Error, Fault } {
+    if !a.pages.contains(site) { a.pages.insert(site.clone(), live_summaries(site)?) }
+    let .Some(pages) = a.pages.get_view(site) else { fail .Missing }
+    query_pages(site, q, pages)?
 }
 
 pub fn Answers.find(mut a: Answers, target: str) -> Option<Answer> { a.kept.get(target) }

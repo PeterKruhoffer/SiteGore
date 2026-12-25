@@ -82,7 +82,7 @@ test "a picture is served whole until its sizes are ready, and pages published b
 }
 
 fn check_sizes() needs { sql.Db, Files, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault, image.Error } {
-    let m = add_media(boss(), "wide.jpg", image.jpeg_encode(two_halves(1700, 100), 95)?)?
+    let m = add_media(boss(), "", "wide.jpg", image.jpeg_encode(two_halves(1700, 100), 95)?)?
     let p = page_at("P", "/p")?
     p.components = [Component { id: "c", type_id: "hero", slot: "main", fields: values([("title", "T"), ("image", m.id.clone())]) }]
     let saved = save_page(boss(), move p)?
@@ -94,7 +94,7 @@ fn check_sizes() needs { sql.Db, Files, std.sys.Clock, std.sys.Random } fails { 
     let forever = "public, max-age=31536000, immutable"
     for (w, width) in [("480", 480u64), ("481", 960), ("1600", 1600), ("1601", 1700), ("", 1700), ("x", 1700)] { assert served(m.id, w)? == (width, forever.clone()) }
 
-    let .Some(content) = live_content("/p")? else { assert false; return }
+    let .Some(content) = live_content("", "/p")? else { assert false; return }
     assert content.media[0].width == .Some(1700) && content.media[0].height == .Some(100) && content.media[0].widths == [480, 960, 1600]
 
     unpublish_page(boss(), saved.id, "")?
@@ -113,7 +113,7 @@ test "a picture that ends the process each time is left alone after three tries"
             let schema = fresh_schema()?
             defer drop_schema(schema)
             seed()?
-            let m = add_media(boss(), "a.jpg", image.jpeg_encode(two_halves(500, 100), 95)?)?
+            let m = add_media(boss(), "", "a.jpg", image.jpeg_encode(two_halves(500, 100), 95)?)?
             // As a process that was taking it and stopped leaves it: taken, until its time is up.
             let _ = sql"UPDATE media SET measure_tries = 1, measure_at = ${now() + 100}".exec()?
             assert !make_sizes()?

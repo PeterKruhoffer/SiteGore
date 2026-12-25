@@ -84,7 +84,11 @@ pub struct Template {
     fields: Vec<Field> = [],
     /// The components a new page starts with. Each page gets a copy with IDs of its own.
     @std.Json(omit_empty: true) starting_components: Vec<Component> = [],
+    /// The sites whose new pages may use it, as [[site_code]] names them; empty for every site.
+    @std.Json(omit_empty: true) sites: Vec<str> = [],
 }
+
+pub fn Template.serves(t: Template, site: str) -> bool { t.sites.len() == 0 || t.sites.contains(site_code(site)) }
 
 @derive(Eq, std.Json)
 pub struct ItemType {
@@ -131,6 +135,8 @@ pub struct Page {
     /// The ID of the page its language versions started from; empty on that page itself. See
     /// languages.blood.
     @std.Json(omit_empty: true) translation_group: str = "",
+    /// The site it belongs to; empty for the main one. See sites.blood.
+    @std.Json(omit_empty: true) site: str = "",
     /// Which pages the addresses in links lead to. Only stored; see links.blood.
     @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
 }
@@ -145,6 +151,10 @@ pub struct Item {
     published_revision: Option<i64> = .None,
     /// Its text in the site's other languages. A save without this keeps what is stored.
     @std.Json(omit_empty: true) translations: Option<Vec<ItemTranslation>> = .None,
+    /// The site it belongs to; empty for the main one. See sites.blood.
+    @std.Json(omit_empty: true) site: str = "",
+    /// Whether every site may show it. A save without this keeps what is stored, which is `true` or nothing.
+    @std.Json(omit_empty: true) all_sites: Option<bool> = .None,
     @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
 }
 
@@ -209,8 +219,9 @@ pub struct PublishedItem {
     definitions: Vec<Field> = [],
     media: Vec<Media> = [],
     @std.Json(omit_empty: true) unpublished: Option<bool> = .None,
-    /// Empty by the time a site gets the item.
+    /// Empty by the time a site gets the item, as is the site it belongs to.
     @std.Json(omit_empty: true) link_targets: Vec<LinkTarget> = [],
+    @std.Json(omit_empty: true) home: str = "",
 }
 
 /// Another language version of a page, as it is live.
@@ -239,7 +250,10 @@ pub struct Actor {
     id: str,
     name: str,
     role: Role,
+    /// Where an editor may edit, each as [[grant]] writes it.
     paths: Vec<str>,
+    /// The sites a reviewer works on; `.None` for every site.
+    sites: Option<Vec<str>> = .None,
 }
 
 pub fn Role.parse(raw: str) -> Role {
@@ -255,17 +269,6 @@ pub fn Role.id(r: Role) -> str {
 }
 
 pub fn Actor.is_admin(a: Actor) -> bool { a.role == .Admin }
-
-/// Administrators and reviewers decide what goes live.
-pub fn Actor.can_publish(a: Actor) -> bool { a.role != .Editor }
-
-pub fn Actor.can_edit(a: Actor, path: str) -> bool {
-    if a.role != .Editor { return true }
-    for grant in a.paths {
-        if is_within(path, grant) { return true }
-    }
-    false
-}
 
 /// Whether `path` is `root` or below it, by whole segments.
 pub fn is_within(path: str, root: str) -> bool {

@@ -4,7 +4,8 @@
 
   const show = async (query) => {
     const turn = ++asked;
-    const answer = await fetch(`/admin/find?bare=1&q=${encodeURIComponent(query)}`);
+    const site = document.querySelector('meta[name="site"]');
+    const answer = await fetch(`/admin/find?bare=1&q=${encodeURIComponent(query)}${site ? `&site=${site.content}` : ""}`);
     if (turn !== asked) return; // A later keystroke has asked already.
     if (answer.redirected) return location.assign("/admin/login");
     dialog.querySelector("[data-found]").innerHTML = await answer.text();

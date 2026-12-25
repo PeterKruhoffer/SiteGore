@@ -7,19 +7,19 @@ const TRASH_DAYS: i64 = 30
 pub struct TrashRow { id: str, kind: str, title: str, slug: str, deleted_by: str, deleted_at: i64 }
 
 /// Remembers a draft that is about to be deleted, and forgets what has been here too long.
-fn put_in_trash(actor: Actor, kind: str, id: str, title: str, slug: str, doc: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn put_in_trash(actor: Actor, site: str, kind: str, id: str, title: str, slug: str, doc: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let t = now()
     let _ = sql"DELETE FROM trash WHERE deleted_at < ${t - TRASH_DAYS * 24 * 3600}".exec()?
     forget_addresses()?
     let _ = sql"""
-        INSERT INTO trash(id, kind, title, slug, doc, deleted_by, deleted_at) VALUES($id, $kind, $title, $slug, $doc, ${actor.id}, $t)
+        INSERT INTO trash(id, site, kind, title, slug, doc, deleted_by, deleted_at) VALUES($id, $site, $kind, $title, $slug, $doc, ${actor.id}, $t)
         ON CONFLICT (id) DO UPDATE SET title = excluded.title, slug = excluded.slug, doc = excluded.doc, deleted_by = excluded.deleted_by, deleted_at = excluded.deleted_at
         """.exec()?
 }
 
-pub fn list_trash(actor: Actor) -> Vec<TrashRow> needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+pub fn list_trash(actor: Actor, site: str) -> Vec<TrashRow> needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     need_admin(actor)?
-    sql"SELECT id, kind, title, slug, deleted_by, deleted_at FROM trash WHERE deleted_at >= ${now() - TRASH_DAYS * 24 * 3600} ORDER BY deleted_at DESC, title".query_as<TrashRow>()?
+    sql"SELECT id, kind, title, slug, deleted_by, deleted_at FROM trash WHERE site = $site AND deleted_at >= ${now() - TRASH_DAYS * 24 * 3600} ORDER BY deleted_at DESC, title".query_as<TrashRow>()?
 }
 
 /// Brings a page or item back as a draft and returns where to edit it. A page needs its old path to be free.
@@ -41,7 +41,7 @@ pub fn restore_from_trash(actor: Actor, id: str) -> str needs { sql.Db, std.sys.
         page.revision += 1
         page.published_revision = .None
         claim_paths(actor, page, .None)?
-        store_page(actor, page, k)?
+        store_page(actor, page, known_on(page.site)?)?
         note_imported([page.clone()])?
         "/admin/pages/$id"
     } else {
@@ -76,7 +76,7 @@ fn trash_screen(ctx: Ctx) -> http.Response needs { sql.Db, std.sys.Clock } fails
     let rows = [kit.html"""
         <li class="line"><div><b>${r.title}</b><span class="path">${if r.kind == "page" { r.slug } else { "Shared content" }}</span></div><span class="meta">${when_html(r.deleted_at)}, ${who(ctx, r.deleted_by)}</span>
         <form class="row" method="post" action="/admin/trash">${token(ctx)}<input type="hidden" name="id" value="${r.id}"><button name="do" value="restore">Restore</button><button name="do" value="purge" class="quiet danger" data-confirm="Delete ${r.title} for good? Nobody can restore it afterwards.">${icon("trash")}Delete for good</button></form></li>
-        """ for r in list_trash(ctx.actor)?]
+        """ for r in list_trash(ctx.actor, ctx.site)?]
     let empty = kit.html.when(rows.len() == 0, kit.html"<p class=\"empty\">Nothing was deleted in the last $TRASH_DAYS days.</p>")
     screen(ctx, "Deleted", "/admin", false, kit.html"""
         <header class="head"><a class="back" href="/admin" aria-label="All pages">${icon("back")}</a><h1>Deleted</h1></header>

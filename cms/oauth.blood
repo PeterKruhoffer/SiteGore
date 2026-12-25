@@ -189,7 +189,7 @@ priv fn authorize(req: http.Request, origin: str) -> http.Response needs { sql.D
         return redirect(again).with_added_header("Set-Cookie", session_cookie(session, is_secure(req), SESSION_SECONDS.to_u64()))
     }
     let .Some(session) = session_of(req)? else { return sign_in_page(ask, client, "", "") }
-    if !post { return approval_page(ask, client, session) }
+    if !post { return approval_page(ask, client, session)? }
 
     if !std.crypto.ct_eq(f.get("csrf"), session.csrf) {
         return oauth_page(403, "The form is out of date", kit.html"<p>Nothing was shared. Start connecting again from the app.</p>")
@@ -268,12 +268,12 @@ priv fn sign_in_page(ask: Ask, client: OAuthClient, username: str, problem: str)
         """)
 }
 
-priv fn approval_page(ask: Ask, client: OAuthClient, session: Session) -> http.Response {
+priv fn approval_page(ask: Ask, client: OAuthClient, session: Session) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
     let a = session.actor
     let reach = match a.role {
         .Admin => "every page, as an administrator",
-        .Reviewer => "every page, as a reviewer",
-        .Editor => "pages under ${std.text.join(a.paths, ", ")}",
+        .Reviewer => if a.sites is .Some(on) { "every page of ${site_names(on)?}, as a reviewer" } else { "every page, as a reviewer" },
+        .Editor => "pages under ${grants_text(sites()?, a.paths)}",
     }
     let structure = kit.html.when(a.is_admin(), kit.html" Because you are an administrator, it can also change templates, component types and kinds of shared content.")
     oauth_page(200, "Connect ${client.name}?", kit.html"""

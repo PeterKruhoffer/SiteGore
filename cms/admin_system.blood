@@ -3,8 +3,8 @@ namespace sitegore
 
 fn account_screen(ctx: Ctx, origin: str, fresh: Option<Secret>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let a = ctx.actor
-    let reach = if a.role == .Editor { if a.paths.len() == 0 { "You have no pages to edit yet." } else { "You can edit pages at and below ${std.text.join(a.paths, ", ")}, and send them for review." } }
-        else if a.role == .Reviewer { "You can edit, review and publish every page." } else { "You can do everything, including managing members and structure." }
+    let reach = if a.role == .Editor { if a.paths.len() == 0 { "You have no pages to edit yet." } else { "You can edit pages at and below ${grants_text(ctx.sites, a.paths)}, and send them for review." } }
+        else if a.role == .Reviewer { if a.sites is .Some(_) { "You can edit, review and publish every page of ${std.text.join([s.name.clone() for s in ctx.sites], ", ")}." } else { "You can edit, review and publish every page." } } else { "You can do everything, including managing members and structure." }
     screen(ctx, "Your account", "/admin/account", false, kit.html"""
         <header class="head"><h1>${a.name}</h1><span class="meta">${a.id}</span></header><p class="lead">$reach</p>
         <form class="narrow box" method="post" action="/admin/account">${token(ctx)}<h2>Change your password</h2>
@@ -20,7 +20,7 @@ priv fn mail_box(ctx: Ctx) -> kit.html.Html needs { sql.Db } fails { sql.Error }
     if mail_setup()? is .None { return kit.html.none() }
     let c = mail_choice(ctx.actor.id)?
     if c.email.len() == 0 { return kit.html"<section class=\"box\"><h2>Email</h2><p class=\"hint\">You get no email about reviews, because you have no email address here. An administrator can add it under Members.</p></section>" }
-    let what = if ctx.actor.can_publish() { "when something waits for your review, and when something you submitted is approved or sent back" } else { "when something you submitted is approved or sent back" }
+    let what = if ctx.actor.role != .Editor { "when something waits for your review, and when something you submitted is approved or sent back" } else { "when something you submitted is approved or sent back" }
     kit.html"""
         <form class="narrow box" method="post" action="/admin/account">${token(ctx)}<h2>Email</h2>
         <label class="check"><input type="checkbox" name="review_mail" value="true"${flag("checked", c.review_mail)}><span>Email ${c.email} $what</span></label>
@@ -72,18 +72,19 @@ fn account_action(ctx: Ctx, req: http.Request, f: Form) -> http.Response needs {
 
 priv fn role_name(role: str) -> str { if role == "admin" { "Administrator" } else if role == "reviewer" { "Reviewer" } else { "Editor" } }
 
-priv fn role_inputs(role: str) -> kit.html.Html {
+priv fn role_inputs(ctx: Ctx, role: str) -> kit.html.Html {
     let roles: [(str, str, str); 3] = [
         ("editor", "Editor", "Edits pages under chosen paths and sends them for review"),
-        ("reviewer", "Reviewer", "Edits, reviews and publishes every page"),
+        ("reviewer", "Reviewer", if ctx.several { "Edits, reviews and publishes every page of the sites below" } else { "Edits, reviews and publishes every page" }),
         ("admin", "Administrator", "Everything, including members and structure"),
     ]
     let out = [kit.html"<label class=\"pick\"><input type=\"radio\" name=\"role\" value=\"${r.0}\"${flag("checked", r.0 == role)}><b>${r.1}</b><span>${r.2}</span></label>" for r in roles]
     kit.html"<fieldset class=\"picks\"><legend>Role</legend>$out</fieldset>"
 }
 
-priv fn paths_input(paths: Vec<str>) -> kit.html.Html {
-    kit.html"<label class=\"field only-editor\"><span>Paths an editor may edit</span><textarea name=\"paths\" rows=\"3\" placeholder=\"/news\">${std.text.join(paths, "\n")}</textarea><small>One per line. Each includes the pages below it, and / means the whole site.</small></label>"
+/// The sites a group adds for reviewers who are limited to some.
+priv fn group_sites(ctx: Ctx, sites: Vec<str>) -> kit.html.Html {
+    kit.html.when(ctx.several, kit.html"<fieldset class=\"checks\"><legend>Sites its reviewers also work on</legend>${site_boxes(ctx, sites)}</fieldset>")
 }
 
 fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
@@ -92,8 +93,8 @@ fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
     for m in list_members(ctx.actor)? {
         let paths = std.json.decode<Vec<str>>(m.paths) ?? []
         let in_groups = std.json.decode<Vec<str>>(m.groups) ?? []
-        let reach = if m.role != "editor" { "" } else if paths.len() + in_groups.len() == 0 { "No paths yet" } else {
-            let parts = paths.clone()
+        let reach = if m.role == "reviewer" && m.sites is .Some(on) { site_names(std.json.decode<Vec<str>>(on) ?? [])? } else if m.role != "editor" { "" } else if paths.len() + in_groups.len() == 0 { "No paths yet" } else {
+            let parts: Vec<str> = if paths.len() > 0 { [grants_text(ctx.sites, paths)] } else { [] }
             for g in in_groups { parts.push("group $g") }
             std.text.join(parts, ", ")
         }
@@ -104,31 +105,31 @@ fn members_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error,
     let groups = list_groups(ctx.actor)?
     let group_forms = [kit.html"""
         <form class="narrow group" method="post" action="/admin/members">${token(ctx)}<input type="hidden" name="group" value="${g.id}">
-        <label class="field"><span>Name</span><input name="name" value="${g.name}" required></label>${paths_input(std.json.decode<Vec<str>>(g.paths) ?? [])}
+        <label class="field"><span>Name</span><input name="name" value="${g.name}" required></label>${paths_input(ctx, std.json.decode<Vec<str>>(g.paths) ?? [])}${group_sites(ctx, std.json.decode<Vec<str>>(g.sites) ?? [])}
         <div class="row"><button name="do" value="save-group">Save group</button><button name="do" value="delete-group" class="quiet danger" formnovalidate data-confirm="Delete ${g.name}? Its ${g.members} members lose its paths.">${icon("trash")}Delete group</button><span class="meta">${if g.members == 1 { "1 member" } else { "${g.members} members" }}</span></div></form><hr>
         """ for g in groups]
     screen(ctx, "Members", "/admin/members", false, kit.html"""
         <header class="head"><h1>Members</h1></header><ul class="lines">$rows</ul>
         <details class="box"><summary>Add a member</summary><form class="narrow" data-keep method="post" action="/admin/members">${token(ctx)}
         <div class="two"><label class="field"><span>Username</span><input name="id" autocapitalize="none" autocomplete="off" required></label><label class="field"><span>Name</span><input name="name" autocomplete="off"></label></div>
-        $email_field${role_inputs("editor")}${paths_input([])}<label class="field"><span>First password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. They can change it under their name.</small></label>
+        $email_field${role_inputs(ctx, "editor")}${paths_input(ctx, [])}${reviewer_sites(ctx, .None)}<label class="field"><span>First password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>At least 10 characters. They can change it under their name.</small></label>
         <button class="primary">Add member</button></form></details>
         <details class="box"><summary>Groups</summary><p class="meta">An editor in a group may also edit the group's paths. Choose a member's groups on their page.</p>$group_forms
-        <form class="narrow" method="post" action="/admin/members">${token(ctx)}<h2>New group</h2><label class="field"><span>Name</span><input name="name" required></label>${paths_input([])}
+        <form class="narrow" method="post" action="/admin/members">${token(ctx)}<h2>New group</h2><label class="field"><span>Name</span><input name="name" required></label>${paths_input(ctx, [])}${group_sites(ctx, [])}
         <button name="do" value="save-group">Add group</button></form></details>
         """)
 }
 
 fn create_member_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if f.get("do") == "save-group" {
-        let _ = save_group(ctx.actor, f.get("group"), f.get("name"), f.lines("paths"))?
+        let _ = save_group(ctx.actor, f.get("group"), f.get("name"), grants_from(ctx, f), [site_id(s) for s in f.all("sites")])?
         return redirect("/admin/members?done=saved")
     }
     if f.get("do") == "delete-group" {
         delete_group(ctx.actor, f.get("group"))?
         return redirect("/admin/members?done=removed")
     }
-    create_member(ctx.actor, f.get("id").trim(), f.get("name"), f.get("role"), f.lines("paths"), f.get("password"))?
+    create_member(ctx.actor, f.get("id").trim(), f.get("name"), f.get("role"), grants_from(ctx, f), f.get("password"), sites_from(f))?
     if f.get("email").trim().len() > 0 { set_member_email(ctx.actor, f.get("id").trim(), f.get("email"))? }
     redirect("/admin/members?done=created")
 }
@@ -139,11 +140,11 @@ fn member_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fails { sq
     let all_groups = list_groups(ctx.actor)?
     let mine = groups_of(m.id)?
     let boxes = [kit.html"<label class=\"check\"><input type=\"checkbox\" name=\"groups\" value=\"${g.id}\"${flag("checked", mine.contains(g.id))}><span>${g.name}</span></label>" for g in all_groups]
-    let group_boxes = kit.html.when(all_groups.len() > 0, kit.html"<div class=\"only-editor\"><fieldset class=\"checks\"><legend>Groups</legend><input type=\"hidden\" name=\"in-groups\" value=\"1\">$boxes</fieldset><small class=\"meta\">An editor may also edit their groups' paths.</small></div>")
+    let group_boxes = kit.html.when(all_groups.len() > 0, kit.html"<div class=\"${if ctx.several { "" } else { "only-editor" }}\"><fieldset class=\"checks\"><legend>Groups</legend><input type=\"hidden\" name=\"in-groups\" value=\"1\">$boxes</fieldset><small class=\"meta\">${if ctx.several { "An editor may also edit their groups' paths, and a reviewer works on their groups' sites too." } else { "An editor may also edit their groups' paths." }}</small></div>")
     let remove = kit.html.when(m.id != ctx.actor.id, kit.html"<button name=\"do\" value=\"delete\" class=\"quiet danger\" formnovalidate data-confirm=\"Remove ${m.name}? Their pages stay.\">${icon("trash")}Remove member</button>")
     screen(ctx, m.name, "/admin/members", false, kit.html"""
         <header class="head"><a class="back" href="/admin/members" aria-label="All members">${icon("back")}</a><h1>${m.name}</h1><span class="meta">${m.id}</span></header>
-        <form class="narrow" method="post" data-keep>${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, mail_setup()? is .Some(_), m.email, m.linked)}${role_inputs(m.role)}${paths_input(paths)}$group_boxes
+        <form class="narrow" method="post" data-keep>${token(ctx)}<label class="field"><span>Name</span><input name="name" value="${m.name}"></label>${member_email_input(oidc_label()?, mail_setup()? is .Some(_), m.email, m.linked)}${role_inputs(ctx, m.role)}${paths_input(ctx, paths)}${reviewer_sites(ctx, m.sites)}$group_boxes
         <div class="row"><button name="do" value="save" class="primary">Save</button>$remove</div></form>
         <form class="narrow box" method="post">${token(ctx)}<h2>Set a new password</h2><label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="10" required><small>This signs them out everywhere.</small></label>
         <button name="do" value="password">Set password</button></form>
@@ -160,7 +161,7 @@ fn member_action(ctx: Ctx, id: str, f: Form) -> http.Response needs { sql.Db, st
         reset_password(ctx.actor, id, f.get("password"))?
         return redirect("/admin/members?done=password")
     }
-    update_member(ctx.actor, id, f.get("name"), f.get("role"), f.lines("paths"))?
+    update_member(ctx.actor, id, f.get("name"), f.get("role"), grants_from(ctx, f), sites_from(f))?
     if f.has("email") { set_member_email(ctx.actor, id, f.get("email"))? }
     if f.has("in-groups") { set_member_groups(ctx.actor, id, f.all("groups"))? }
     redirect("/admin/members?done=saved")
@@ -187,15 +188,15 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
         .None => kit.html.none(),
     }
     let keys: Vec<kit.html.Html> = []
-    for k in list_keys(ctx.actor)? {
+    for k in list_keys(ctx.actor, ctx.site)? {
         let used = match k.last_used_at { .Some(at) => kit.html"last used ${when_html(at)}", .None => kit.html"never used" }
         let does = if k.scope == "components" { "registers component types" } else if k.scope == "structure" { "keeps structure in Git" } else { "reads content" }
         let stops = if k.scope == "structure" { "sitegore status, pull and push stop working with it at once" } else { "The site stops getting content at once" }
         keys.push(kit.html"<li class=\"line\"><div><b>${k.name}</b><span class=\"path\">…${k.hint}, $does</span></div><span class=\"meta\">$used</span><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${k.id}\"><button name=\"do\" value=\"delete-key\" class=\"quiet danger\" data-confirm=\"Delete the key for ${k.name}? $stops.\">Delete</button></form></li>")
     }
-    let hooks = [kit.html"<li class=\"line\"><b class=\"wrap\">${w.url}</b><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${w.id}\"><button name=\"do\" value=\"delete-webhook\" class=\"quiet danger\" data-confirm=\"Delete this webhook?\">Delete</button></form></li>" for w in list_webhooks(ctx.actor)?]
+    let hooks = [kit.html"<li class=\"line\"><b class=\"wrap\">${w.url}</b><form method=\"post\" action=\"/admin/connect\">${token(ctx)}<input type=\"hidden\" name=\"id\" value=\"${w.id}\"><button name=\"do\" value=\"delete-webhook\" class=\"quiet danger\" data-confirm=\"Delete this webhook?\">Delete</button></form></li>" for w in list_webhooks(ctx.actor, ctx.site)?]
     let sent: Vec<kit.html.Html> = []
-    for d in list_deliveries(ctx.actor)? {
+    for d in list_deliveries(ctx.actor, ctx.site)? {
         let state = match d.delivered_at {
             .Some(at) => kit.html"<span class=\"chip live\">Delivered</span><span class=\"meta\">${when_html(at)}</span>",
             .None => if d.next_at is .Some(next) { kit.html"<span class=\"chip timed\">Waiting</span><span class=\"meta\">Attempt ${d.attempts}. ${d.error} ${when_html(next)}</span>" }
@@ -206,8 +207,8 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
     }
     let log = kit.html.when(sent.len() > 0, kit.html"<details><summary>Recent deliveries</summary><ul class=\"lines\">$sent</ul></details>")
     screen(ctx, "Connected site", "/admin/connect", false, kit.html"""
-        <header class="head"><h1>Connected site</h1><a class="button" href="/admin/transfer">Export and import</a></header>$shown
-        <section class="box"><h2>Preview</h2><form method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Your site's preview page</span><input name="preview_url" type="url" value="${setting("preview_url")?}" placeholder="https://www.example.com/preview"></label>
+        <header class="head"><h1>Connected site${kit.html.when(ctx.several, kit.html": ${ctx.site_name()}")}</h1><a class="button quiet" href="/admin/sites">${if ctx.several { "Sites" } else { "Add another site" }}</a><a class="button" href="/admin/transfer">Export and import</a></header>$shown
+        <section class="box"><h2>Preview</h2><form method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Your site's preview page</span><input name="preview_url" type="url" value="${preview_url(ctx.site)?}" placeholder="https://www.example.com/preview"></label>
         <p class="hint">SiteGore opens it with ?token=…&amp;slug=… and your site asks for the draft with that token.</p><button name="do" value="preview">Save</button></form></section>
         ${languages_box(ctx)}
         <section class="box"><h2>API keys</h2><p class="hint">A site sends its key to read published content: <code>GET /api/headless/content?slug=/about</code> with <code>Authorization: Bearer</code> and the key.</p><ul class="lines">$keys</ul>
@@ -248,21 +249,21 @@ fn connect_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Cl
     let id = f.get("id")
     if act == "create-key" {
         let scope = f.get("scope")
-        let key = create_key(ctx.actor, f.get("name"), if scope == "components" || scope == "structure" { scope } else { "content" })?
+        let key = create_key(ctx.actor, ctx.site, f.get("name"), if scope == "components" || scope == "structure" { scope } else { "content" })?
         return connect_screen(ctx, .Some(Secret { title: "The key for ${f.get("name").trim()}.", value: key }))?.with_header("Cache-Control", "no-store")
     }
     if act == "create-webhook" {
-        let secret = create_webhook(ctx.actor, f.get("url").trim())?
+        let secret = create_webhook(ctx.actor, ctx.site, f.get("url").trim())?
         return connect_screen(ctx, .Some(Secret { title: "The secret that signs this webhook's calls.", value: secret }))?.with_header("Cache-Control", "no-store")
     }
     if act == "preview" {
         let url = f.get("preview_url").trim()
         if url.len() > 0 && (!(url.starts_with("https://") || url.starts_with("http://")) || !kit.is_safe_url(url)) { fail .Bad { message: "Enter a full http:// or https:// address" } }
-        set_setting("preview_url", url)?
+        set_preview_url(ctx.site, url)?
         return redirect("/admin/connect?done=saved")
     }
     if act == "languages" {
-        save_languages(ctx.actor, languages_from_lines(f.lines("languages")))?
+        save_languages(ctx.actor, ctx.site, languages_from_lines(f.lines("languages")))?
         return redirect("/admin/connect?done=saved")
     }
     if act == "test-mail" {

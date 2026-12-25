@@ -17,7 +17,7 @@ fn by_language(ctx: Ctx, pages: Vec<PageRow>) -> Vec<PageRow> {
 /// The page's versions above its content: links to those there are, and to make those there are not.
 fn version_bar(ctx: Ctx, page: Page) -> kit.html.Html needs { sql.Db } fails { sql.Error, Fault } {
     if ctx.languages.len() < 2 { return kit.html.none() }
-    let rows = page_rows()?
+    let rows = page_rows(ctx.site)?
     rows.retain({ r => r.translation_group == page.group() })
     let old = outdated_translations()?
     let out: Vec<kit.html.Html> = []
@@ -26,7 +26,7 @@ fn version_bar(ctx: Ctx, page: Page) -> kit.html.Html needs { sql.Db } fails { s
             .Some(r) => {
                 let here = kit.html.when(r.id == page.id, kit.html" aria-current=\"page\"")
                 let dot = kit.html.when(old.contains(r.id), kit.html"<span class=\"dot\" role=\"img\" aria-label=\"Outdated\" title=\"Outdated\"></span>")
-                if r.id == page.id || ctx.actor.can_edit(r.slug) { out.push(kit.html"<a href=\"/admin/pages/${r.id}\"$here>${l.name}$dot</a>") }
+                if r.id == page.id || ctx.actor.can_edit(r.site, r.slug) { out.push(kit.html"<a href=\"/admin/pages/${r.id}\"$here>${l.name}$dot</a>") }
             },
             .None => out.push(kit.html"<a href=\"/admin/pages/${page.id}/translate?language=${l.code}\" title=\"Translate into ${l.name}\">${icon("plus")}${l.name}</a>"),
         }
@@ -51,12 +51,12 @@ fn source_changes_screen(ctx: Ctx, id: str) -> http.Response needs { sql.Db } fa
     let page = load_page(ctx.actor, id)?
     let .Some(before) = sql"SELECT doc FROM translation_sources WHERE page_id = $id".scalar_opt<str>()? else { fail .Missing }
     let .Some(doc) = sql"SELECT s.doc FROM snapshots s JOIN translation_sources t ON t.source_id = s.page_id WHERE t.page_id = $id".scalar_opt<str>()? else { fail .Missing }
-    let k = known()?
+    let k = known_on(ctx.site)?
     let live = followed_page(from_doc<Snapshot>(doc)?.page, k)?
     let old = followed_page(from_doc<Page>(before)?, k)?
     old.components = visible_components(old.components)
     let then = Snapshot { page: old, template: k.template(old.template_id) ?? Template { id: "", name: "" }, component_types: k.component_types.clone() }
-    let sections = page_changes(then, live, k, choices()?, "When it was translated", "Live now")
+    let sections = page_changes(then, live, k, choices(ctx.site)?, "When it was translated", "Live now")
     let same = kit.html.when(!sections.any({ s => s.as_str().len() > 0 }), kit.html"<p class=\"empty\">No text has changed.</p>")
     screen(ctx, "Changes in ${live.title}", "/admin/translations", false, kit.html"""
         <header class="head"><a class="back" href="/admin/pages/$id" aria-label="Back to ${page.title}">${icon("back")}</a><h1>Changes in the ${language_name(ctx, live.language)} version</h1>
@@ -96,7 +96,7 @@ fn translations_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } f
     if all.len() < 2 { fail .Missing }
     let show = std.url.query_param(query, "show") ?? ""
     let l = list_query(query)
-    let rows = page_rows()?
+    let rows = page_rows(ctx.site)?
     let old = outdated_translations()?
     // The versions of each page, by the group they share, in the order of the first one's path.
     let groups: Vec<Vec<u64>> = []
@@ -112,7 +112,7 @@ fn translations_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } f
     let lines: Vec<kit.html.Html> = []
     for group in groups {
         // What a member can translate from: a page they may edit, or one that is live.
-        let sources = [i for i in group if ctx.actor.can_edit(rows[i].slug) || rows[i].live_slug is .Some(_)]
+        let sources = [i for i in group if ctx.actor.can_edit(rows[i].site, rows[i].slug) || rows[i].live_slug is .Some(_)]
         if sources.len() == 0 { continue }
         let source = rows[sources.find({ i => rows[i].id == rows[i].translation_group }) ?? sources[0]].id.clone()
         let misses = !all.all({ x => group.any({ i => language_code(all, rows[i].language) == x.code }) })
@@ -131,13 +131,13 @@ fn translations_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } f
             let r = rows[i].clone()
             let late = old.contains(r.id)
             let label = kit.html"<b>${r.title}</b><span class=\"path\">${r.slug}</span>"
-            let link = if ctx.actor.can_edit(r.slug) { kit.html"<a href=\"/admin/pages/${r.id}\">$label</a>" } else { kit.html"<div class=\"line-text\">$label</div>" }
+            let link = if ctx.actor.can_edit(r.site, r.slug) { kit.html"<a href=\"/admin/pages/${r.id}\">$label</a>" } else { kit.html"<div class=\"line-text\">$label</div>" }
             cells.push(kit.html"<td>$link<span class=\"chips\">${kit.html.when(late, kit.html"<span class=\"chip edited\">Outdated</span>")}${state_chips(r)}</span></td>")
         }
         lines.push(kit.html"<tr>$cells</tr>")
     }
-    let k = known()?
-    for row in sql"SELECT doc FROM items ORDER BY lower(name), id".query_as<DocRow>()? {
+    let k = known_on(ctx.site)?
+    for row in sql"SELECT doc FROM items WHERE site = ${ctx.site} ORDER BY lower(name), id".query_as<DocRow>()? {
         let item = from_doc<Item>(row.doc)?
         let .Some(def) = k.item_type(item.type_id) else { continue }
         let digest = item_digest(item, def)

@@ -82,6 +82,7 @@ SITEGORE_URL=http://localhost:3000 SITEGORE_API_KEY=local-development-api-key-ch
 - **History** of every published version, compared with the draft, and restored into it.
 - **Search** over drafts, shared content and files from anywhere in the admin, with Ctrl+K.
 - **Languages**: a page has a version per language, each with its own address, draft, review and publication. **Translations** lists what is missing, and what is outdated because the page it was translated from has been published with changes since. Shared content is translated field by field. A site with one language sees none of this. See [Languages](#languages).
+- **Several sites** in one installation, each with its own pages, addresses, languages, API keys and webhooks. The menu shows which site you are in and switches between them. An installation with one site shows none of this. See [Several sites](#several-sites).
 - **Shared content**, such as an author or product, written once and shown on many pages.
 - **Media** in the database, in a folder on disk, in an S3-compatible bucket such as AWS S3, Cloudflare R2 or Railway Buckets, or in Azure Blob Storage: images and PDFs up to 10 MB, recognised by content, not by name. See [media storage](docs/deployment.md#media-storage).
 - **Cropping**: in each place that shows an image, an editor can crop it and choose the point that must stay visible, from the form or on the page. The file stays as it is, and the same image can have another crop elsewhere. SiteGore also makes smaller versions of large images, so a phone need not load a full-size photo. See [Images](#images).
@@ -116,6 +117,26 @@ An administrator lists the languages under **Connected site**, main language fir
 - A field that links to a page leads to the version in the reader's language when that is live. It keeps the ID that the field holds.
 
 A path does not decide a page's language, but a new page takes that of the page above it. A link typed as an address, also in rich text, leads to the page it names even when that is in another language, and follows it when it moves. When a page goes live or offline, its webhook's `paths` include its other versions, because their answers name it.
+
+### Several sites
+
+An administrator adds a site with **Add another site** under **Connected site**. It starts with a draft of its start page. Then make a key for its website under **Connected site** while you are in that site.
+
+**A key belongs to the site it was made in and reads only that site.** Requests and answers are the same as before, so a website needs no filter and no change. The same path can be a page on each site. Keys, content and members from before the second site belong to the first one.
+
+| | |
+| --- | --- |
+| Each site has its own | pages, addresses and old addresses, languages, preview page, API keys, webhooks, deleted pages |
+| Every site shares | component types, templates, kinds of shared content, members, groups, structure keys |
+| You choose | shared content and files belong to one site, until you tick **Every site may use it** |
+
+- A template is offered on every site, unless you choose sites for it under **Structure**.
+- An editor gets paths on each site. A reviewer works on every site, or on those you tick. An administrator reaches all of them. Groups give both.
+- Shared content that every site may use is edited on the site it belongs to. Publish it after ticking the box: until then the other sites can use it in drafts, and their visitors do not get it. Publishing it updates every site that shows it and calls their webhooks. A path in its text or link fields leads to the site it belongs to, with that site's full address.
+- It stays available while another site uses it: taking that back is refused, with the names of the sites.
+- Pages do not move between sites, and the publish dialog offers only pages of the same site.
+- `GET /api/export` and `POST /api/import` take `site=<id>`, and mean the first site without it. The ID is in the address of the site's pages, as in `/admin?site=blog`, and `main` is the first one.
+- An agent lists the sites with `get_site` and names one as `site` in the tools that take it. Without it, the agent works on the first site its member works on.
 
 Answers come from memory until something live changes. Once a publish is answered, or its webhook sent, every server serves the new content, so a site never refetches an old page. Each answer has an `ETag`; send it back as `If-None-Match` and an unchanged page answers 304 without a body.
 

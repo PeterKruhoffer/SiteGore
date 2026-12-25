@@ -123,7 +123,7 @@ fn prepare(config: Config) -> str needs { Files, sql.Db, std.sys.Clock, std.sys.
     if config.structure_key.len() > 0 && config.structure_key.len() < 24 { return "SITEGORE_STRUCTURE_KEY needs at least 24 characters" }
     if config.structure_key.len() > 0 && config.structure_key == config.api_key { return "SITEGORE_STRUCTURE_KEY must not be the same key as SITEGORE_API_KEY" }
     environment_key("environment-structure", "SITEGORE_STRUCTURE_KEY", config.structure_key, "structure")?
-    if config.preview_url.len() > 0 { set_setting("preview_url", config.preview_url)? }
+    if config.preview_url.len() > 0 { set_preview_url("", config.preview_url)? }
     let mail_problem = configure_mail(mail_server(config)?, config.public_url)?
     if mail_problem.len() > 0 { return mail_problem }
     configure_oidc(config.oidc_issuer, config.oidc_client_id, config.oidc_client_secret, config.oidc_label)?

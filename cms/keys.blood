@@ -1,12 +1,13 @@
-/// API keys: what a site sends to read content. Only a key's hash is stored.
+/// API keys: what a site sends to read content, which is its own. Only a key's hash is stored.
 namespace sitegore
 
 @derive(sql.Row)
 pub struct KeyRow { id: str, name: str, scope: str, hint: str, created_by: str, created_at: i64, last_used_at: Option<i64> }
 
-pub fn list_keys(actor: Actor) -> Vec<KeyRow> needs { sql.Db } fails { sql.Error, Fault } {
+/// The keys that read `site`, and those for structure, which every site shares.
+pub fn list_keys(actor: Actor, site: str) -> Vec<KeyRow> needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
-    sql"SELECT id, name, scope, hint, created_by, created_at, last_used_at FROM api_keys ORDER BY created_at DESC".query_as<KeyRow>()?
+    sql"SELECT id, name, scope, hint, created_by, created_at, last_used_at FROM api_keys WHERE site = $site OR scope <> 'content' ORDER BY created_at DESC".query_as<KeyRow>()?
 }
 
 /// What a key may do: read content (`content`), only register component types (`components`), or
@@ -14,13 +15,13 @@ pub fn list_keys(actor: Actor) -> Vec<KeyRow> needs { sql.Db } fails { sql.Error
 pub const KEY_SCOPES: [str; 3] = ["content", "components", "structure"]
 
 /// Creates a key and returns it. It is never shown again.
-pub fn create_key(actor: Actor, name: str, scope: str = "content") -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+pub fn create_key(actor: Actor, site: str, name: str, scope: str = "content") -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     need_admin(actor)?
     if name.trim().len() == 0 { fail .Bad { message: "Name the site or app that will use the key" } }
     if !one_of(KEY_SCOPES, scope) { fail .Bad { message: "A key reads content, registers component types or keeps structure in Git" } }
     let key = "sg_${random_hex(24)}"
     store_key(random_hex(6), name.trim(), key, actor.id)?
-    let _ = sql"UPDATE api_keys SET scope = $scope WHERE hash = ${sha256_hex(key)}".exec()?
+    let _ = sql"UPDATE api_keys SET scope = $scope, site = ${if scope == "content" { site.clone() } else { "" }} WHERE hash = ${sha256_hex(key)}".exec()?
     key
 }
 
@@ -49,12 +50,12 @@ pub fn delete_key(actor: Actor, id: str) -> () needs { sql.Db } fails { sql.Erro
     if sql"DELETE FROM api_keys WHERE id = $id".exec()? == 0 { fail .Missing }
 }
 
-/// Whether a key with this hash exists and may read content. Notes when it was last used, to the minute.
-pub fn is_key(hash: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let .Some(id) = sql"SELECT id FROM api_keys WHERE hash = $hash AND scope = 'content'".scalar_opt<str>()? else { return false }
+/// The site that the key with this hash reads content from. Notes when it was last used, to the minute.
+pub fn key_site(hash: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(row) = sql"SELECT id, site AS value FROM api_keys WHERE hash = $hash AND scope = 'content'".query_opt<IdPair>()? else { return .None }
     let t = now()
-    let _ = sql"UPDATE api_keys SET last_used_at = $t WHERE id = $id AND (last_used_at IS NULL OR last_used_at < ${t - 60})".exec()?
-    true
+    let _ = sql"UPDATE api_keys SET last_used_at = $t WHERE id = ${row.id} AND (last_used_at IS NULL OR last_used_at < ${t - 60})".exec()?
+    .Some(row.value.clone())
 }
 
 @derive(sql.Row)

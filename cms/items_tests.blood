@@ -18,13 +18,13 @@ fn person_types() needs { sql.Db } fails { sql.Error, Fault } {
 }
 
 fn person(name: str, friend: str) -> Item needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    let item = create_item(boss(), "person", name)?
+    let item = create_item(boss(), "", "person", name)?
     if friend.len() > 0 { item.fields = refers_to("friend", friend) }
     save_item(boss(), move item)?
 }
 
 fn profile(slug: str, person_id: str) -> Page needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
-    let p = create_page(boss(), "Profile", slug, "profile")?
+    let p = create_page(boss(), "", "Profile", slug, "profile")?
     p.fields = refers_to("person", person_id)
     save_page(boss(), move p)?
 }
@@ -42,7 +42,7 @@ test "an item reaches a live page through another item, and only once it is live
                 start_clock()
                 seed()?
                 person_types()?
-                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let _ = create_webhook(boss(), "", "https://hooks.example/cms")?
                 let b = person("Bea", "")?
                 let a = person("Ann", b.id)?
                 let p = profile("/ann", a.id)?
@@ -51,10 +51,10 @@ test "an item reaches a live page through another item, and only once it is live
                 let _ = save_page(boss(), move with_alias)?
                 publish_now(p)?
                 publish_item(boss(), a.id, a.revision)?
-                let .Some(first) = live_content("/ann")? else { assert false; return }
+                let .Some(first) = live_content("", "/ann")? else { assert false; return }
                 assert item_ids(first) == [a.id.clone()]
                 publish_item(boss(), b.id, b.revision)?
-                let .Some(second) = live_content("/ann")? else { assert false; return }
+                let .Some(second) = live_content("", "/ann")? else { assert false; return }
                 assert item_ids(second).len() == 2
                 assert item_ids(second).contains(b.id)
                 // B's event names the page that shows it through A, with its alias.
@@ -66,11 +66,11 @@ test "an item reaches a live page through another item, and only once it is live
                 let draft = load_item(b.id)?
                 draft.name = "Bea, draft"
                 let _ = save_item(boss(), move draft)?
-                let .Some(third) = live_content("/ann")? else { assert false; return }
+                let .Some(third) = live_content("", "/ann")? else { assert false; return }
                 assert third.items.any({ i => i.name == "Bea" })
                 assert !third.items.any({ i => i.name == "Bea, draft" })
                 unpublish_item(boss(), b.id)?
-                let .Some(fourth) = live_content("/ann")? else { assert false; return }
+                let .Some(fourth) = live_content("", "/ann")? else { assert false; return }
                 assert item_ids(fourth) == [a.id.clone()]
             }
         }
@@ -96,14 +96,14 @@ test "items that refer to each other in a cycle resolve once each" {
                 publish_item(boss(), b.id, b.revision)?
                 let p = profile("/ann", a2.id)?
                 publish_now(p)?
-                let .Some(c) = live_content("/ann")? else { assert false; return }
+                let .Some(c) = live_content("", "/ann")? else { assert false; return }
                 assert c.items.len() == 2
                 assert pages_showing(b.id)?.len() == 1
                 let self_loop = person("Cy", "")?
                 self_loop.fields = refers_to("friend", self_loop.id)
                 let cy = save_item(boss(), move self_loop)?
                 publish_item(boss(), cy.id, cy.revision)?
-                assert resolve_items([cy.id.clone()], false)?.len() == 1
+                assert resolve_items([cy.id.clone()], false, audience("", "")?)?.len() == 1
             }
         }
     }
@@ -122,10 +122,10 @@ test "editors reach only the paths they were given" {
                 let ed = editor(["/blog"])
                 let about = page_at("About", "/about")?
                 let blogroll = page_at("Blogroll", "/blogroll")?
-                let mine = create_page(ed, "Post", "/blog/post", "standard")?
-                let _ = create_page(ed, "Blog", "/blog", "standard")?
-                assert [r.slug.clone() for r in list_pages(ed)?] == ["/blog", "/blog/post"]
-                let outside = try { let _ = create_page(ed, "X", "/x", "standard")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                let mine = create_page(ed, "", "Post", "/blog/post", "standard")?
+                let _ = create_page(ed, "", "Blog", "/blog", "standard")?
+                assert [r.slug.clone() for r in list_pages(ed, "")?] == ["/blog", "/blog/post"]
+                let outside = try { let _ = create_page(ed, "", "X", "/x", "standard")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert outside
                 // A shared prefix is not a grant.
                 let prefix = try { let _ = load_page(ed, blogroll.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
@@ -161,14 +161,14 @@ test "editors reach only the paths they were given" {
                 assert item_pub
                 // Structure, members, keys and other people's history and previews are out of reach.
                 assert try { let _ = list_members(ed)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
-                assert try { let _ = list_keys(ed)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
-                assert try { let _ = list_webhooks(ed)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert try { let _ = list_keys(ed, "")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
+                assert try { let _ = list_webhooks(ed, "")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert try { save_template(ed, Template { id: "mine", name: "Mine" })?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert try { delete_template(ed, "standard")?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert try { let _ = page_history(ed, about.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 assert try { let _ = preview_token(ed, about.id, true)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
                 let _ = preview_token(ed, mine.id, true)?
-                let pic = add_media(ed, "p.png", b"\x89PNG\r\n\x1a\nx")?
+                let pic = add_media(ed, "", "p.png", b"\x89PNG\r\n\x1a\nx")?
                 describe_media(ed, pic.id, "Mine to describe", "")?
                 let used = load_page(boss(), about.id)?
                 used.seo.image = .Some(pic.id.clone())
@@ -190,7 +190,7 @@ test "deletes refuse while something still uses the page, item or definition" {
                 start_clock()
                 seed()?
                 person_types()?
-                let _ = create_webhook(boss(), "https://hooks.example/cms")?
+                let _ = create_webhook(boss(), "", "https://hooks.example/cms")?
                 let parent = page_at("Parent", "/parent")?
                 let child = page_at("Child", "/parent/child")?
                 let below = try { delete_page(boss(), parent.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
@@ -225,20 +225,20 @@ test "deletes refuse while something still uses the page, item or definition" {
                 let lone = page_at("Lone", "/lone")?
                 publish_now(lone)?
                 delete_page(boss(), lone.id)?
-                assert live_content("/lone")? is .None
+                assert live_content("", "/lone")? is .None
                 // It comes back as a draft, once nothing else is at its path.
                 let taker = page_at("Taker", "/lone")?
                 let taken = try { let _ = restore_from_trash(boss(), lone.id)?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert taken
                 delete_page(boss(), taker.id)?
                 let _ = restore_from_trash(boss(), lone.id)?
-                assert load_page(boss(), lone.id)?.title == "Lone" && live_content("/lone")? is .None
-                assert [r.id.clone() for r in list_trash(boss())?] == [taker.id.clone()]
+                assert load_page(boss(), lone.id)?.title == "Lone" && live_content("", "/lone")? is .None
+                assert [r.id.clone() for r in list_trash(boss(), "")?] == [taker.id.clone()]
                 // Deleting one for good leaves the trash without it, and takes an administrator.
                 let refused = try { purge_from_trash(Actor { id: "rita", name: "Rita", role: .Reviewer, paths: [] }, taker.id)?; false } catch { Fault.Forbidden { .. } => true, _ => ? }
-                assert refused && list_trash(boss())?.len() == 1
+                assert refused && list_trash(boss(), "")?.len() == 1
                 purge_from_trash(boss(), taker.id)?
-                assert list_trash(boss())?.len() == 0 && load_page(boss(), lone.id)?.title == "Lone"
+                assert list_trash(boss(), "")?.len() == 0 && load_page(boss(), lone.id)?.title == "Lone"
                 assert event_kinds()?.contains("page.unpublished")
             }
         }
@@ -258,14 +258,14 @@ test "live items carry no unpublished flag, editing previews mark changed drafts
                 person_types()?
                 let a = person("Ann", "")?
                 publish_item(boss(), a.id, a.revision)?
-                let live = resolve_items([a.id.clone()], false)?
+                let live = resolve_items([a.id.clone()], false, audience("", "")?)?
                 assert !std.json.encode<Vec<PublishedItem>>(live).contains("unpublished")
-                let same = resolve_items([a.id.clone()], true)?
+                let same = resolve_items([a.id.clone()], true, audience("", "")?)?
                 assert same[0].unpublished is .None
                 let draft = load_item(a.id)?
                 draft.name = "Ann B"
                 let _ = save_item(boss(), move draft)?
-                let changed = resolve_items([a.id.clone()], true)?
+                let changed = resolve_items([a.id.clone()], true, audience("", "")?)?
                 assert std.json.encode<Vec<PublishedItem>>(changed).contains("\"unpublished\":true")
             }
         }
@@ -293,13 +293,13 @@ test "an editor's shared content goes live only through the submission a reviewe
                 a.name = "Ann B"
                 a = save_item(eddie, move a)?
                 let stale = try { decide_item_review(reviewer(), a.id, first.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
-                assert stale && resolve_items([a.id.clone()], false)?.len() == 0
+                assert stale && resolve_items([a.id.clone()], false, audience("", "")?)?.len() == 0
                 submit_item(eddie, a.id, a.revision)?
                 let replaced = try { decide_item_review(reviewer(), a.id, first.submission_id, true, "")?; false } catch { Fault.Conflict { .. } => true, _ => ? }
                 assert replaced
                 let .Some(second) = item_review_of(a.id)? else { assert false; return }
                 decide_item_review(reviewer(), a.id, second.submission_id, true, "")?
-                assert resolve_items([a.id.clone()], false)?[0].name == "Ann B"
+                assert resolve_items([a.id.clone()], false, audience("", "")?)?[0].name == "Ann B"
                 // Publishing past the queue leaves nothing waiting in it.
                 submit_item(eddie, a.id, a.revision)?
                 publish_item(boss(), a.id, a.revision)?

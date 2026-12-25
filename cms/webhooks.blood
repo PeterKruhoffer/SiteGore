@@ -16,13 +16,14 @@ pub struct Event {
     paths: Vec<str> = [],
 }
 
-fn announce(move event: Event) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+/// Tells the webhooks of `site`.
+fn announce(site: str, move event: Event) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     event.id = random_hex(16)
     event.occurred_at = now()
     let payload = std.json.encode<Event>(event)
     let _ = sql"""
         INSERT INTO deliveries(webhook_id, event_id, event, payload, created_at, next_at)
-        SELECT id, ${event.id}, ${event.event}, $payload, ${event.occurred_at}, ${event.occurred_at} FROM webhooks
+        SELECT id, ${event.id}, ${event.event}, $payload, ${event.occurred_at}, ${event.occurred_at} FROM webhooks WHERE site = $site
         """.exec()?
 }
 
@@ -37,22 +38,23 @@ struct DueRow { id: i64, url: str, secret: str, event_id: str, payload: str, att
 
 const MAX_ATTEMPTS: i64 = 10
 
-pub fn list_webhooks(actor: Actor) -> Vec<WebhookRow> needs { sql.Db } fails { sql.Error, Fault } {
+pub fn list_webhooks(actor: Actor, site: str) -> Vec<WebhookRow> needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
-    sql"SELECT id, url, created_at FROM webhooks ORDER BY created_at".query_as<WebhookRow>()?
+    sql"SELECT id, url, created_at FROM webhooks WHERE site = $site ORDER BY created_at".query_as<WebhookRow>()?
 }
 
-pub fn list_deliveries(actor: Actor) -> Vec<DeliveryRow> needs { sql.Db } fails { sql.Error, Fault } {
+pub fn list_deliveries(actor: Actor, site: str) -> Vec<DeliveryRow> needs { sql.Db } fails { sql.Error, Fault } {
     need_admin(actor)?
-    sql"SELECT d.id, w.url, d.event, d.created_at, d.attempts, d.next_at, d.delivered_at, d.error FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id ORDER BY d.id DESC LIMIT 50".query_as<DeliveryRow>()?
+    sql"SELECT d.id, w.url, d.event, d.created_at, d.attempts, d.next_at, d.delivered_at, d.error FROM deliveries d JOIN webhooks w ON w.id = d.webhook_id WHERE w.site = $site ORDER BY d.id DESC LIMIT 50".query_as<DeliveryRow>()?
 }
 
-/// Adds an endpoint and returns the secret that signs its deliveries.
-pub fn create_webhook(actor: Actor, url: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+/// Adds an endpoint for `site` and returns the secret that signs its deliveries.
+pub fn create_webhook(actor: Actor, site: str, url: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     need_admin(actor)?
+    let _ = site_of(site)?
     if !(url.starts_with("https://") || url.starts_with("http://")) || !sitegore.kit.is_safe_url(url) { fail .Bad { message: "Enter a full http:// or https:// address" } }
     let secret = random_hex(32)
-    let _ = sql"INSERT INTO webhooks(id, url, secret, created_at) VALUES(${random_hex(6)}, $url, $secret, ${now()})".exec()?
+    let _ = sql"INSERT INTO webhooks(id, site, url, secret, created_at) VALUES(${random_hex(6)}, $site, $url, $secret, ${now()})".exec()?
     secret
 }
 

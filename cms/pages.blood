@@ -19,22 +19,24 @@ pub struct PageRow {
     review: Option<str>,
     language: str,
     translation_group: str,
+    site: str,
 }
 
-/// Every page the actor may edit, in path order.
-pub fn list_pages(actor: Actor) -> Vec<PageRow> needs { sql.Db } fails { sql.Error } {
-    let rows = page_rows()?
-    rows.retain({ r => actor.can_edit(r.slug) })
+/// Every page of `site` that the actor may edit, in path order.
+pub fn list_pages(actor: Actor, site: str) -> Vec<PageRow> needs { sql.Db } fails { sql.Error } {
+    let rows = page_rows(site)?
+    rows.retain({ r => actor.can_edit(r.site, r.slug) })
     rows
 }
 
-/// Every page there is, in path order.
-fn page_rows() -> Vec<PageRow> needs { sql.Db } fails { sql.Error } {
+/// Every page of `site`, in path order.
+fn page_rows(site: str) -> Vec<PageRow> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
         SELECT p.id, p.slug, p.title, p.template_id, p.revision, p.published_revision, p.updated_at, p.updated_by,
-            s.slug AS live_slug, c.publish_at, s.unpublish_at, r.status AS review, p.language, p.translation_group
+            s.slug AS live_slug, c.publish_at, s.unpublish_at, r.status AS review, p.language, p.translation_group, p.site
         FROM pages p LEFT JOIN snapshots s ON s.page_id = p.id LEFT JOIN schedules c ON c.page_id = p.id
             LEFT JOIN reviews r ON r.page_id = p.id AND r.status <> 'approved'
+        WHERE p.site = $site
         """.query_as<PageRow>()?
     rows.sort_by { a, b => path_order(a.slug, b.slug) }
     rows
@@ -54,7 +56,7 @@ pub fn path_order(a: str, b: str) -> Ordering {
 pub fn load_page(actor: Actor, id: str) -> Page needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
     let page = from_doc<Page>(doc)?
-    if !actor.can_edit(page.slug) { fail .Forbidden { message: "You have no access to ${page.slug}" } }
+    if !actor.can_edit(page.site, page.slug) { fail .Forbidden { message: "You have no access to ${page.slug}" } }
     page
 }
 
@@ -80,17 +82,18 @@ fn set_published(id: str, revision: Option<i64>) -> () needs { sql.Db } fails { 
     let _ = sql"UPDATE pages SET doc = $next, published_revision = $revision WHERE id = $id".exec()?
 }
 
-pub fn create_page(actor: Actor, title: str, slug: str, template_id: str) -> Page
+pub fn create_page(actor: Actor, site: str, title: str, slug: str, template_id: str) -> Page
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
 {
     let page = Page {
         id: "${slug_or(title, "page")}-${random_hex(4)}",
         title: title.trim(), slug: slug.clone(), template_id: template_id.clone(), fields: empty_fields(), revision: 1,
-        language: language_above(slug)?,
+        language: language_above(site, slug)?, site: site.clone(),
     }
     if page.title.len() == 0 { fail .Bad { message: "Give the page a title" } }
-    let k = known()?
+    let k = known_on(site)?
     let .Some(template) = k.template(template_id) else { fail .Bad { message: "Choose a template" } }
+    if !template.serves(site) { fail .Bad { message: "The template ${template.name} is for other sites" } }
     page.fields = starting_fields(template.fields, k)
     page.components = starting_components(template, k)
     page.link_targets = find_targets(page_links(page, k.templates, k.component_types), [], k)?
@@ -103,31 +106,31 @@ pub fn create_page(actor: Actor, title: str, slug: str, template_id: str) -> Pag
 priv fn claim_paths(actor: Actor, page: Page, before: Option<Page>) -> () needs { sql.Db } fails { sql.Error, Fault } {
     claim_language(page)?
     check_path(page.slug)?
-    if !actor.can_edit(page.slug) { fail .Forbidden { message: "You have no access to ${page.slug}" } }
+    if !actor.can_edit(page.site, page.slug) { fail .Forbidden { message: "You have no access to ${page.slug}" } }
     let paths: Vec<str> = [page.slug.clone()]
     for alias in page.aliases {
         check_path(alias)?
         if paths.contains(alias) { fail .Bad { message: "$alias is listed twice" } }
         let had = match before { .Some(b) => b.aliases.contains(alias), .None => false }
-        if !had && !actor.can_edit(alias) { fail .Forbidden { message: "You have no access to $alias" } }
+        if !had && !actor.can_edit(page.site, alias) { fail .Forbidden { message: "You have no access to $alias" } }
         paths.push(alias.clone())
     }
     for path in paths {
-        if draft_holding(page.id, path)? is .Some(title) { fail .Conflict { message: "$path is already used by $title" } }
-        let taken = sql"SELECT title FROM snapshots WHERE page_id <> ${page.id} AND (slug = $path OR page_id IN (SELECT page_id FROM live_aliases WHERE path = $path))".scalar_opt<str>()?
+        if draft_holding(page.site, page.id, path)? is .Some(title) { fail .Conflict { message: "$path is already used by $title" } }
+        let taken = sql"SELECT title FROM snapshots WHERE page_id <> ${page.id} AND site = ${page.site} AND (slug = $path OR page_id IN (SELECT page_id FROM live_aliases WHERE site = ${page.site} AND path = $path))".scalar_opt<str>()?
         if taken is .Some(title) { fail .Conflict { message: "$path is still live as $title. Publish or unpublish that page first" } }
     }
 }
 
 /// The title of another page whose draft uses `path` as its path or an alias. Sorted, because with a
 /// bare `LIMIT 1` PostgreSQL may read every page instead of the two indexes.
-fn draft_holding(id: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT title FROM pages WHERE id <> $id AND (slug = $path OR aliases @> to_jsonb($path::text)) ORDER BY title LIMIT 1".scalar_opt<str>()?
+fn draft_holding(site: str, id: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT title FROM pages WHERE id <> $id AND site = $site AND (slug = $path OR aliases @> to_jsonb($path::text)) ORDER BY title LIMIT 1".scalar_opt<str>()?
 }
 
 /// Saves an edited draft. `page.revision` is the revision the edit started from. A changed path
 /// takes every page below it along. Undo brings back the draft it replaces, whoever saves. `k` is
-/// what [[known]] said earlier in this transaction, if it did.
+/// what [[known_on]] said about its site earlier in this transaction, if it did.
 pub fn save_page(actor: Actor, move page: Page, k: Option<Known> = .None) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let old = load_page(actor, page.id)?
     let saved = write_draft(actor, move page, k)?
@@ -138,32 +141,33 @@ pub fn save_page(actor: Actor, move page: Page, k: Option<Known> = .None) -> Pag
 fn write_draft(actor: Actor, move page: Page, k: Option<Known> = .None) -> Page needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let old = load_page(actor, page.id)?
     if old.revision != page.revision { fail .Conflict { message: "Someone else saved this page after you opened it. Reload to see their version" } }
-    let k = match k { .Some(before) => before, .None => known()? }
+    // A save never changes these, and a client that does not know them leaves them out.
+    page.language = old.language.clone()
+    page.translation_group = old.translation_group.clone()
+    page.site = old.site.clone()
+    let k = match k { .Some(before) => before, .None => known_on(page.site)? }
     convert_page_markup(mut page, k)
     for p in check_page(page, k) {
         if !p.missing { fail .Bad { message: p.message.clone() } }
     }
-    if page.slug != old.slug { move_below(actor, old.slug, page.slug, k)? }
+    if page.slug != old.slug { move_below(actor, old.site, old.slug, page.slug, k)? }
     claim_paths(actor, page, .Some(old.clone()))?
     page.revision = old.revision + 1
     page.published_revision = old.published_revision
-    // A save never changes these, and a client that does not know them leaves them out.
-    page.language = old.language.clone()
-    page.translation_group = old.translation_group.clone()
     page.link_targets = find_targets(page_links(page, k.templates, k.component_types), old.link_targets, k)?
     store_page(actor, page, k)?
     page
 }
 
-priv fn move_below(actor: Actor, from: str, to: str, k: Known) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+priv fn move_below(actor: Actor, site: str, from: str, to: str, k: Known) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     if from == "/" { fail .Bad { message: "The start page cannot move" } }
     if is_within(to, from) { fail .Bad { message: "A page cannot move below itself" } }
     check_path(to)?
-    for row in sql"SELECT doc FROM pages ORDER BY slug".query_as<DocRow>()? {
+    for row in sql"SELECT doc FROM pages WHERE site = $site ORDER BY slug".query_as<DocRow>()? {
         let child = from_doc<Page>(row.doc)?
         if child.slug == from || !is_within(child.slug, from) { continue }
         let next = "$to${child.slug[from.len()..]}"
-        if !actor.can_edit(child.slug) || !actor.can_edit(next) { fail .Forbidden { message: "Moving this page also moves ${child.slug}, which you have no access to" } }
+        if !actor.can_edit(child.site, child.slug) || !actor.can_edit(child.site, next) { fail .Forbidden { message: "Moving this page also moves ${child.slug}, which you have no access to" } }
         child.slug = next
         child.revision += 1
         claim_paths(actor, child, .Some(child.clone()))?
@@ -176,7 +180,7 @@ pub fn duplicate_page(actor: Actor, id: str) -> Page needs { sql.Db, std.sys.Clo
     let base = if page.slug == "/" { "/copy" } else { "${page.slug}-copy" }
     let slug = base.clone()
     let n: u64 = 2
-    while sql"SELECT id FROM pages WHERE slug = $slug".scalar_opt<str>()? is .Some(_) {
+    while sql"SELECT id FROM pages WHERE site = ${page.site} AND slug = $slug".scalar_opt<str>()? is .Some(_) {
         slug = "$base-$n"
         n += 1
     }
@@ -189,7 +193,7 @@ pub fn duplicate_page(actor: Actor, id: str) -> Page needs { sql.Db, std.sys.Clo
     page.published_revision = .None
     fresh_ids(mut page.components)
     claim_paths(actor, page, .None)?
-    store_page(actor, page, known()?)?
+    store_page(actor, page, known_on(page.site)?)?
     page
 }
 
@@ -198,13 +202,13 @@ pub fn duplicate_page(actor: Actor, id: str) -> Page needs { sql.Db, std.sys.Clo
 pub fn delete_page(actor: Actor, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     if !actor.is_admin() { fail .Forbidden { message: "Only administrators can delete pages" } }
     let page = load_page(actor, id)?
-    if sql.column<str>(sql"SELECT slug FROM pages WHERE id <> $id")?.any({ s => is_within(s, page.slug) }) {
+    if sql.column<str>(sql"SELECT slug FROM pages WHERE id <> $id AND site = ${page.site}")?.any({ s => is_within(s, page.slug) }) {
         fail .Conflict { message: "Move or delete the pages below ${page.slug} first" }
     }
     let users: Vec<str> = [if u.slug.len() > 0 { u.slug.clone() } else { u.name.clone() } for u in links_to(page)? if u.by_field]
     if users.len() > 0 { fail .Conflict { message: "Still linked from ${some_of(users)}" } }
     if page.published_revision is .Some(_) { unpublish_page(actor, id, "")? }
-    put_in_trash(actor, "page", id, page.title, page.slug, std.json.encode<Page>(page))?
+    put_in_trash(actor, page.site, "page", id, page.title, page.slug, std.json.encode<Page>(page))?
     let _ = sql"DELETE FROM pages WHERE id = $id".exec()?
 }
 

@@ -4,6 +4,14 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const csrf = () => $('meta[name="csrf"]').content;
+  /** Keeps a request on the site this page is about, whatever another tab does. */
+  const onSite = (path) => {
+    const site = $('meta[name="site"]')?.content;
+    if (!site) return path;
+    const url = new URL(path, location.href);
+    url.searchParams.set("site", site);
+    return url.pathname + url.search;
+  };
   const el = (tag, props = {}, ...children) => {
     const node = Object.assign(document.createElement(tag), props);
     node.append(...children);
@@ -121,6 +129,9 @@
       document.body.className = doc.body.className;
     }
     document.title = doc.title;
+    // A form can lead to another site, or add the second one.
+    $('meta[name="site"]')?.remove();
+    document.head.append(...$$('meta[name="site"]', doc));
     if (!samePage) history.pushState(null, "", new URL(url).pathname);
     start(document);
     if (samePage) {
@@ -953,7 +964,7 @@
       if (file.size > 10 * 1024 * 1024) { toast(`${file.name} is larger than 10 MB.`, true); continue; }
       toast(`Uploading ${file.name}…`);
       try {
-        const res = await posted(() => fetch(`/admin/media?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file, headers: { "X-CSRF": csrf(), Accept: "application/json", "Content-Type": "application/octet-stream" } }));
+        const res = await posted(() => fetch(onSite(`/admin/media?name=${encodeURIComponent(file.name)}`), { method: "POST", body: file, headers: { "X-CSRF": csrf(), Accept: "application/json", "Content-Type": "application/octet-stream" } }));
         if (!res.ok) { refused(res.status, parse(await res.text())); continue; }
         last = await res.json();
         toast(`Uploaded ${file.name}.`);
@@ -963,7 +974,7 @@
   };
 
   const refreshLibrary = async () => {
-    const doc = parse(await (await fetch(location.href)).text());
+    const doc = parse(await (await fetch(onSite(location.href))).text());
     $("#main").replaceWith($("#main", doc));
     start(document);
   };
@@ -1116,7 +1127,7 @@
   /** Opens the list at `url` in a dialog. Resolves to what `read` makes of the button that was pressed, or null.
    *  `more` gets the dialog's content and a function that chooses something else. */
   const pickFrom = async (url, className, read, more) => {
-    const res = await fetch(url);
+    const res = await fetch(onSite(url));
     const doc = parse(await res.text());
     if (!res.ok || !$("[data-list]", doc)) { refused(res.redirected ? 401 : res.status, doc); return null; }
     const content = el("div");
@@ -1322,7 +1333,8 @@
 
   let liveTimer, pathTimer, asked = 0;
   /** Shows the list that `url` gives in place of the one in `root`, a dialog or the page. */
-  const live = async (root, url) => {
+  const live = async (root, to) => {
+    const url = onSite(to);
     const turn = ++asked;
     try {
       const res = await fetch(url);
@@ -1360,7 +1372,7 @@
   const suggestPaths = async (typed) => {
     const list = $("#site-paths[data-search]");
     if (!list || !typed || /^https?:/.test(typed)) return;
-    const res = await fetch(`/admin/pick?kind=path&q=${encodeURIComponent(typed)}`).catch(() => null);
+    const res = await fetch(onSite(`/admin/pick?kind=path&q=${encodeURIComponent(typed)}`)).catch(() => null);
     if (res?.ok && !res.redirected) list.replaceChildren(...$$("option", parse(await res.text())));
   };
 

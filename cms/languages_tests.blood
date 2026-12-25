@@ -2,7 +2,7 @@
 namespace sitegore
 
 fn danish_and_english() needs { sql.Db } fails { sql.Error, Fault } {
-    save_languages(boss(), [Language { code: "da", name: "Dansk" }, Language { code: "en", name: "English" }])?
+    save_languages(boss(), "", [Language { code: "da", name: "Dansk" }, Language { code: "en", name: "English" }])?
 }
 
 test "a translation is outdated only once its source is published with other content" {
@@ -75,7 +75,7 @@ test "a page has one version per language, and a save keeps its language" {
                 assert kept.group() == shop.id
                 // The main language stores nothing.
                 assert !std.json.encode<Page>(load_page(boss(), shop.id)?).contains("language")
-                let removed: Option<bool> = try { save_languages(boss(), [Language { code: "da", name: "Dansk" }])?; true }
+                let removed: Option<bool> = try { save_languages(boss(), "", [Language { code: "da", name: "Dansk" }])?; true }
                 assert removed is .None
             }
         }
@@ -95,38 +95,38 @@ test "sites find a page's other versions and links lead to the reader's language
                 let about = page_at("Om os", "/om-os")?
                 publish_now(about)?
                 // One language: answers say nothing about languages.
-                let .Some(alone) = live_content("/om-os")? else { fail Fault.Missing }
+                let .Some(alone) = live_content("", "/om-os")? else { fail Fault.Missing }
                 let plain = std.json.encode<Content>(alone)
                 assert !plain.contains("language")
                 assert !plain.contains("translation")
 
                 danish_and_english()?
                 let en = create_translation(boss(), about.id, "en", "About us", "")?
-                assert live_content_in("/om-os", "en")? is .None
+                assert live_content_in("", "/om-os", "en")? is .None
                 publish_now(en)?
-                let .Some(danish) = live_content("/om-os")? else { fail Fault.Missing }
+                let .Some(danish) = live_content("", "/om-os")? else { fail Fault.Missing }
                 assert danish.language == "da"
                 assert danish.translations == [PageVersion { language: "en", id: en.id.clone(), slug: "/en/about-us", title: "About us" }]
-                let .Some(english) = live_content_in("/om-os", "en")? else { fail Fault.Missing }
+                let .Some(english) = live_content_in("", "/om-os", "en")? else { fail Fault.Missing }
                 assert english.page.id == en.id
                 assert english.translations[0].slug == "/om-os"
 
                 // A field that names the Danish page leads an English reader to the English one.
-                assert live_links([about.id.clone()], "en")? == [PageLink { id: about.id.clone(), slug: "/en/about-us", title: "About us" }]
-                assert live_links([about.id.clone()], "")?[0].slug == "/om-os"
+                assert live_links([about.id.clone()], audience("", "en")?)? == [PageLink { id: about.id.clone(), slug: "/en/about-us", title: "About us" }]
+                assert live_links([about.id.clone()], audience("", "")?)?[0].slug == "/om-os"
 
-                let listed = query_pages(Query { language: .Some("en") }, live_summaries()?)?
+                let listed = query_pages("", Query { language: .Some("en") }, live_summaries("")?)?
                 assert listed.total == 1
                 assert listed.pages[0].language == "en"
-                assert query_pages(Query {}, live_summaries()?)?.total == 2
-                assert search_live("q=about&language=en")?.total == 1
-                assert search_live("q=about&language=da")?.total == 0
+                assert query_pages("", Query {}, live_summaries("")?)?.total == 2
+                assert search_live("", "q=about&language=en")?.total == 1
+                assert search_live("", "q=about&language=da")?.total == 0
 
-                let hook = create_webhook(boss(), "https://example.com/hook")?
+                let hook = create_webhook(boss(), "", "https://example.com/hook")?
                 assert hook.len() > 0
                 unpublish_page(boss(), en.id, "")?
                 assert sql"SELECT payload FROM deliveries ORDER BY id DESC LIMIT 1".scalar<str>()?.contains("\"paths\":[\"/en/about-us\",\"/om-os\"]")
-                let .Some(after) = live_content("/om-os")? else { fail Fault.Missing }
+                let .Some(after) = live_content("", "/om-os")? else { fail Fault.Missing }
                 assert after.translations.len() == 0
             }
         }
@@ -153,7 +153,7 @@ test "links follow moved pages without making translations outdated" {
                 let en = create_translation(boss(), source.id, "en", "About us", "")?
                 publish_now(en)?
                 save_item_type(boss(), ItemType { id: "tip", name: "Tip", fields: [text_field("text", "Text", .Text), text_field("to", "To", .Url)] })?
-                let tip = create_item(boss(), "tip", "Tip")?
+                let tip = create_item(boss(), "", "tip", "Tip")?
                 tip.fields = values([("text", "Skriv"), ("to", "/kontakt")])
                 tip.translations = .Some([ItemTranslation { language: "en", fields: values([("text", "Write"), ("to", "/kontakt?lang=en")]) }])
                 tip = save_item(boss(), tip)?
@@ -163,7 +163,7 @@ test "links follow moved pages without making translations outdated" {
                 move_to(contact.id, "/skriv-til-os")?
                 publish_now(contact)?
                 assert live_links_in("/en/about-us")?[0] == "/skriv-til-os"
-                assert text_of(resolve_items([tip.id.clone()], false, "en")?[0].fields, "to") == "/skriv-til-os?lang=en"
+                assert text_of(resolve_items([tip.id.clone()], false, audience("", "en")?)?[0].fields, "to") == "/skriv-til-os?lang=en"
 
                 // The editor saves the addresses the form showed, which are new; the text is not.
                 let shown = followed_page(load_page(boss(), source.id)?, known()?)?
@@ -190,8 +190,8 @@ test "links follow moved pages without making translations outdated" {
                 // An old address leads to the version asked for, and other versions' answers change with it.
                 move_to(source.id, "/om")?
                 publish_now(source)?
-                assert alias_target_in("/om-os", "en")? == .Some("/en/about-us")
-                assert alias_target_in("/om-os", "da")? == .Some("/om")
+                assert alias_target_in("", "/om-os", "en")? == .Some("/en/about-us")
+                assert alias_target_in("", "/om-os", "da")? == .Some("/om")
                 assert version_paths(en)?.contains("/om-os")
             }
         }
@@ -212,20 +212,20 @@ test "shared content shows in the reader's language, and otherwise in the main o
                 save_item_type(boss(), ItemType { id: "author", name: "Author", fields: [
                     text_field("role", "Role", .Text, true), text_field("bio", "Bio", .Textarea), text_field("born", "Born", .Date),
                 ] })?
-                let made = create_item(boss(), "author", "Vera")?
+                let made = create_item(boss(), "", "author", "Vera")?
                 made.fields = values([("role", "Skribent"), ("bio", "Bor i Aarhus"), ("born", "1980-01-01")])
                 made.translations = .Some([ItemTranslation { language: "en", fields: values([("role", "Writer"), ("born", "1999-09-09")]) }])
                 let saved = save_item(boss(), made)?
                 publish_item(boss(), saved.id, saved.revision)?
 
-                let en = resolve_items([saved.id.clone()], false, "en")?[0]
+                let en = resolve_items([saved.id.clone()], false, audience("", "en")?)?[0]
                 assert en.name == "Vera"
                 assert text_of(en.fields, "role") == "Writer"
                 assert text_of(en.fields, "bio") == "Bor i Aarhus"
                 // A date is the same in every language, whatever a client sends.
                 assert text_of(en.fields, "born") == "1980-01-01"
-                assert text_of(resolve_items([saved.id.clone()], false)?[0].fields, "role") == "Skribent"
-                assert query_items(Query.parse("language=en&field.role=Writer", false)?, false)?.total == 1
+                assert text_of(resolve_items([saved.id.clone()], false, audience("", "")?)?[0].fields, "role") == "Skribent"
+                assert query_items("", Query.parse("language=en&field.role=Writer", false)?, false)?.total == 1
 
                 // A client from before languages leaves the translations out, which keeps them.
                 let plain = load_item(saved.id)?
@@ -235,7 +235,7 @@ test "shared content shows in the reader's language, and otherwise in the main o
                 let .Some(def) = known()?.item_type("author") else { fail Fault.Missing }
                 assert (kept.translations ?? []).len() == 1
                 assert (kept.translations ?? [])[0].source != item_digest(kept, def)
-                let cannot: Option<bool> = try { save_languages(boss(), [Language { code: "da", name: "Dansk" }])?; true }
+                let cannot: Option<bool> = try { save_languages(boss(), "", [Language { code: "da", name: "Dansk" }])?; true }
                 assert cannot is .None
             }
         }
@@ -255,7 +255,7 @@ test "a deleted translation comes back linked, and an import brings links along"
                 danish_and_english()?
                 let about = page_at("Om os", "/om-os")?
                 let en = create_translation(boss(), about.id, "en", "About us", "")?
-                let file = export_bundle(boss(), ["content"], "")?
+                let file = export_bundle(boss(), "", ["content"], "")?
                 delete_page(boss(), en.id)?
                 let _ = restore_from_trash(boss(), en.id)?
                 assert load_page(boss(), en.id)?.group() == about.id
@@ -267,7 +267,7 @@ test "a deleted translation comes back linked, and an import brings links along"
                 assert refused
                 delete_page(boss(), other.id)?
 
-                let plan = import_bundle(boss(), file.clone(), false)?
+                let plan = import_bundle(boss(), "", file.clone(), false)?
                 assert plan.changes.any({ c => c.id == en.id && c.change == "add" })
                 assert load_page(boss(), en.id)?.group() == about.id
                 let edited = load_page(boss(), about.id)?
@@ -277,7 +277,7 @@ test "a deleted translation comes back linked, and an import brings links along"
                 assert outdated_translations()?.contains(en.id)
 
                 file.pages[0].language = "de"
-                let unknown = try { let _ = import_bundle(boss(), file, false)?; false } catch { Fault.Bad { message } => message.contains("no language"), _ => false }
+                let unknown = try { let _ = import_bundle(boss(), "", file, false)?; false } catch { Fault.Bad { message } => message.contains("no language"), _ => false }
                 assert unknown
             }
         }
@@ -301,7 +301,7 @@ test "pages that exist already can be linked, and new pages take the language ab
                 publish_now(en)?
                 let _ = link_translation(boss(), da.id, en.id, "en")?
                 publish_now(en)?
-                let .Some(live) = live_content("/om-os")? else { fail Fault.Missing }
+                let .Some(live) = live_content("", "/om-os")? else { fail Fault.Missing }
                 assert live.translations.len() == 1
                 assert page_at("Team", "/about/team")?.language == "en"
                 assert page_at("Hold", "/om-os/hold")?.language == ""
@@ -312,7 +312,7 @@ test "pages that exist already can be linked, and new pages take the language ab
                 assert joined is .None
                 unlink_translation(boss(), en.id)?
                 publish_now(en)?
-                let .Some(alone) = live_content("/om-os")? else { fail Fault.Missing }
+                let .Some(alone) = live_content("", "/om-os")? else { fail Fault.Missing }
                 assert alone.translations.len() == 0
 
                 // An editor of the English pages translates what is live, but not others' drafts.
