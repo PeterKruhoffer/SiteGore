@@ -122,8 +122,7 @@ priv fn claim_paths(actor: Actor, page: Page, before: Option<Page>) -> () needs 
     }
     for path in paths {
         if draft_holding(page.site, page.id, path)? is .Some(title) { fail .Conflict { message: "$path is already used by $title" } }
-        let taken = sql"SELECT title FROM snapshots WHERE page_id <> ${page.id} AND site = ${page.site} AND (slug = $path OR page_id IN (SELECT page_id FROM live_aliases WHERE site = ${page.site} AND path = $path))".scalar_opt<str>()?
-        if taken is .Some(title) { fail .Conflict { message: "$path is still live as $title. Publish or unpublish that page first" } }
+        if live_holding(page.site, page.id, path)? is .Some(title) { fail .Conflict { message: "$path is still live as $title. Publish or unpublish that page first" } }
     }
 }
 
@@ -131,6 +130,16 @@ priv fn claim_paths(actor: Actor, page: Page, before: Option<Page>) -> () needs 
 /// bare `LIMIT 1` PostgreSQL may read every page instead of the two indexes.
 fn draft_holding(site: str, id: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
     sql"SELECT title FROM pages WHERE id <> $id AND site = $site AND (slug = $path OR aliases @> to_jsonb($path::text)) ORDER BY title LIMIT 1".scalar_opt<str>()?
+}
+
+/// The title of another page that is live at `path` or has it as a live alias. Two lookups, because
+/// with an `OR` across the tables PostgreSQL reads every live page.
+fn live_holding(site: str, id: str, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT title FROM snapshots WHERE site = $site AND slug = $path AND page_id <> $id
+        UNION ALL SELECT s.title FROM live_aliases a JOIN snapshots s ON s.page_id = a.page_id WHERE a.site = $site AND a.path = $path AND a.page_id <> $id
+        LIMIT 1
+        """.scalar_opt<str>()?
 }
 
 /// Saves an edited draft. `page.revision` is the revision the edit started from. A changed path
@@ -156,7 +165,7 @@ fn write_draft(actor: Actor, move page: Page, k: Option<Known> = .None) -> Page 
     for p in check_page(page, k) {
         if !p.missing { fail .Bad { message: p.message.clone() } }
     }
-    if page.slug != old.slug { move_below(actor, old.site, old.slug, page.slug, k)? }
+    if page.slug != old.slug { move_below(actor, page.id, old.site, old.slug, page.slug)? }
     claim_paths(actor, page, .Some(old.clone()))?
     page.revision = old.revision + 1
     page.published_revision = old.published_revision
@@ -165,19 +174,63 @@ fn write_draft(actor: Actor, move page: Page, k: Option<Known> = .None) -> Page 
     page
 }
 
-priv fn move_below(actor: Actor, site: str, from: str, to: str, k: Known) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+/// A page below one that moves, as PostgreSQL gets it.
+@derive(std.Json)
+struct Moving { id: str, path: str, revision: i64, doc: str }
+
+@derive(sql.Row)
+struct HolderRow { id: str, title: str, path: str, by_alias: bool, live: bool }
+
+/// Moves the drafts below `from` to below `to`. The paths are checked together before anything is
+/// stored, because looking for one path gets slower with every page the transaction has stored.
+priv fn move_below(actor: Actor, id: str, site: str, from: str, to: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     if from == "/" { fail .Bad { message: "The start page cannot move" } }
     if is_within(to, from) { fail .Bad { message: "A page cannot move below itself" } }
     check_path(to)?
-    for row in sql"SELECT doc FROM pages WHERE site = $site ORDER BY slug".query_as<DocRow>()? {
+    let moving: Vec<Moving> = []
+    let leaving = Set.new<str>()
+    let _ = leaving.insert(id.clone())
+    for row in sql"SELECT doc FROM pages WHERE site = $site AND starts_with(slug, $from || '/') ORDER BY slug".query_as<DocRow>()? {
         let child = from_doc<Page>(row.doc)?
-        if child.slug == from || !is_within(child.slug, from) { continue }
         let next = "$to${child.slug[from.len()..]}"
-        if !actor.can_edit(child.site, child.slug) || !actor.can_edit(child.site, next) { fail .Forbidden { message: "Moving this page also moves ${child.slug}, which you have no access to" } }
-        child.slug = next
+        if !actor.can_edit(site, child.slug) || !actor.can_edit(site, next) { fail .Forbidden { message: "Moving this page also moves ${child.slug}, which you have no access to" } }
+        check_path(next)?
+        if child.aliases.contains(next) { fail .Bad { message: "$next is listed twice" } }
+        child.slug = next.clone()
         child.revision += 1
-        claim_paths(actor, child, .Some(child.clone()))?
-        store_page(actor, child, k)?
+        let _ = leaving.insert(child.id.clone())
+        moving.push(Moving { id: child.id.clone(), path: next, revision: child.revision, doc: std.json.encode<Page>(child) })
+    }
+    if moving.len() == 0 { return }
+    refuse_held(site, moving, leaving)?
+    let at = now()
+    let start: u64 = 0
+    while start < moving.len() {
+        let end = std.num.min(start + 100, moving.len())
+        let some = std.json.encode<Vec<Moving>>([moving[i].clone() for i in start..end])
+        let _ = sql"""
+            UPDATE pages p SET slug = m.path, doc = m.doc, revision = m.revision, updated_at = $at, updated_by = ${actor.id}
+            FROM jsonb_to_recordset($some::jsonb) AS m(id TEXT, path TEXT, revision BIGINT, doc TEXT) WHERE p.id = m.id
+            """.exec()?
+        start = end
+    }
+}
+
+/// Refuses paths that another draft or live page has. The drafts in `leaving` give up their own path.
+priv fn refuse_held(site: str, moving: Vec<Moving>, leaving: Set<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let wanted = std.json.encode<Vec<Moving>>([Moving { doc: "", ..m.clone() } for m in moving])
+    let holders = sql"""
+        WITH w AS MATERIALIZED (SELECT id, path FROM jsonb_to_recordset($wanted::jsonb) AS r(id TEXT, path TEXT))
+        SELECT p.id, p.title, w.path, false AS by_alias, false AS live FROM w JOIN pages p ON p.site = $site AND p.slug = w.path WHERE p.id <> w.id
+        UNION ALL SELECT p.id, p.title, w.path, true, false FROM pages p CROSS JOIN LATERAL jsonb_array_elements_text(p.aliases) AS a(path) JOIN w ON w.path = a.path
+            WHERE p.site = $site AND p.aliases <> '[]' AND p.id <> w.id
+        UNION ALL SELECT s.page_id, s.title, w.path, false, true FROM w JOIN snapshots s ON s.site = $site AND s.slug = w.path WHERE s.page_id <> w.id
+        UNION ALL SELECT s.page_id, s.title, w.path, true, true FROM w JOIN live_aliases a ON a.site = $site AND a.path = w.path JOIN snapshots s ON s.page_id = a.page_id WHERE a.page_id <> w.id
+        ORDER BY live, path, title
+        """.query_as<HolderRow>()?
+    for h in holders {
+        if h.live { fail .Conflict { message: "${h.path} is still live as ${h.title}. Publish or unpublish that page first" } }
+        if h.by_alias || !leaving.contains(h.id) { fail .Conflict { message: "${h.path} is already used by ${h.title}" } }
     }
 }
 

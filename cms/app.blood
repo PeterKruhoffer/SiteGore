@@ -100,15 +100,19 @@ fn change(req: http.Request, pattern: str) -> http.Response needs { Files, sql.D
     if session_of(req)? is .None { return admin(req, pattern)? }
     let id = sql.Db.begin(.Immediate)?
     let done = false
+    let live_changed = false
     defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
     let out = provide { sql.InTx(id) } {
         // An upload touches nothing else, and storing it can take as long as a bucket elsewhere does.
         if pattern != "/admin/media" { lock()? }
-        admin(req, pattern)?
+        let before = live_version()?
+        let page = admin(req, pattern)?
+        live_changed = live_version()? != before
+        page
     }
     sql.Db.commit(id)?
     done = true
-    settle()
+    if live_changed { settle() }
     out
 }
 

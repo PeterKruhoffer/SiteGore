@@ -116,8 +116,7 @@ priv fn go_live(actor_id: str, move snap: Snapshot, unpublish_at: Option<i64>, v
 /// Refuses paths another page is live at.
 priv fn refuse_taken(site: str, id: str, paths: Vec<str>) -> () needs { sql.Db } fails { sql.Error, Fault } {
     for path in paths {
-        let taken = sql"SELECT title FROM snapshots WHERE page_id <> $id AND site = $site AND (slug = $path OR page_id IN (SELECT page_id FROM live_aliases WHERE site = $site AND path = $path))".scalar_opt<str>()?
-        if taken is .Some(title) { fail .Conflict { message: "$path is already live as $title" } }
+        if live_holding(site, id, path)? is .Some(title) { fail .Conflict { message: "$path is already live as $title" } }
     }
 }
 

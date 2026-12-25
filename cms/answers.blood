@@ -36,11 +36,15 @@ pub fn no_answers() -> std.sync.Mutex<Answers> fails { cache.Error } {
     std.sync.Mutex.new<Answers>(Answers { kept, keys: Map.new(), pages: Map.new(), version: -1, looked_at: .None })
 }
 
+/// Goes up with every change to what visitors get. Inside a transaction it counts that one's changes,
+/// so someone who saw it before and after making a change knows whether to [[settle]].
+pub fn live_version() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT version FROM live_version".scalar<i64>()? }
+
 /// Forgets everything if something live changed. Returns the version that answers now count for.
 pub fn Answers.refresh(mut a: Answers) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let t = std.sys.Clock.now()
     if a.looked_at is .Some(at) { if t - at < SETTLE.ns.to_u64() { return a.version } }
-    let version = sql"SELECT version FROM live_version".scalar<i64>()?
+    let version = live_version()?
     a.looked_at = .Some(t)
     if version != a.version {
         a.kept.clear()
@@ -77,5 +81,5 @@ pub fn Answers.keep(mut a: Answers, version: i64, target: str, answer: Answer) {
     let _ = a.kept.put_weighted(target.clone(), answer.clone(), target.len() + answer.body.len())
 }
 
-/// Waits until every server has noticed a change that was just committed.
+/// Waits until every server has noticed a change to live content that was just committed.
 pub fn settle() needs { std.sys.Clock } { std.sys.Clock.sleep(SETTLE) }

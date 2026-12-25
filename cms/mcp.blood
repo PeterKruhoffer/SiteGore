@@ -260,17 +260,21 @@ priv fn locked_tool(agent: Agent, name: str, args: std.json.Value) -> str needs 
     let dry_run = flag_arg(args, "dry_run")?
     let id = sql.Db.begin(.Immediate)?
     let done = false
+    let live_changed = false
     defer { if !done { let _ = (try sql.Db.rollback(id)).ok() } }
     let out = provide { sql.InTx(id) } {
         lock()?
-        write_tool(agent.actor, name, args)?
+        let before = live_version()?
+        let answer = write_tool(agent.actor, name, args)?
+        live_changed = live_version()? != before
+        answer
     }
     if one_of(ADMIN_TOOLS, name) && dry_run {
         return "{\"dry_run\":true,\"saved\":false,\"would_save\":$out}"
     }
     sql.Db.commit(id)?
     done = true
-    settle()
+    if live_changed { settle() }
     out
 }
 

@@ -129,6 +129,61 @@ test "moving a page takes the pages below it along, live paths stay until public
     }
 }
 
+test "a section moves only when every page below it finds its new path free" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            provide { std.sys.Clock.Test } {
+                start_clock()
+                seed()?
+                let a = page_at("A", "/a")?
+                let b = page_at("B", "/a/b")?
+                let nested = page_at("Nested", "/a/b/b")?
+                // Taken by a draft's path, a draft's alias and a page that has left it only in its draft.
+                let _ = page_at("Path", "/one/b")?
+                let alias = page_at("Alias", "/elsewhere")?
+                alias.aliases = ["/two/b/b"]
+                let _ = save_page(boss(), move alias)?
+                let live = page_at("Live", "/three/b")?
+                publish_now(live)?
+                let left = load_page(boss(), live.id)?
+                left.slug = "/gone"
+                let _ = save_page(boss(), move left)?
+                for (to, by) in [("/one", "Path"), ("/two", "Alias"), ("/three", "Live")] {
+                    let moving = load_page(boss(), a.id)?
+                    moving.slug = to.clone()
+                    let why = try { let _ = save_page(boss(), move moving)?; "" } catch { Fault.Conflict { message } => message, _ => ? }
+                    assert why.contains(by)
+                    assert load_page(boss(), b.id)?.slug == "/a/b"
+                }
+                // A page may take the path that the one above it leaves in the same move.
+                let gone = load_page(boss(), a.id)?
+                gone.slug = "/away"
+                let _ = save_page(boss(), move gone)?
+                let up = load_page(boss(), b.id)?
+                up.slug = "/away/c"
+                let _ = save_page(boss(), move up)?
+                assert load_page(boss(), nested.id)?.slug == "/away/c/b"
+                let again = load_page(boss(), b.id)?
+                again.slug = "/b"
+                let _ = save_page(boss(), move again)?
+                assert load_page(boss(), nested.id)?.slug == "/b/b"
+                let top = page_at("Top", "/t/t")?
+                let below = page_at("Below", "/t/t/t")?
+                top.slug = "/t"
+                // The child passes over the path of its parent, which only one transaction allows.
+                let tx = sql.Db.begin(.Immediate)?
+                let top_is = provide { sql.InTx(tx) } { save_page(boss(), move top)?.slug }
+                sql.Db.commit(tx)?
+                assert top_is == "/t" && load_page(boss(), below.id)?.slug == "/t/t"
+            }
+        }
+    }
+}
+
 test "two draft pages can swap paths through a third" {
     provide { std.sys.Host } {
         let pool = scratch_pool()?
