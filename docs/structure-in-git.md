@@ -47,7 +47,7 @@ A GitHub Actions job in your website's repository, with the key as a secret. It 
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: docker build -t sitegore https://github.com/PeterKruhoffer/SiteGore.git
+      - run: docker build -t sitegore https://github.com/PeterKruhoffer/SiteGore.git#main
       - run: docker run --rm -e SITEGORE_URL -e SITEGORE_STRUCTURE_KEY --volume "$PWD/structure:/structure" sitegore sitegore push /structure
         env:
           SITEGORE_URL: https://cms.example.com
