@@ -6,7 +6,7 @@ SiteGore works and is tested, but it is young, and so is the language it is writ
 
 ## Blood is an early alpha
 
-- **A new version of Blood may refuse SiteGore's code.** SiteGore is pinned to Blood 0.0.22, which the build downloads and checks by its hash. If Blood changes course or stops, somebody has to carry SiteGore along or stay on that version.
+- **A new version of Blood may refuse SiteGore's code.** SiteGore is pinned to Blood 0.0.23, which the build downloads and checks by its hash. If Blood changes course or stops, somebody has to carry SiteGore along or stay on that version.
 - **Nobody outside the Blood project has audited its cryptography.** It protects passwords (Argon2id), TLS connections, and single sign-on (RSA and ECDSA).
 - **A bug such as a number overflow stops a whole process**, not one request. The CMS runs several and starts a stopped one again at once, so the requests that one was answering fail and the others go on. See [Workers](how-it-runs.md#workers).
 - **SiteGore carries its own copy of Blood's HTTP package**, with a higher limit for headers, because Blood has no setting for it. Fixes to Blood's package reach SiteGore only when somebody copies them.

@@ -24,17 +24,21 @@ pub const TABLE_STYLE: str = "overflow-x:auto"
 /// `value` as HTML with all text escaped. Links and icons under `/media/` get `cms_url` in front,
 /// because the CMS serves those files. `icons` are the field's, from its definition; an icon not
 /// among them is left out. A value that is not a rich-text document shows as plain paragraphs.
-pub fn rich_text_html(value: str, cms_url: str, icons: Vec<RichIcon> = []) -> http.SafeHtml {
-    let out = http.HtmlBuf.new()
+pub fn rich_text_html(value: str, cms_url: str, icons: Vec<RichIcon> = []) -> html.Html {
+    let out = ""
     if value.starts_with("{") {
         let doc = std.json.Value.parse(value) ?? std.json.Value.Null
         push_children(mut out, doc, cms_url, icons, 0)
     } else {
         for line in value.lines() {
-            if line.trim().len() > 0 { out.elem("p", [], line) }
+            if line.trim().len() > 0 {
+                out.push("<p>")
+                html.escape_into(mut out, line)
+                out.push("</p>")
+            }
         }
     }
-    out.finish()
+    html.Html.trusted(move out)
 }
 
 /// `value` as one line of plain text, for excerpts and search. Icons are left out, or written as
@@ -88,35 +92,56 @@ pub fn children_of(node: std.json.Value) -> Vec<std.json.Value> {
     out
 }
 
+/// Starts an element. Blood's own `html.Buffer` leaves out every `style`, which icons and tables need.
+/// Values are escaped; the caller checks an address with [[is_safe_url]] first.
+priv fn open_tag(mut out: str, tag: str, attrs: [(str, str)]) {
+    out.push("<")
+    out.push(tag)
+    for i in 0..attrs.len() {
+        out.push(" ")
+        out.push(attrs[i].0)
+        out.push("=\"")
+        html.escape_into(mut out, attrs[i].1)
+        out.push("\"")
+    }
+    out.push(">")
+}
+
+priv fn close_tag(mut out: str, tag: str) {
+    out.push("</")
+    out.push(tag)
+    out.push(">")
+}
+
 /// A table in a box that scrolls. A header cell says what it heads, for screen readers: its column
 /// in a first row of only header cells, its row anywhere else.
-priv fn push_table(mut out: http.HtmlBuf, table: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
+priv fn push_table(mut out: str, table: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
     // The tab stop lets a keyboard scroll the box in browsers that give it none.
-    out.open("div", [("data-site-table", ""), ("tabindex", "0"), ("style", TABLE_STYLE)])
-    out.open("table", [])
-    out.open("tbody", [])
+    open_tag(mut out, "div", [("data-site-table", ""), ("tabindex", "0"), ("style", TABLE_STYLE)])
+    open_tag(mut out, "table", [])
+    open_tag(mut out, "tbody", [])
     let rows = children_of(table)
     for r in 0..rows.len() {
         if type_of(rows[r]) != "tableRow" { continue }
         let cells = children_of(rows[r])
         let heads_columns = r == 0 && cells.all({ c => type_of(c) == "tableHeader" })
-        out.open("tr", [])
+        open_tag(mut out, "tr", [])
         for cell in cells {
             let kind = type_of(cell)
             if kind != "tableHeader" && kind != "tableCell" { continue }
             let tag = if kind == "tableHeader" { "th" } else { "td" }
-            if kind == "tableHeader" { out.open("th", [("scope", if heads_columns { "col" } else { "row" })]) } else { out.open("td", []) }
+            if kind == "tableHeader" { open_tag(mut out, "th", [("scope", if heads_columns { "col" } else { "row" })]) } else { open_tag(mut out, "td", []) }
             push_children(mut out, cell, cms_url, icons, depth + 2)
-            out.close(tag)
+            close_tag(mut out, tag)
         }
-        out.close("tr")
+        close_tag(mut out, "tr")
     }
-    out.close("tbody")
-    out.close("table")
-    out.close("div")
+    close_tag(mut out, "tbody")
+    close_tag(mut out, "table")
+    close_tag(mut out, "div")
 }
 
-priv fn push_children(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
+priv fn push_children(mut out: str, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
     if depth > MAX_RICH_DEPTH { return }
     if node.get_view("content") is .Some(children) {
         for i in 0..children.len() {
@@ -125,14 +150,14 @@ priv fn push_children(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str,
     }
 }
 
-priv fn push_node(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
+priv fn push_node(mut out: str, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>, depth: u64) {
     let kind = type_of(node)
     if kind == "text" || kind == "icon" {
         push_inline(mut out, node, cms_url, icons)
         return
     }
     if kind == "hardBreak" {
-        out.raw("<br>")
+        out.push("<br>")
         return
     }
     if kind == "table" {
@@ -146,9 +171,9 @@ priv fn push_node(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, ico
         else if kind == "listItem" { "li" }
         else if kind == "blockquote" { "blockquote" }
         else { return }
-    out.open(tag, [])
+    open_tag(mut out, tag, [])
     push_children(mut out, node, cms_url, icons, depth)
-    out.close(tag)
+    close_tag(mut out, tag)
 }
 
 pub fn heading_level(node: std.json.Value) -> i64 {
@@ -178,7 +203,7 @@ pub fn mark_href(mark: std.json.Value) -> str {
 priv fn from_cms(url: str, cms_url: str) -> str { if url.starts_with("/media/") { "$cms_url$url" } else { url.clone() } }
 
 /// A text or an icon, inside its marks.
-priv fn push_inline(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>) {
+priv fn push_inline(mut out: str, node: std.json.Value, cms_url: str, icons: Vec<RichIcon>) {
     let picture = icons.find({ i => i.id == icon_id(node) && is_safe_src(i.src) })
     if type_of(node) == "icon" && picture is .None { return }
     let opened: Vec<str> = []
@@ -189,7 +214,7 @@ priv fn push_inline(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, i
             if kind == "link" {
                 let href = mark_href(mark)
                 if !is_safe_url(href) { continue }
-                out.open("a", [("href", from_cms(href, cms_url))])
+                open_tag(mut out, "a", [("href", from_cms(href, cms_url))])
                 opened.push("a")
                 continue
             }
@@ -198,15 +223,15 @@ priv fn push_inline(mut out: http.HtmlBuf, node: std.json.Value, cms_url: str, i
                 else if kind == "underline" { "u" }
                 else if kind == "strike" { "s" }
                 else { continue }
-            out.open(tag, [])
+            open_tag(mut out, tag, [])
             opened.push(tag.clone())
         }
     }
     if picture is .Some(i) {
-        out.open("img", [("data-site-icon", i.id), ("src", from_cms(i.src, cms_url)), ("alt", i.label), ("style", ICON_STYLE)])
-    } else if node.get_view("text") is .Some(text) { out.text(text.as_str() ?? "") }
+        open_tag(mut out, "img", [("data-site-icon", i.id), ("src", from_cms(i.src, cms_url)), ("alt", i.label), ("style", ICON_STYLE)])
+    } else if node.get_view("text") is .Some(text) { html.escape_into(mut out, text.as_str() ?? "") }
     opened.reverse()
-    for tag in opened { out.close(tag) }
+    for tag in opened { close_tag(mut out, tag) }
 }
 
 priv fn push_plain(mut out: str, node: std.json.Value, name_icons: bool, depth: u64) {

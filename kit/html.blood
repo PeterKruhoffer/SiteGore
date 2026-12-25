@@ -48,10 +48,14 @@ pub fn Html.trusted(move text: str) -> Html { Html { text } }
 
 pub fn Html.as_str(h: Html) -> view str { h.text }
 
+pub fn Html.into_str(move h: Html) -> str {
+    let Html { text } = move h
+    text
+}
+
 /// `h` when `yes`, else nothing.
 pub fn when(yes: bool, move h: Html) -> Html { if yes { h } else { none() } }
 
 pub fn Html.page(move h: Html, status: u16) -> http.Response {
-    let Html { text } = move h
-    http.Response.html(status, http.SafeHtml.raw_trusted(move text))
+    http.Response { status, content_type: "text/html; charset=utf-8", headers: "", body: .Text(h.into_str()) }
 }

@@ -12,10 +12,10 @@ version=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' "$(dirname "$0")/../work
 root=${BLOOD_HOME:-$HOME/.blood}
 
 case "$version" in
-  0.0.22)
-    installer_sha256=1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd
-    x86_64_sha256=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
-    arm64_sha256=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+  0.0.23)
+    installer_sha256=efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+    x86_64_sha256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+    arm64_sha256=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
     ;;
   *)
     echo "install-blood: no pinned hashes for Blood '$version'; add them to $0" >&2

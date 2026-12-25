@@ -8,6 +8,7 @@ test "rich text renders marks, lists and links, and escapes text" {
 test "unsafe links keep their text and lose the link" {
     let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"link","attrs":{"href":"javascript:alert(1)"}}]}]}]}"#
     assert rich_text_html(doc, "").as_str() == "<p>x</p>"
+    assert rich_text_html(doc.replace("javascript:alert(1)", "tel:+45112"), "").as_str() == r#"<p><a href="tel:+45112">x</a></p>"#
     assert !is_safe_url("//evil.example") && !is_safe_url("java\nscript:x") && is_safe_url("/about#team")
 }
 
