@@ -119,6 +119,24 @@ test "an agent learns nothing about pages and sites its member does not work on"
             assert moved.contains("/news/links") && !moved.contains("\"/links\"")
             let _ = tool_refusal(bea, "set_fields", "{\"page_id\":\"${main_page.id}\",\"revision\":1,\"title\":\"x\"}")?
 
+            // An ID that leads elsewhere tells neither where the thing is nor whose it is.
+            let secret = sql"SELECT id FROM pages WHERE slug = '/secret'".scalar<str>()?
+            for id in [secret, main_page.id] {
+                for name in ["get_history", "preview_link", "mark_translated"] {
+                    let why = tool_refusal(bea, name, "{\"page_id\":\"$id\"}")?
+                    assert !why.contains("/secret") && !why.contains("/news") && !why.contains("Main")
+                }
+                let why = tool_refusal(bea, "create_translation", "{\"page_id\":\"$id\",\"language\":\"da\",\"title\":\"x\"}")?
+                assert !why.contains("/secret") && !why.contains("Main")
+            }
+            // Shared content for every site can be read there, but not what its own people say about it.
+            let loan = person("Loan", "")?
+            let _ = sql"UPDATE items SET doc = (doc::jsonb || '{\"all_sites\":true}')::text WHERE id = ${loan.id}".exec()?
+            submit_item(boss(), loan.id, loan.revision)?
+            assert tool_answer(both, "get_item", "{\"id\":\"${loan.id}\"}")?.get_view("review") is .Some(_)
+            assert tool_answer(bea, "get_item", "{\"id\":\"${loan.id}\"}")?.get_view("review") is .None
+            assert !tool_refusal(bea, "submit_item", "{\"id\":\"${loan.id}\",\"revision\":${loan.revision}}")?.contains("Main")
+
             // With one site there is nothing to name; with two, the agent has to.
             let one = tool_answer(bea, "create_page", "{\"title\":\"N\",\"path\":\"/news/n\",\"template_id\":\"standard\"}")?
             assert text_of(member(one, "page"), "site") == blog && text_of(member(one, "page"), "site_name") == "Blog"
@@ -153,6 +171,10 @@ test "an agent finds what needs work, and sends a page and its shared content fo
 
             // One page that cannot go stops them all.
             let shared = "\"with_shared\":[{\"id\":\"${ann.id}\",\"revision\":${ann.revision}}]"
+            // A time that cannot be read is refused, and does not mean at once.
+            for time in ["\"publish_at\":\"2027-01-01T10:00:00Z\"", "\"unpublish_at\":1.5"] {
+                assert tool_refusal(token, "submit_for_review", "{\"page_id\":\"${page.id}\",\"revision\":${page.revision},$time}")?.contains("Unix seconds")
+            }
             let _ = tool_refusal(token, "submit_for_review", "{\"page_id\":\"${page.id}\",\"revision\":${page.revision},$shared,\"with_below\":[{\"page_id\":\"${gap.id}\",\"revision\":${gap.revision}}]}")?
             assert review_of(page.id)? is .None && item_review_of(ann.id)? is .None
             // Without the shared content it goes, and says what is missing.

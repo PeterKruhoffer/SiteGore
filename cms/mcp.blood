@@ -276,12 +276,16 @@ priv fn locked_tool(agent: Agent, name: str, args: std.json.Value) -> str needs 
 
 priv fn arg(args: std.json.Value, name: str) -> str { text_of(args, name) }
 
-priv fn arg_time(args: std.json.Value, name: str) -> Option<i64> {
-    if args.get_view(name) is .Some(v) { v.as_i64() } else { .None }
+/// A whole number, if there is one. Anything else is refused: a time sent as text must not become no time at all.
+priv fn arg_number(args: std.json.Value, name: str, what: str = "a whole number") -> Option<i64> fails { Fault } {
+    let value = member(args, name)
+    if value.is_null() { return .None }
+    let .Some(n) = value.as_i64() else { fail .Bad { message: "$name must be $what. Nothing was changed" } }
+    .Some(n)
 }
 
 priv fn arg_revision(args: std.json.Value) -> i64 fails { Fault } {
-    let .Some(r) = arg_time(args, "revision") else { fail .Bad { message: "Send the revision you read, as a number" } }
+    let .Some(r) = arg_number(args, "revision")? else { fail .Bad { message: "Send the revision you read, as a number" } }
     r
 }
 

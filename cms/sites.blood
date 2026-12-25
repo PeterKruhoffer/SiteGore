@@ -178,8 +178,8 @@ pub fn Actor.can_publish(a: Actor, site: str) -> bool { a.role != .Editor && a.c
 pub fn open_sites(actor: Actor) -> Vec<Site> needs { sql.Db } fails { sql.Error, Fault } { [s.clone() for s in sites()? if actor.can_open(s.id)] }
 
 pub fn need_site(actor: Actor, site: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
-    let there = site_of(site)?
-    if !actor.can_open(site) { fail .Forbidden { message: "You have no access to ${there.name}" } }
+    let _ = site_of(site)?
+    if !actor.can_open(site) { fail .Forbidden { message: "That belongs to a site you do not work on" } }
 }
 
 // ---- Content shown on another site ----

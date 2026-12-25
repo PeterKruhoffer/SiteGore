@@ -75,7 +75,7 @@ priv fn translation_source(actor: Actor, id: str) -> Page needs { sql.Db } fails
     if actor.can_edit(page.site, page.slug) { return page }
     need_site(actor, page.site)?
     let .Some(live) = sql"SELECT doc FROM snapshots WHERE page_id = $id".scalar_opt<str>()? else {
-        fail .Forbidden { message: "You have no access to ${page.slug}, and it is not live" }
+        fail .Forbidden { message: "You have no access to that page, and it is not live" }
     }
     from_doc<Snapshot>(live)?.page
 }
@@ -187,7 +187,10 @@ pub fn mark_translated(actor: Actor, id: str) -> () needs { sql.Db } fails { sql
         .Some(doc) => from_doc<Snapshot>(doc)?.page,
         .None => {
             let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $source_id".scalar_opt<str>()? else { fail .Conflict { message: "The page it was translated from is gone" } }
-            from_doc<Page>(doc)?
+            let draft = from_doc<Page>(doc)?
+            // What is noted here is shown once the page changes, and this draft is not theirs to see.
+            if !actor.can_edit(draft.site, draft.slug) { fail .Conflict { message: "The page it was translated from is not live, so there is nothing to compare with yet" } }
+            draft
         },
     }
     note_source(id, source)?

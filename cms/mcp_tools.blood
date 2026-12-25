@@ -196,7 +196,10 @@ fn read_tool(agent: Agent, name: str, args: std.json.Value) -> str needs { sql.D
     if name == "get_item" { // What every site may use, every member may read.
         let item = load_item(text_of(args, "id"))?
         if item.all_sites is .None { need_site(actor, item.site)? }
-        return std.json.encode<ItemDetail>(item_detail(item)?)
+        let out = item_detail(item)?
+        // Its review is between the people of its own site.
+        if !actor.can_open(item.site) { out.review = .None }
+        return std.json.encode<ItemDetail>(out)
     }
     if name == "preview_link" {
         let id = text_of(args, "page_id")
@@ -447,7 +450,7 @@ priv fn submit_drafts(actor: Actor, args: std.json.Value) -> Submitted needs { s
     let items = chosen_arg(args, "with_shared", "id")?
     let k = known_on(page.site)?
     let plan = publish_plan(actor, page, below.len() > 0, .Some(k))?
-    submit_together(actor, page.id, page.revision, below, items, arg_time(args, "publish_at"), arg_time(args, "unpublish_at"))?
+    submit_together(actor, page.id, page.revision, below, items, arg_number(args, "publish_at", "a time in Unix seconds")?, arg_number(args, "unpublish_at", "a time in Unix seconds")?)?
     let sent: Vec<str> = ["${page.title} (${page.slug})"]
     let ids: Vec<str> = [page.id.clone()]
     for b in plan.below { if below.any({ c => c.id == b.row.id }) { sent.push("${b.row.title} (${b.row.slug})"); ids.push(b.row.id.clone()) } }
@@ -529,14 +532,14 @@ priv fn find_work(actor: Actor, site: str, args: std.json.Value) -> WorkList nee
     }
     for w in untranslated { out.push(w.clone()) }
     let total = out.len()
-    out.truncate(std.num.min(std.num.max(arg_time(args, "limit") ?? 50, 1), 200).to_u64())
+    out.truncate(std.num.min(std.num.max(arg_number(args, "limit")? ?? 50, 1), 200).to_u64())
     WorkList { site: if site_label(site)?.len() > 0 { site_code(site) } else { "" }, total, shown: out.len(), work: out }
 }
 
 priv fn search(actor: Actor, query: str, args: std.json.Value) -> Vec<Found> needs { sql.Db } fails { sql.Error, Fault } {
     let words = query.trim()
     if words.len() == 0 { fail .Bad { message: "Say what to look for" } }
-    let limit = std.num.min(std.num.max(arg_time(args, "limit") ?? 20, 1), 50).to_u64()
+    let limit = std.num.min(std.num.max(arg_number(args, "limit")? ?? 20, 1), 50).to_u64()
     let several = sites()?.len() > 1
     [Found {
         kind: if f.slug.len() == 0 { "item" } else { "page" }, id: f.id.clone(), title: f.title.clone(), path: f.slug.clone(),

@@ -56,7 +56,8 @@ pub fn path_order(a: str, b: str) -> Ordering {
 pub fn load_page(actor: Actor, id: str) -> Page needs { sql.Db } fails { sql.Error, Fault } {
     let .Some(doc) = sql"SELECT doc FROM pages WHERE id = $id".scalar_opt<str>()? else { fail .Missing }
     let page = from_doc<Page>(doc)?
-    if !actor.can_edit(page.site, page.slug) { fail .Forbidden { message: "You have no access to ${page.slug}" } }
+    // Without its address, which may be a draft's.
+    if !actor.can_edit(page.site, page.slug) { fail .Forbidden { message: "You have no access to that page" } }
     page
 }
 
@@ -102,11 +103,15 @@ pub fn create_page(actor: Actor, site: str, title: str, slug: str, template_id: 
     page
 }
 
+const MOST_ALIASES: u64 = 1000
+
 /// Checks the page's path and aliases, that the actor may use them, and that nothing else does.
 priv fn claim_paths(actor: Actor, page: Page, before: Option<Page>) -> () needs { sql.Db } fails { sql.Error, Fault } {
     claim_language(page)?
     check_path(page.slug)?
     if !actor.can_edit(page.site, page.slug) { fail .Forbidden { message: "You have no access to ${page.slug}" } }
+    // Each is looked up while others wait to save.
+    if page.aliases.len() > MOST_ALIASES { fail .Bad { message: "A page has at most $MOST_ALIASES extra addresses, and this one has ${page.aliases.len()}" } }
     let paths: Vec<str> = [page.slug.clone()]
     for alias in page.aliases {
         check_path(alias)?

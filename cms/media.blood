@@ -128,7 +128,7 @@ pub fn describe_media(actor: Actor, id: str, alt: str, folder: str, all_sites: O
     let pages = if actor.role == .Editor || all_sites == .Some(false) { pages_with_media(id)? } else { [] }
     if actor.role == .Editor {
         for p in pages {
-            if !actor.can_edit(p.site, p.slug) { fail .Forbidden { message: "The page ${path_name(p.site, p.slug)?} uses this file, and you have no access to it" } }
+            if !actor.can_edit(p.site, p.slug) { fail .Forbidden { message: "A page that you have no access to uses this file" } }
         }
     }
     if all_sites == .Some(false) {

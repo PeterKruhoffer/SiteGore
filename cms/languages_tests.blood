@@ -39,6 +39,16 @@ test "a translation is outdated only once its source is published with other con
                 assert outdated_translations()?.contains(en.id)
                 mark_translated(boss(), en.id)?
                 assert !outdated_translations()?.contains(en.id)
+
+                // Whoever may edit only the translation gets to see what is live, never the draft behind it.
+                let plan = page_at("Plan", "/plan")?
+                let plan_en = create_translation(boss(), plan.id, "en", "Plan", "")?
+                let ed = Actor { id: "ed", name: "Ed", role: .Editor, paths: ["/en"] }
+                let marked = try { mark_translated(ed, plan_en.id)?; true } catch { Fault.Conflict { .. } => false, _ => ? }
+                assert !marked
+                mark_translated(boss(), plan_en.id)?
+                publish_now(plan)?
+                mark_translated(ed, plan_en.id)?
             }
         }
     }
