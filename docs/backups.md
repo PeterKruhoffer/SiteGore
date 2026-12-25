@@ -38,7 +38,7 @@ Then run `docker compose up -d`. The first backup in the bucket starts at once.
 | Setting | What it is |
 | --- | --- |
 | `SITEGORE_BACKUP_TO` | Where backups go: `s3:https://<host>/<bucket>/<folder>`, `azure:<container>:/<folder>`, or [another place restic knows](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html). In Compose, unset means the folder `daily-backups`. |
-| `SITEGORE_BACKUP_FOLDER` | In Compose, another folder of the machine for them, such as one on a second disk. |
+| `SITEGORE_BACKUP_FOLDER` | In Compose, another folder of the machine for them, such as one on a second disk. When you change it later, move what is in the old folder there first. |
 | `SITEGORE_BACKUP_ACCESS_KEY_ID`, `SITEGORE_BACKUP_SECRET_ACCESS_KEY`, `SITEGORE_BACKUP_REGION` | For `s3:`. Most stores need no region. |
 | `SITEGORE_BACKUP_AZURE_ACCOUNT`, `SITEGORE_BACKUP_AZURE_KEY` | For `azure:`. |
 
