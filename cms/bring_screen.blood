@@ -16,7 +16,7 @@ fn bring_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error } 
 
 priv fn bring_form(ctx: Ctx, source: str, error: str) -> kit.html.Html {
     let failed = kit.html.when(error.len() > 0, kit.html"<section class=\"box\" role=\"status\"><h2>That did not work</h2><p>$error</p><p class=\"hint\">Nothing here was changed.</p></section>")
-    let where = kit.html.when(ctx.several, kit.html"<p>It comes to <b>${ctx.site_name()}</b>, and nothing on the other sites changes. To give it a site of its own, <a href=\"/admin/sites\">add one</a> and open it first.</p>")
+    let where = kit.html.when(ctx.several, kit.html"<p>It comes to <b>${ctx.site_name()}</b>. The pages and shared content of the other sites stay as they are. To give it a site of its own, <a href=\"/admin/sites\">add one</a> and open it first.</p>")
     kit.html"""
         $failed<section class="box"><h2>Where is it?</h2>
         <p class="hint">SiteGore reads the whole site first and shows what would come over and what would not. Nothing changes here until you say so, and nothing changes in BaddieCore at all.</p>
