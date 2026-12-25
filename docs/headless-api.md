@@ -27,7 +27,7 @@ The answer has all it takes to draw the page. Shortened:
   },
   "template": { "id": "standard", "name": "Standard page", "regions": [{ "name": "main" }], "fields": [] },
   "component_types": [{ "id": "event", "name": "Event", "fields": [] }],
-  "media": [{ "id": "c0135184fc43d67d6a10714a", "filename": "photo.jpg", "content_type": "image/jpeg", "alt": "", "width": 1600, "height": 1000, "widths": [480, 960] }],
+  "media": [{ "id": "c0135184fc43d67d6a10714a", "filename": "photo.jpg", "content_type": "image/jpeg", "alt": "", "width": 1600, "height": 1000, "widths": [480, 960, 1600] }],
   "links": [],
   "items": []
 }
@@ -155,7 +155,7 @@ An image field holds the image's ID, and the answer's `media` has the file. Two 
 
 Show that part of the image, and where the place has another shape, cut what does not fit around the focus point. For an image with only a focus point, whose `width` and `height` are 1, CSS does it: `object-fit: cover; object-position: 88% 16%`. A crop whose `media` is not the field's own ID was made for another image, so skip it. The image for search engines and social media has no crop.
 
-**Smaller versions**: `/media/{id}?w=960` answers with the smallest version at least 960 pixels wide, or as wide as the image itself when that is narrower. When there is none, it answers with the original. In `media`, `width` and `height` are the image's size in pixels and `widths` lists its versions, up to 480, 960, 1600 and 2400 pixels wide, for `srcset`. When the last of them is the image's own width, that is a lighter file of the same size, so leave the original out of `srcset`. All three are left out until SiteGore has measured the image, seconds after an upload. Versions keep the original's colors and rotation. Those of a JPEG are JPEG. Those of a PNG or WebP are WebP without loss or PNG, whichever is smaller, or JPEG when it is a photo without transparency. A version that would save less than a fifth of the original is left out. `/media/{id}` without `w` always answers with the file as it was uploaded. GIF, AVIF, animated and CMYK images, JPEGs over 50 megapixels and others over 25 have none.
+**Smaller versions**: `/media/{id}?w=960` answers with the smallest version at least 960 pixels wide, or as wide as the image itself when that is narrower. When there is none, it answers with the original. In `media`, `width` and `height` are the image's size in pixels and `widths` lists its versions, up to 480, 960, 1600 and 2400 pixels wide, for `srcset`. When the last of them is the image's own width, that is a lighter file of the same size, so leave the original out of `srcset`. All three are left out until SiteGore has measured the image, seconds after an upload. Versions keep the original's colors and rotation. Those of a photo are lossy WebP, whether it was uploaded as JPEG, PNG or WebP. Those of a drawing or anything with transparency are WebP without loss or PNG, whichever is smaller. A photo version over 12.5 megapixels is JPEG. A version that would save less than a fifth of the original is left out. `/media/{id}` without `w` always answers with the file as it was uploaded. GIF, AVIF, animated and CMYK images, JPEGs over 50 megapixels and others over 25 have none.
 
 The kits do all of this. `kit.picture` in Blood and `Image` for React and Astro write an `img`, or for a cropped image a `div` with `data-sg-crop` that takes its place. Style both alike, and pass `sizes` to let the browser choose a file:
 

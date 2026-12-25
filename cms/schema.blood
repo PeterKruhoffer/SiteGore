@@ -79,7 +79,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 20, name: "bring over", up: BRING_OVER },
         sql.Migration { version: 21, name: "live changes", up: LIVE_CHANGES },
         sql.Migration { version: 22, name: "contained changes", up: CONTAINED_CHANGES },
-        sql.Migration { version: 23, name: "picture formats", up: PICTURE_FORMATS }])?
+        sql.Migration { version: 23, name: "picture formats", up: PICTURE_FORMATS },
+        sql.Migration { version: 24, name: "picture rules", up: PICTURE_RULES_COLUMN }])?
 }
 
 /// Shared content that goes live with a scheduled page, as it was when the page was scheduled.
@@ -266,6 +267,13 @@ const LANGUAGES: str = """
 
 /// Has the versions of images that are no JPEG made again, now as WebP or JPEG. The old ones serve until then.
 const PICTURE_FORMATS: str = "UPDATE media SET measure_at = 0, measure_tries = 0 WHERE content_type IN ('image/png', 'image/webp')"
+
+/// By which rules an image was measured; see [[PICTURE_RULES]]. An older SiteGore leaves it at 0, also
+/// when it still runs for a while beside this one during an update, so what it makes is made again.
+const PICTURE_RULES_COLUMN: str = """
+    ALTER TABLE media ADD COLUMN measured_by BIGINT NOT NULL DEFAULT 0;
+    CREATE INDEX media_measured_by ON media(measured_by);
+    """
 
 /// How large each image is, and its smaller versions, whose bytes are here unless a store has them. An
 /// image waits to be measured while `measure_at` is set, from that time on. See pictures.blood.

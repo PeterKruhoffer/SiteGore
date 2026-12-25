@@ -1,5 +1,6 @@
-/// Smaller versions of the library's images, so that a phone need not load a full-size photo. PNGs
-/// also get one as wide as themselves, as WebP or, for a photo, as JPEG, when that saves enough.
+/// Smaller versions of the library's images, so that a phone need not load a full-size photo. JPEGs and
+/// PNGs also get one as wide as themselves when that saves enough. Photos become WebP through the
+/// package `webp`, which takes about two thirds of what a JPEG that looks the same does.
 ///
 /// Reading a picture someone uploaded is slow work on untrusted bytes, and a runtime error in Blood
 /// ends its process. So one process does only this (see [[make_sizes]] and supervisor.blood), a
@@ -8,8 +9,8 @@ namespace sitegore
 
 /// How wide the smaller versions are, in pixels. A picture gets those narrower than itself.
 pub const PICTURE_WIDTHS: [u32; 4] = [480, 960, 1600, 2400]
-priv const JPEG_QUALITY: u32 = 80
-/// Blood writes only lossless WebP, which suits drawings. A picture is a photo when that
+priv const PHOTO_QUALITY: u32 = 80
+/// Blood's own WebP is lossless, which suits drawings. A picture is a photo when that
 /// takes more than a byte a pixel and at least this many times what a JPEG takes. A screenshot or a
 /// drawing with soft colors takes less, and a JPEG would blur its text.
 priv const PHOTO_SHARE: u64 = 4
@@ -19,8 +20,12 @@ priv const MAX_WEBP_SIDE: u32 = 16_383
 /// 8 bytes a pixel, so fewer pixels keep the memory for both under about 200 MB.
 priv const MAX_JPEG_PIXELS: u64 = 50_000_000
 priv const MAX_OTHER_PIXELS: u64 = 25_000_000
-/// Packing a picture takes twice its pixels, so a larger one gets no version as wide as itself.
-priv const MAX_FULL_PIXELS: u64 = 12_000_000
+/// Packing a picture takes two to three times its pixels, so a larger one gets no version as wide as
+/// itself, and a larger photo stays JPEG. The photos of most phones are just below.
+priv const MAX_PACKED_PIXELS: u64 = 12_500_000
+/// Which versions this SiteGore makes. Raise it when they change: every picture measured by lower
+/// rules is then measured again, and its old versions serve until that is done.
+priv const PICTURE_RULES: i64 = 1
 /// How often a picture is tried. One that ends the process each time is then left as it is.
 pub const PICTURE_TRIES: i64 = 3
 /// How long one server has for a picture before another may take it, in seconds.
@@ -35,9 +40,9 @@ pub struct Measured { width: u32 = 0, height: u32 = 0, sizes: Vec<SmallPicture> 
 priv struct About {
     /// The EXIF orientation, 1 to 8. From 5 on, the picture is shown on its side.
     orientation: u32 = 1,
-    /// The parts that say what the colors mean, as a smaller version of the same format repeats them.
+    /// The parts of a PNG that say what the colors mean, which a smaller PNG repeats.
     colors: Vec<u8> = [],
-    /// A PNG's color profile, for a version in another format.
+    /// The color profile, for a version in another format.
     profile: Vec<u8> = [],
     /// A PNG says what its colors mean in a way that only PNG has.
     png_only: bool = false,
@@ -73,6 +78,8 @@ priv fn exif_orientation(tiff: [u8]) -> u32 {
 
 priv fn about_jpeg(bytes: [u8]) -> About {
     let out = About {}
+    // A profile comes in numbered parts of less than 64 KB, in any order.
+    let parts: Vec<(u64, u64)> = []
     let at: u64 = 2
     while fits_in(bytes, at, 4) && bytes[at] == 0xff {
         let marker = bytes[at + 1]
@@ -84,8 +91,13 @@ priv fn about_jpeg(bytes: [u8]) -> About {
         if len < 2 || !fits_in(bytes, at + 2, len) { break }
         let data = bytes[at + 4..at + 2 + len]
         if marker == 0xe1 && data.starts_with(b"Exif\0\0") { out.orientation = exif_orientation(data[6..]) }
-        if marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0") { out.colors.push_bytes(bytes[at..at + 2 + len]) }
+        if marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0") && data.len() > 14 { parts.push((at + 16, at + 2 + len)) }
         at += 2 + len
+    }
+    for i in 0..parts.len() {
+        // As browsers do, take the colors for sRGB when a part is missing.
+        let .Some(part) = parts.find({ p => bytes[p.0].to_u64() == i + 1 && bytes[p.0 + 1].to_u64() == parts.len() }) else { out.profile = []; break }
+        out.profile.push_bytes(bytes[part.0 + 2..part.1])
     }
     out
 }
@@ -208,7 +220,7 @@ pub fn measure(bytes: [u8], content_type: str) -> Measured {
     let about = match head.format { .Jpeg => about_jpeg(bytes), .Png => about_png(bytes), .Webp => about_webp(bytes), _ => About { animated: true } }
     let turned = about.orientation >= 5
     let out = Measured { width: if turned { head.h } else { head.w }, height: if turned { head.w } else { head.h } }
-    let gray_profile = head.format == .Jpeg && head.channels == 1 && about.colors.len() > 0
+    let gray_profile = head.format == .Jpeg && head.channels == 1 && about.profile.len() > 0
     if about.animated || about.odd || head.channels == 4 && head.format == .Jpeg || gray_profile { return out }
     if head.w.to_u64() * head.h.to_u64() > (if head.format == .Jpeg { MAX_JPEG_PIXELS } else { MAX_OTHER_PIXELS }) { return out }
     out.sizes = try { smaller(bytes, head, about, out.width, out.height)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => [] }
@@ -218,7 +230,7 @@ pub fn measure(bytes: [u8], content_type: str) -> Measured {
 /// `width` and `height` are the picture's as it is shown.
 priv fn smaller(bytes: [u8], head: image.Header, about: About, width: u32, height: u32) -> Vec<SmallPicture> fails { image.Error } {
     let widths = [w for w in PICTURE_WIDTHS if w < width]
-    if head.format == .Png && width.to_u64() * height.to_u64() <= MAX_FULL_PIXELS { widths.push(width) }
+    if (head.format == .Png || head.format == .Jpeg) && width.to_u64() * height.to_u64() <= MAX_PACKED_PIXELS { widths.push(width) }
     if widths.len() == 0 { return [] }
     let most = widths[widths.len() - 1]
     let source = if head.format == .Jpeg {
@@ -226,18 +238,14 @@ priv fn smaller(bytes: [u8], head: image.Header, about: About, width: u32, heigh
         while scale < 8 && width.to_u64() * scale.to_u64() < most.to_u64() * 8 { scale *= 2 }
         image.jpeg_decode_with(bytes, image.Caps { max_pixels: MAX_JPEG_PIXELS }, image.JpegOptions { scale })?
     } else { image.decode(bytes, image.Caps { max_pixels: MAX_OTHER_PIXELS })? }
+    if about.orientation != 1 { source = upright(source, about.orientation) }
     let photo: Option<bool> = if head.format == .Jpeg || about.lossy && !head.has_alpha { .Some(true) } else if about.png_only { .Some(false) } else { .None }
     let out: Vec<SmallPicture> = []
     // The largest first: it shows best whether this is a photo, and a smaller one must be smaller.
     for i in 0..widths.len() {
         let w = widths[widths.len() - 1 - i]
         let h = std.num.max<u64>(1, (w.to_u64() * height.to_u64() + width.to_u64() / 2) / width.to_u64()).to_u32()
-        let made = SmallPicture { width: w, content_type: "", bytes: [] }
-        if w == width { made = packed(source, mut photo, about)? } else {
-            let small = if about.orientation >= 5 { image.resize(source, h, w)? } else { image.resize(source, w, h)? }
-            if about.orientation != 1 { small = upright(small, about.orientation) }
-            made = packed(small, mut photo, about)?
-        }
+        let made = if w == width { packed(source, mut photo, about)? } else { packed(image.resize(source, w, h)?, mut photo, about)? }
         // One that saves little is not worth keeping: the next larger one does as well.
         let next = if out.len() > 0 { out[out.len() - 1].bytes.len() } else { bytes.len() }
         if made.bytes.len() * 10 <= bytes.len() * 8 && made.bytes.len() < next { out.push(made) }
@@ -249,7 +257,7 @@ priv fn smaller(bytes: [u8], head: image.Header, about: About, width: u32, heigh
 /// The smallest file for `p` that keeps it as it is or, for a photo, nearly so. The first version of
 /// a picture settles whether that is a `photo`, so that all of them look the same.
 priv fn packed(p: image.Image, mut photo: Option<bool>, about: About) -> SmallPicture fails { image.Error } {
-    if photo == .Some(true) { return SmallPicture { width: p.w, content_type: "image/jpeg", bytes: as_jpeg(p, about)? } }
+    if photo == .Some(true) { return as_photo(p, about)? }
     let png = image.png_encode(p)?
     // After the header.
     if about.colors.len() > 0 { png = spliced(png, about.colors, 33) }
@@ -263,10 +271,9 @@ priv fn packed(p: image.Image, mut photo: Option<bool>, about: About) -> SmallPi
     if photo is .None {
         photo = .Some(false)
         if best.bytes.len() > p.w.to_u64() * p.h.to_u64() && is_opaque(p) {
-            let jpeg = as_jpeg(p, about)?
-            if jpeg.len() * PHOTO_SHARE <= best.bytes.len() {
+            if image.jpeg_encode_420(p, PHOTO_QUALITY)?.len() * PHOTO_SHARE <= best.bytes.len() {
                 photo = .Some(true)
-                return SmallPicture { width: p.w, content_type: "image/jpeg", bytes: jpeg }
+                return as_photo(p, about)?
             }
         }
     }
@@ -279,13 +286,18 @@ priv fn is_opaque(p: image.Image) -> bool {
     true
 }
 
-priv fn as_jpeg(p: image.Image, about: About) -> Vec<u8> fails { image.Error } {
-    let file = image.jpeg_encode_420(p, JPEG_QUALITY)?
-    let colors = if about.profile.len() > 0 { jpeg_profile(about.profile) } else { about.colors.clone() }
-    // A PNG's own parts say nothing in a JPEG.
-    if colors.len() == 0 || colors[0] != 0xff { return file }
+/// A photo as WebP, or as JPEG when it is too large for that.
+priv fn as_photo(p: image.Image, about: About) -> SmallPicture fails { image.Error } {
+    if p.w.to_u64() * p.h.to_u64() <= MAX_PACKED_PIXELS {
+        if (try webp.encode(p.pixels, p.w, p.h, PHOTO_QUALITY)).ok() is .Some(file) {
+            if about.profile.len() > 0 { file = webp_with_profile(file, about.profile, p.w, p.h) }
+            return SmallPicture { width: p.w, content_type: "image/webp", bytes: file }
+        }
+    }
+    let file = image.jpeg_encode_420(p, PHOTO_QUALITY)?
     // After the first two bytes and the JFIF part.
-    spliced(file, colors, if file[3] == 0xe0 { 4 + u16_at(file, 4, false).to_u64() } else { 2 })
+    if about.profile.len() > 0 { file = spliced(file, jpeg_profile(about.profile), if file[3] == 0xe0 { 4 + u16_at(file, 4, false).to_u64() } else { 2 }) }
+    SmallPicture { width: p.w, content_type: "image/jpeg", bytes: file }
 }
 
 /// A color profile as the parts of a JPEG, each of which holds less than 64 KB.
@@ -307,21 +319,21 @@ priv fn jpeg_profile(profile: Vec<u8>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// `webp`, which holds one lossless picture, with a color profile.
-priv fn webp_with_profile(webp: Vec<u8>, profile: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+/// The WebP `file`, which holds one picture, with a color profile.
+priv fn webp_with_profile(file: Vec<u8>, profile: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
     let padded = profile.len() + profile.len() % 2
-    let out = std.bytes.Bytes.with_capacity(webp.len() + padded + 26)
+    let out = std.bytes.Bytes.with_capacity(file.len() + padded + 26)
     out.push_bytes(b"RIFF")
-    out.push_u32_le((webp.len() - 8 + 18 + 8 + padded).to_u32())
+    out.push_u32_le((file.len() - 8 + 18 + 8 + padded).to_u32())
     out.push_bytes(b"WEBPVP8X\x0a\0\0\0")
-    // It has a profile and may have transparency, as the picture's own header says.
-    out.push_u32_le(if webp[24] & 0x10 != 0 { 0x30 } else { 0x20 })
+    // It has a profile, and a lossless one may have transparency, as the picture's own header says.
+    out.push_u32_le(if file[15] == 'L' && file[24] & 0x10 != 0 { 0x30 } else { 0x20 })
     for side in [w - 1, h - 1] { for shift in [0u32, 8, 16] { out.push_byte(((side >> shift) & 255).to_u8()) } }
     out.push_bytes(b"ICCP")
     out.push_u32_le(profile.len().to_u32())
     out.push_bytes(profile)
     if profile.len() % 2 == 1 { out.push_byte(0) }
-    out.push_bytes(webp[12..])
+    out.push_bytes(file[12..])
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -339,13 +351,15 @@ fn size_names(id: str) -> Vec<str> {
 @derive(sql.Row)
 struct Unmeasured { id: str, content_type: str }
 
-/// Measures the newest picture that has not been, and keeps its smaller versions. Returns false when
-/// none is waiting. Each is taken for [[PICTURE_LEASE]], so that several servers never do the same one.
+/// Measures the newest picture that has not been, or was by older rules, and keeps its smaller
+/// versions. Returns false when none is waiting. Each is taken for [[PICTURE_LEASE]], so that several
+/// servers never do the same one.
 pub fn make_sizes() -> bool needs { sql.Db, Files, std.sys.Clock } fails { sql.Error, Fault } {
     let at = now()
     let .Some(next) = sql"""
-        UPDATE media SET measure_tries = measure_tries + 1, measure_at = ${at + PICTURE_LEASE} WHERE id = (
-            SELECT id FROM media WHERE measure_at <= $at AND measure_tries < $PICTURE_TRIES AND content_type LIKE 'image/%'
+        UPDATE media SET measure_tries = CASE WHEN measure_at IS NULL THEN 1 ELSE measure_tries + 1 END, measure_at = ${at + PICTURE_LEASE} WHERE id = (
+            SELECT id FROM media WHERE content_type LIKE 'image/%'
+                AND (measure_at <= $at AND measure_tries < $PICTURE_TRIES OR measure_at IS NULL AND measured_by < $PICTURE_RULES)
             ORDER BY created_at DESC, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, content_type
         """.query_opt<Unmeasured>()? else { return false }
     try { size_picture(next.id, next.content_type)? } catch {
@@ -374,7 +388,7 @@ priv fn size_picture(id: str, content_type: str) needs { sql.Db, Files } fails {
     let committed = false
     defer { if !committed { let _ = (try sql.Db.rollback(tx)).ok() } }
     let here = provide { sql.InTx(tx) } {
-        let here = sql"UPDATE media SET width = ${found.width.to_i64()}, height = ${found.height.to_i64()}, measure_at = NULL WHERE id = $id".exec()?
+        let here = sql"UPDATE media SET width = ${found.width.to_i64()}, height = ${found.height.to_i64()}, measure_at = NULL, measured_by = $PICTURE_RULES WHERE id = $id".exec()?
         // The file may have been deleted meanwhile.
         if here > 0 {
             let _ = sql"DELETE FROM media_sizes WHERE media_id = $id".exec()?

@@ -5,6 +5,7 @@ Package {
     entry: "sitegore.main"
     deps: [
         Dep { name: "sitegore.kit", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "webp", caps: [] }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "cache", source: .Blood, caps: [] }
         Dep { name: "image", source: .Blood, caps: [] }

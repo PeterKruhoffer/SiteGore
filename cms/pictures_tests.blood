@@ -26,25 +26,28 @@ test "smaller versions are as wide as they say and the right way up" {
     let jpeg = image.jpeg_encode(two_halves(1000, 600), 95)?
     let plain = measure(jpeg, "image/jpeg")
     assert plain.width == 1000 && plain.height == 600
-    assert [s.width for s in plain.sizes] == [480, 960]
+    assert [(s.width, s.content_type.clone()) for s in plain.sizes] == [(480, "image/webp"), (960, "image/webp"), (1000, "image/webp")]
     let small = image.decode(plain.sizes[0].bytes, image.Caps.default())?
     assert small.w == 480 && small.h == 288 && is_red(small, 10, 144) && !is_red(small, 470, 144)
 
     // Orientation 6 is shown a quarter turn clockwise: what was left is on top. 8 is the other way.
     for (orientation, red_on_top) in [(6u8, true), (8u8, false)] {
         let m = measure(turned(jpeg, orientation), "image/jpeg")
-        assert m.width == 600 && m.height == 1000 && m.sizes.len() == 1
-        let shown = image.decode(m.sizes[0].bytes, image.Caps.default())?
-        assert shown.w == 480 && shown.h == 800
-        assert is_red(shown, 240, 20) == red_on_top && is_red(shown, 240, 780) != red_on_top
+        assert m.width == 600 && m.height == 1000 && m.sizes.len() == 2
+        // The second is as wide as the picture itself.
+        for (i, w, h) in [(0u64, 480u32, 800u32), (1, 600, 1000)] {
+            let shown = image.decode(m.sizes[i].bytes, image.Caps.default())?
+            assert shown.w == w && shown.h == h
+            assert is_red(shown, 240, 20) == red_on_top && is_red(shown, 240, 780) != red_on_top
+        }
     }
 }
 
-test "a damaged file, a small one and an animation get no smaller versions" {
+test "a damaged file, one that is light already and an animation get no smaller versions" {
     let jpeg = image.jpeg_encode(two_halves(1000, 600), 95)?
     let cut = measure(jpeg[..jpeg.len() / 2], "image/jpeg")
     assert cut.sizes.len() == 0
-    assert measure(image.jpeg_encode(two_halves(300, 300), 95)?, "image/jpeg").sizes.len() == 0
+    assert measure(image.jpeg_encode(grainy(300, 300), 50)?, "image/jpeg").sizes.len() == 0
     let gif = measure(image.gif_encode(two_halves(1000, 600))?, "image/gif")
     assert gif.width == 1000 && gif.height == 600 && gif.sizes.len() == 0
     assert measure(b"", "image/webp").width == 0
@@ -62,13 +65,14 @@ fn grainy(w: u32, h: u32) -> image.Image {
     image.Image { w, h, pixels }
 }
 
-test "a PNG comes in a smaller file too: exact for a drawing, a JPEG for a photo, transparent where it was" {
+test "a PNG comes in a smaller file too: exact for a drawing, nearly so for a photo, transparent where it was" {
     let photo = measure(image.png_encode(grainy(700, 400))?, "image/png")
-    assert [(s.width, s.content_type.clone()) for s in photo.sizes] == [(480, "image/jpeg"), (700, "image/jpeg")]
+    assert [(s.width, s.content_type.clone()) for s in photo.sizes] == [(480, "image/webp"), (700, "image/webp")]
+    assert photo.sizes[1].bytes[12..16] == b"VP8 "
 
     let clear = grainy(700, 400)
     clear.pixels[3] = 0
-    for s in measure(image.png_encode(clear)?, "image/png").sizes { assert s.content_type != "image/jpeg" }
+    for s in measure(image.png_encode(clear)?, "image/png").sizes { assert !is_opaque(image.decode(s.bytes, image.Caps.default())?) }
 
     // A disc with a soft edge, which takes less room as WebP.
     let drawing = image.Image { w: 400, h: 400, pixels: [] }
@@ -95,15 +99,17 @@ test "making the versions again replaces the old ones and leaves none of them be
                 defer drop_schema(schema)
                 seed()?
                 let m = add_media(boss(), "", "a.png", image.png_encode(grainy(700, 400))?)?
-                // As an earlier SiteGore left it.
+                // As an earlier SiteGore left it, which knows nothing of rules, on its last try.
+                let _ = sql"UPDATE media SET measure_at = NULL, measure_tries = 3".exec()?
                 assert Files.put(size_name(m.id, 1600), "image/png", b"old")?
                 let _ = sql"INSERT INTO media_sizes(media_id, width, content_type, size) VALUES(${m.id}, 1600, 'image/png', 3)".exec()?
                 assert make_sizes()?
+                assert !make_sizes()?
                 assert sql.column<i64>(sql"SELECT width FROM media_sizes ORDER BY width")? == [480, 700]
                 assert std.sys.Fs.list(folder)?.len() == 3
-                assert served(m.id, "700")?.0 == 700 && serve_media(m.id, "700")?.header("Content-Type") == .Some("image/jpeg")
+                assert served(m.id, "700")?.0 == 700 && serve_media(m.id, "700")?.header("Content-Type") == .Some("image/webp")
                 // Asking for more than there is still gets the lighter file.
-                assert serve_media(m.id, "960")?.header("Content-Type") == .Some("image/jpeg")
+                assert serve_media(m.id, "960")?.header("Content-Type") == .Some("image/webp")
                 assert serve_media(m.id)?.header("Content-Type") == .Some("image/png")
                 delete_media(boss(), m.id)?
                 forget_file(m.id)?
@@ -158,7 +164,7 @@ fn check_sizes() needs { sql.Db, Files, std.sys.Clock, std.sys.Random } fails { 
     for (w, width) in [("480", 480u64), ("481", 960), ("1600", 1600), ("1601", 1700), ("", 1700), ("x", 1700)] { assert served(m.id, w)? == (width, forever.clone()) }
 
     let .Some(content) = live_content("", "/p")? else { assert false; return }
-    assert content.media[0].width == .Some(1700) && content.media[0].height == .Some(100) && content.media[0].widths == [480, 960, 1600]
+    assert content.media[0].width == .Some(1700) && content.media[0].height == .Some(100) && content.media[0].widths == [480, 960, 1600, 1700]
 
     unpublish_page(boss(), saved.id, "")?
     let _ = sql"DELETE FROM pages".exec()?
