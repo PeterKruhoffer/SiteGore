@@ -1,0 +1,154 @@
+/// From red, green and blue to VP8's planes: brightness for each pixel and color for each four.
+namespace webp
+
+/// A picture whose sides are whole macroblocks of 16 pixels; the last row and column are repeated.
+struct Planes {
+    /// In macroblocks.
+    across: u64,
+    down: u64,
+    y: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+}
+
+@inline(always)
+@overflow(wrap)
+fn luma(r: i32, g: i32, b: i32) -> u8 { ((16839 * r + 33059 * g + 6420 * b + 32768 + (16 << 16)) >> 16).to_u8() }
+
+/// How much light the values of sRGB stand for, in quarters of a value, from 0 to 1.
+fn light_table() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(1021)
+    for i in 0..1021u64 {
+        let v = i.to_f64() / 1020.0
+        out.push((if v <= 0.04045 { v / 12.92 } else { power((v + 0.055) / 1.055, 2.4) }).to_f32())
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+fn light_of(table: [f32], v: f32) -> f32 {
+    let at = v * 4.0
+    if at <= 0.0 { return 0.0 }
+    if at >= 1020.0 { return 1.0 }
+    let i = at.to_i32().to_u64()
+    table[i] + (table[i + 1] - table[i]) * (at - i.to_f32())
+}
+
+/// Corrects brightness and color for how a reader spreads one color over four pixels: each pixel
+/// then gives as much light as in `rgba`, and each four together as much red and blue.
+@overflow(wrap)
+fn Planes.sharpen(mut p: Planes, rgba: [u8], w: u64, h: u64) {
+    let table = light_table()
+    let ys = p.across * 16
+    let cs = p.across * 8
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    let cells = cw * ch
+    let us: Vec<f32> = Vec.with_capacity<f32>(cells)
+    let vs: Vec<f32> = Vec.with_capacity<f32>(cells)
+    for y in 0..ch { for x in 0..cw { us.push(p.cb[y * cs + x].to_f32() - 128.0); vs.push(p.cr[y * cs + x].to_f32() - 128.0) } }
+    for round in 0..2u32 {
+        let last_round = round == 1
+        // For each four pixels, the red and blue light they lack and how much a step in color gives.
+        let lack: Vec<f32> = Vec.filled(if last_round { 0 } else { cells * 4 }, 0.0f32)
+        for y in 0..h {
+            // The nearer row of colors counts three times.
+            let near = y / 2 * cw
+            let far = (if y % 2 == 1 { std.num.min<u64>(y / 2 + 1, ch - 1) } else if y >= 2 { y / 2 - 1 } else { 0 }) * cw
+            for x in 0..w {
+                let a = x / 2
+                let b = if x % 2 == 1 { std.num.min<u64>(a + 1, cw - 1) } else if a > 0 { a - 1 } else { 0 }
+                let u = (9.0 * us[near + a] + 3.0 * us[near + b] + 3.0 * us[far + a] + us[far + b]) / 16.0
+                let v = (9.0 * vs[near + a] + 3.0 * vs[near + b] + 3.0 * vs[far + a] + vs[far + b]) / 16.0
+                let at = (y * w + x) * 4
+                let red = table[rgba[at].to_u64() * 4]
+                let blue = table[rgba[at + 2].to_u64() * 4]
+                let want = 0.2126 * red + 0.7152 * table[rgba[at + 1].to_u64() * 4] + 0.0722 * blue
+                let now = (p.y[y * ys + x].to_f32() - 16.0) * 1.1644
+                let (dr, dg, db) = (1.596 * v, 0.0 - 0.3918 * u - 0.813 * v, 2.0172 * u)
+                for _ in 0..(if round == 0 { 3u32 } else { 2 }) {
+                    let (r, g, b) = (light_of(table, now + dr), light_of(table, now + dg), light_of(table, now + db))
+                    let got = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    let (r1, g1, b1) = (light_of(table, now + dr + 1.0), light_of(table, now + dg + 1.0), light_of(table, now + db + 1.0))
+                    let slope = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1 - got
+                    if slope < 0.00001 { break }
+                    now = std.f32.clamp(now + std.f32.clamp((want - got) / slope, -40.0, 40.0), 0.0, 255.0)
+                }
+                if !last_round {
+                    let cell = (near + a) * 4
+                    let r = light_of(table, now + dr)
+                    let b = light_of(table, now + db)
+                    lack[cell] += red - r
+                    lack[cell + 1] += light_of(table, now + dr + 1.0) - r
+                    lack[cell + 2] += blue - b
+                    lack[cell + 3] += light_of(table, now + db + 1.0) - b
+                }
+                p.y[y * ys + x] = std.num.clamp<i32>((now / 1.1644 + 16.5).to_i32(), 16, 235).to_u8()
+            }
+            let last = p.y[y * ys + w - 1]
+            for x in w..ys { p.y[y * ys + x] = last }
+        }
+        if last_round { break }
+        for i in 0..cells {
+            let r = lack[i * 4 + 1]
+            let b = lack[i * 4 + 3]
+            if r > 0.0001 { vs[i] = std.f32.clamp(vs[i] + std.f32.clamp(lack[i * 4] / r / 1.596 * 0.8, -20.0, 20.0), -112.0, 112.0) }
+            if b > 0.0001 { us[i] = std.f32.clamp(us[i] + std.f32.clamp(lack[i * 4 + 2] / b / 2.0172 * 0.8, -20.0, 20.0), -112.0, 112.0) }
+        }
+    }
+    for y in h..p.down * 16 { p.y.copy_within(y * ys, (h - 1) * ys, ys) }
+    for y in 0..p.down * 8 { for x in 0..cs {
+        let i = std.num.min<u64>(y, ch - 1) * cw + std.num.min<u64>(x, cw - 1)
+        p.cb[y * cs + x] = (us[i] + 128.5).to_u8()
+        p.cr[y * cs + x] = (vs[i] + 128.5).to_u8()
+    } }
+}
+
+/// `rgba` has 4 bytes a pixel; the fourth is not read.
+@overflow(wrap)
+fn Planes.of(rgba: [u8], w: u64, h: u64) -> Planes {
+    let across = (w + 15) / 16
+    let down = (h + 15) / 16
+    let ys = across * 16
+    let cs = across * 8
+    let out = Planes { across, down, y: Vec.filled(ys * down * 16, 0u8), cb: Vec.filled(cs * down * 8, 0u8), cr: Vec.filled(cs * down * 8, 0u8) }
+    for y in 0..h {
+        let row = y * w * 4
+        for x in 0..w {
+            let at = row + x * 4
+            out.y[y * ys + x] = luma(rgba[at].to_i32(), rgba[at + 1].to_i32(), rgba[at + 2].to_i32())
+        }
+        let last = out.y[y * ys + w - 1]
+        for x in w..ys { out.y[y * ys + x] = last }
+    }
+    for y in h..down * 16 { out.y.copy_within(y * ys, (h - 1) * ys, ys) }
+    // Colors are averaged as light adds up, so that a thin bright line keeps its color.
+    let light: Vec<u32> = Vec.filled(256, 0u32)
+    for i in 0..256u64 { light[i] = (power(i.to_f64() / 255.0, 1.25) * 65535.0 + 0.5).to_u32() }
+    let shade: Vec<u16> = Vec.filled(4097, 0u16)
+    for i in 0..4097u64 { shade[i] = (power(i.to_f64() / 4096.0, 0.8) * 255.0 * 16.0 + 0.5).to_u16() }
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    for y in 0..ch {
+        let r0 = y * 2 * w * 4
+        let r1 = std.num.min<u64>(y * 2 + 1, h - 1) * w * 4
+        for x in 0..cw {
+            let a = x * 8
+            let b = std.num.min<u64>(x * 2 + 1, w - 1) * 4
+            let c = [0i32; 3]
+            for i in 0..3u64 {
+                let sum = light[rgba[r0 + a + i].to_u64()] + light[rgba[r0 + b + i].to_u64()] + light[rgba[r1 + a + i].to_u64()] + light[rgba[r1 + b + i].to_u64()]
+                c[i] = shade[((sum + 32) >> 6).to_u64()].to_i32()
+            }
+            // 16 times too large.
+            out.cb[y * cs + x] = clip((-9719 * c[0] - 19081 * c[1] + 28800 * c[2] + (128 << 20) + (1 << 19)) >> 20)
+            out.cr[y * cs + x] = clip((28800 * c[0] - 24116 * c[1] - 4684 * c[2] + (128 << 20) + (1 << 19)) >> 20)
+        }
+        let lb = out.cb[y * cs + cw - 1]
+        let lr = out.cr[y * cs + cw - 1]
+        for x in cw..cs { out.cb[y * cs + x] = lb; out.cr[y * cs + x] = lr }
+    }
+    for y in ch..down * 8 { out.cb.copy_within(y * cs, (ch - 1) * cs, cs); out.cr.copy_within(y * cs, (ch - 1) * cs, cs) }
+    out
+}

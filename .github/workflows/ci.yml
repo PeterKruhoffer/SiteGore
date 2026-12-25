@@ -44,7 +44,7 @@ jobs:
       # report Blood's own libraries.
       - name: blood lint
         run: |
-          blood lint --format=compact sitegore sitegore.kit site 2>&1 | tee lint.txt || true
+          blood lint --format=compact sitegore sitegore.kit site webp 2>&1 | tee lint.txt || true
           sed -nE 's/^([^:]+\.blood):([0-9]+):([0-9]+): (warning|advice) (.*)$/::warning file=\1,line=\2,col=\3::\5/p' lint.txt
       - run: blood test
       # The kit for JavaScript sites has no dependencies, so Node runs its tests as they are.

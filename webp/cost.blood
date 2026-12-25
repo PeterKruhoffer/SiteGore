@@ -1,0 +1,199 @@
+/// What each choice costs in the file, in 1/256 of a bit.
+namespace webp
+
+/// The kinds of block that have their own probabilities.
+const LUMA_REST: u64 = 0 // luma whose first coefficients are in a block of their own
+const LUMA_FIRSTS: u64 = 1
+const CHROMA: u64 = 2
+const LUMA: u64 = 3
+
+const MAX_LEVEL: u32 = 2047
+/// Levels from here on differ only in bits that cost the same everywhere.
+const MANY: u64 = 67
+const PER_CONTEXT: u64 = 68
+
+/// How a level is written: the bits down a tree, each with twice the number of its probability, plus
+/// 1 when the bit is true. A row for each of the levels 0 to 4 and the six classes of larger ones.
+const PATHS: [u8; 77] = [
+    2, 255, 255, 255, 255, 255, 255,
+    3, 4, 255, 255, 255, 255, 255,
+    3, 5, 6, 8, 255, 255, 255,
+    3, 5, 6, 9, 10, 255, 255,
+    3, 5, 6, 9, 11, 255, 255,
+    3, 5, 7, 12, 14, 255, 255,
+    3, 5, 7, 12, 15, 255, 255,
+    3, 5, 7, 13, 16, 18, 255,
+    3, 5, 7, 13, 16, 19, 255,
+    3, 5, 7, 13, 17, 20, 255,
+    3, 5, 7, 13, 17, 21, 255,
+]
+/// The probabilities of the bits that tell levels of a class apart, highest bit first.
+const EXTRA_PROBS: [u8; 26] = [
+    159,
+    165, 145,
+    173, 148, 140,
+    176, 155, 140, 135,
+    180, 157, 141, 134, 130,
+    254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129,
+]
+/// As [[PATHS]], for the mode of a 4x4 block.
+const MODE_PATHS: [u8; 80] = [
+    0, 255, 255, 255, 255, 255, 255, 255,
+    1, 2, 255, 255, 255, 255, 255, 255,
+    1, 3, 4, 255, 255, 255, 255, 255,
+    1, 3, 5, 6, 8, 255, 255, 255,
+    1, 3, 5, 6, 9, 10, 255, 255,
+    1, 3, 5, 6, 9, 11, 255, 255,
+    1, 3, 5, 7, 12, 255, 255, 255,
+    1, 3, 5, 7, 13, 14, 255, 255,
+    1, 3, 5, 7, 13, 15, 16, 255,
+    1, 3, 5, 7, 13, 15, 17, 255,
+]
+
+/// The row of [[PATHS]] for a level, the lowest level there, and its bits in [[EXTRA_PROBS]].
+@derive(Copy)
+struct Class { row: u64, from: u32, at: u64, bits: u32 }
+
+@inline
+fn class_of(v: u32) -> Class {
+    if v < 5 { Class { row: v.to_u64(), from: v, at: 0, bits: 0 } }
+    else if v < 7 { Class { row: 5, from: 5, at: 0, bits: 1 } }
+    else if v < 11 { Class { row: 6, from: 7, at: 1, bits: 2 } }
+    else if v < 19 { Class { row: 7, from: 11, at: 3, bits: 3 } }
+    else if v < 35 { Class { row: 8, from: 19, at: 6, bits: 4 } }
+    else if v < 67 { Class { row: 9, from: 35, at: 10, bits: 5 } }
+    else { Class { row: 10, from: 67, at: 15, bits: 11 } }
+}
+
+@overflow(wrap)
+fn log2(x: f64) -> f64 {
+    let bits = x.to_bits()
+    let e = ((bits >> 52) & 2047).to_i64() - 1023
+    let m = std.f64.from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000)
+    if m > 1.4142135623730951 { m /= 2.0; e += 1 }
+    let z = (m - 1.0) / (m + 1.0)
+    let zz = z * z
+    let sum = z * (1.0 + zz * (1.0 / 3.0 + zz * (1.0 / 5.0 + zz * (1.0 / 7.0 + zz * (1.0 / 9.0 + zz * (1.0 / 11.0 + zz / 13.0))))))
+    e.to_f64() + sum * 2.8853900817779268
+}
+
+/// 2 to the power `x`, for `x` from -1000 to 1000.
+fn exp2(x: f64) -> f64 {
+    let whole = (x + 1000.5).to_i64() - 1000
+    let r = (x - whole.to_f64()) * 0.6931471805599453
+    let sum = 1.0 + r * (1.0 + r / 2.0 * (1.0 + r / 3.0 * (1.0 + r / 4.0 * (1.0 + r / 5.0 * (1.0 + r / 6.0 * (1.0 + r / 7.0 * (1.0 + r / 8.0)))))))
+    sum * std.f64.from_bits(((whole + 1023) << 52).to_u64())
+}
+
+fn power(x: f64, by: f64) -> f64 { if x <= 0.0 { 0.0 } else { exp2(log2(x) * by) } }
+
+struct Costs {
+    /// Of a bit that is false in `p` of 256 cases: `bit[p]` when it is, `bit[256 - p]` when not.
+    bit: [u16; 257],
+    /// The part of a level's cost that is the same everywhere: its sign and extra bits.
+    fixed: Vec<u16>,
+    /// The rest, for each kind, band, context and level up to [[MANY]]. In a context other than 0 it
+    /// has what it costs to say that the block goes on. Context 0 is mostly after a zero, where that
+    /// is not said.
+    level: Vec<u16>,
+    /// What it costs to end the block, or not to, for each kind, band and context.
+    stop: [u16; 96],
+    go: [u16; 96],
+    /// Of each 4x4 mode for each mode above and to the left.
+    mode: Vec<u16>,
+}
+
+@inline
+fn bit_cost(bit: [u16; 257], on: bool, p: u8) -> u32 { (if on { bit[256 - p.to_u64()] } else { bit[p.to_u64()] }).to_u32() }
+
+fn Costs.new() -> Costs {
+    let bit = [0u16; 257]
+    bit[0] = 2304
+    for p in 1..257u64 { bit[p] = (-256.0 * log2(p.to_f64() / 256.0) + 0.5).to_u16() }
+    let fixed: Vec<u16> = Vec.filled((MAX_LEVEL + 1).to_u64(), 0u16)
+    for v in 1..=MAX_LEVEL {
+        let c = class_of(v)
+        let sum: u32 = 256
+        for i in 0..c.bits { sum += bit_cost(bit, ((v - c.from) >> (c.bits - 1 - i)) & 1 != 0, EXTRA_PROBS[c.at + i.to_u64()]) }
+        fixed[v.to_u64()] = sum.to_u16()
+    }
+    let mode: Vec<u16> = Vec.filled(1000, 0u16)
+    for pair in 0..100u64 {
+        for m in 0..10u64 {
+            let sum: u32 = 0
+            for i in 0..8u64 {
+                let step = MODE_PATHS[m * 8 + i]
+                if step == 255 { break }
+                sum += bit_cost(bit, step & 1 != 0, MODE_PROBS[pair * 9 + (step >> 1).to_u64()])
+            }
+            mode[pair * 10 + m] = sum.to_u16()
+        }
+    }
+    Costs { bit, fixed, level: Vec.filled(96 * PER_CONTEXT, 0u16), stop: [0u16; 96], go: [0u16; 96], mode }
+}
+
+/// Takes the costs of levels from the probabilities `probs`.
+fn Costs.learn(mut c: Costs, probs: [u8; 1056]) {
+    for at in 0..96u64 {
+        let p = at * 11
+        c.stop[at] = bit_cost(c.bit, false, probs[p]).to_u16()
+        c.go[at] = bit_cost(c.bit, true, probs[p]).to_u16()
+        for v in 0..PER_CONTEXT {
+            let sum = if at % 3 > 0 { c.go[at].to_u32() } else { 0 }
+            let row = class_of(v.to_u32()).row * 7
+            for i in 0..7u64 {
+                let step = PATHS[row + i]
+                if step == 255 { break }
+                sum += bit_cost(c.bit, step & 1 != 0, probs[p + (step >> 1).to_u64()])
+            }
+            c.level[at * PER_CONTEXT + v] = sum.to_u16()
+        }
+    }
+}
+
+/// How often each bit of [[PATHS]] was written, and how often it was true.
+struct Counts { all: [u32; 1056], on: [u32; 1056] }
+
+fn Counts.new() -> Counts { Counts { all: [0; 1056], on: [0; 1056] } }
+
+@inline
+@overflow(wrap)
+fn Counts.add(mut c: Counts, at: u64, on: bool) { c.all[at] += 1; if on { c.on[at] += 1 } }
+
+/// Counts the levels of a block, in the order they are written; `end` is one past the last that is not 0.
+@overflow(wrap)
+fn Counts.block(mut c: Counts, levels: [i16], end: u64, first: u64, kind: u64, context: u64) {
+    let at = ((kind * 8 + BANDS[first].to_u64()) * 3 + context) * 11
+    c.add(at, end > first)
+    let n = first
+    while n < end {
+        let l = levels[n].to_i32()
+        let v = (if l < 0 { -l } else { l }).to_u32()
+        let row = class_of(v).row * 7
+        for i in 0..7u64 {
+            let step = PATHS[row + i]
+            if step == 255 { break }
+            c.add(at + (step >> 1).to_u64(), step & 1 != 0)
+        }
+        n += 1
+        if n == 16 { return }
+        at = ((kind * 8 + BANDS[n].to_u64()) * 3 + std.num.min<u32>(v, 2).to_u64()) * 11
+        if v > 0 { c.add(at, n < end) }
+    }
+}
+
+/// The probabilities that make the counted bits smallest, starting from the format's own.
+fn Counts.probs(c: Counts, costs: Costs) -> [u8; 1056] {
+    let out = TOKEN_PROBS
+    for i in 0..1056u64 {
+        if c.all[i] == 0 { continue }
+        let off = (c.all[i] - c.on[i]).to_u64()
+        let p = std.num.clamp<u64>((off * 256 + c.all[i].to_u64() / 2) / c.all[i].to_u64(), 1, 255).to_u8()
+        let now = off * costs.bit[TOKEN_PROBS[i].to_u64()].to_u64() + c.on[i].to_u64() * costs.bit[256 - TOKEN_PROBS[i].to_u64()].to_u64()
+        let new = off * costs.bit[p.to_u64()].to_u64() + c.on[i].to_u64() * costs.bit[256 - p.to_u64()].to_u64()
+        // Saying so costs a rare bit in place of a common one, and 8 bits for the number.
+        let said = 2048 + costs.bit[256 - TOKEN_UPDATE[i].to_u64()].to_u64() - costs.bit[TOKEN_UPDATE[i].to_u64()].to_u64()
+        if new + said < now { out[i] = p }
+    }
+    out
+}

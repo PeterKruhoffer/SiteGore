@@ -1,0 +1,97 @@
+/// Turns the coefficients of a block into the levels that are written.
+namespace webp
+
+/// `error` is the squared error, less that of writing nothing; `bits` is in 1/256 bit.
+@derive(Copy)
+struct Coded { error: f32, bits: f32, end: u64 }
+
+const NEVER: f32 = 1.0e30
+
+/// Finds the levels for the coefficients `c` that cost least, weighing the error of each choice
+/// against its bits, at `price` each, and those of what follows. `of` says how much the error of each counts. `levels` gets them in the order they are written.
+/// Keeps the best way to each of three contexts (after a 0, a 1 or a larger level) at each step.
+@overflow(wrap)
+fn choose_levels(costs: Costs, c: [i16; 16], dc: u32, ac: u32, first: u64, kind: u64, context: u64, price: f32, of: [f32; 16], mut levels: [i16; 16]) -> Coded {
+    levels = [0i16; 16]
+    let start = (kind * 8 + BANDS[first].to_u64()) * 3 + context
+    let nothing = costs.stop[start].to_f32() * price
+    // A level of 1 brings a coefficient closer only from half a step on.
+    let end = 16u64
+    while end > first {
+        let v = c[ZIGZAG[end - 1].to_u64()].to_i32()
+        if (if v < 0 { -v } else { v }).to_u32() * 2 > (if end == 1 { dc } else { ac }) { break }
+        end -= 1
+    }
+    if end == first { return Coded { error: 0.0, bits: costs.stop[start].to_f32(), end: first } }
+    let now = [NEVER; 3]
+    now[context] = if context == 0 { costs.go[start].to_f32() * price } else { 0.0 }
+    let came = [0u8; 48]
+    let took = [0u16; 48]
+    let best = nothing
+    let best_end = first
+    let best_state: u64 = 0
+    for n in first..end {
+        let step = if n == 0 { dc } else { ac }
+        let raw = c[ZIGZAG[n].to_u64()].to_i32()
+        let x = (if raw < 0 { -raw } else { raw }).to_u32()
+        let xf = x.to_f32()
+        let stepf = step.to_f32()
+        let low = x / step
+        let up = (x - low * step) * 2 >= step
+        let top = std.num.min<u32>(if up { low + 1 } else { low }, MAX_LEVEL)
+        let row = (kind * 8 + BANDS[n].to_u64()) * 3
+        let then = [NEVER; 3]
+        // Zero.
+        for s in 0..3u64 {
+            let j = now[s] + costs.level[(row + s) * PER_CONTEXT].to_f32() * price
+            if j < then[0] { then[0] = j; came[n * 3] = s.to_u8() }
+        }
+        took[n * 3] = 0
+        let v = top
+        for _ in 0..2u32 {
+            if v == 0 { break }
+            let state = if v == 1 { 1u64 } else { 2 }
+            let e = xf - v.to_f32() * stepf
+            let base = (e * e - xf * xf) * of[n] + costs.fixed[v.to_u64()].to_f32() * price
+            let col = std.num.min<u64>(v.to_u64(), MANY)
+            for s in 0..3u64 {
+                let j = now[s] + base + costs.level[(row + s) * PER_CONTEXT + col].to_f32() * price
+                if j < then[state] { then[state] = j; came[n * 3 + state] = s.to_u8(); took[n * 3 + state] = v.to_u16() }
+            }
+            v -= 1
+        }
+        now = then
+        let next = (kind * 8 + BANDS[n + 1].to_u64()) * 3
+        for s in 1..3u64 {
+            let j = now[s] + if n == 15 { 0.0 } else { costs.stop[next + s].to_f32() * price }
+            if j < best { best = j; best_end = n + 1; best_state = s }
+        }
+    }
+    if best_end == first { return Coded { error: 0.0, bits: costs.stop[start].to_f32(), end: first } }
+    let n = best_end
+    let s = best_state
+    let error: f32 = 0.0
+    let bits: u32 = if n == 16 { 0 } else { costs.stop[(kind * 8 + BANDS[n].to_u64()) * 3 + s].to_u32() }
+    if context == 0 { bits += costs.go[start].to_u32() }
+    while n > first {
+        n -= 1
+        let v = took[n * 3 + s]
+        let raw = c[ZIGZAG[n].to_u64()].to_i32()
+        levels[n] = if raw < 0 { -v.to_i16() } else { v.to_i16() }
+        let x = (if raw < 0 { -raw } else { raw }).to_f32()
+        let e = x - v.to_f32() * (if n == 0 { dc } else { ac }).to_f32()
+        error += e * e - x * x
+        s = came[n * 3 + s].to_u64()
+        bits += costs.fixed[v.to_u64()].to_u32() + costs.level[((kind * 8 + BANDS[n].to_u64()) * 3 + s) * PER_CONTEXT + std.num.min<u64>(v.to_u64(), MANY)].to_u32()
+    }
+    Coded { error, bits: bits.to_f32(), end: best_end }
+}
+
+/// The coefficients a reader gets from `levels`.
+@inline
+@overflow(wrap)
+fn restored(levels: [i16; 16], end: u64, dc: u32, ac: u32) -> [i16; 16] {
+    let out = [0i16; 16]
+    for n in 0..end { out[ZIGZAG[n].to_u64()] = (levels[n].to_i32() * (if n == 0 { dc } else { ac }).to_i32()).to_i16() }
+    out
+}

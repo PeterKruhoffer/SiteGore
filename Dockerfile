@@ -16,12 +16,14 @@ COPY package.lock ./
 COPY kit/package.blood kit/
 COPY cms/package.blood cms/
 COPY site/package.blood site/
+COPY webp/package.blood webp/
 # A copy of Blood's pkg/http with a larger request head limit; see vendor/http/PATCHES.md.
 COPY vendor/ vendor/
 RUN blood pkg fetch
 COPY kit/ kit/
 COPY cms/ cms/
 COPY site/ site/
+COPY webp/ webp/
 # Blood builds for x86-64-v3 (AVX2) by default, and such a program dies with "illegal
 # instruction" on an older CPU. An image is copied to machines nobody checked, such as a
 # Railway host or an old server, so it builds for any x86-64. The CMS waits on PostgreSQL far

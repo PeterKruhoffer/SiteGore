@@ -1,0 +1,72 @@
+/// The filter a reader runs over the finished picture to hide the edges between blocks. Predictions
+/// use the picture from before it, so the encoder can try strengths when all else is settled.
+namespace webp
+
+@inline(always) @overflow(wrap) fn size_of(v: i32) -> i32 { if v < 0 { -v } else { v } }
+@inline(always) @overflow(wrap) fn within(v: i32, low: i32, high: i32) -> i32 { if v < low { low } else if v > high { high } else { v } }
+
+/// How a macroblock is filtered: `edge` bounds the step across an edge, `inner` those beside it, and
+/// over `sharp` it is taken for a line in the picture.
+@derive(Copy)
+struct Strength { edge: i32, inner: i32, sharp: i32 }
+
+/// `level` is over 0.
+fn Strength.of(level: u32) -> Strength {
+    Strength { edge: (3 * level).to_i32(), inner: level.to_i32(), sharp: if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 } }
+}
+
+/// Filters `count` places along an edge that starts at `at`. `along` leads to the next place and
+/// `over` across the edge; `wide` changes three pixels on each side, for the edges of macroblocks.
+@overflow(wrap)
+fn soften(mut p: [u8], at: u64, count: u64, along: u64, over: u64, s: Strength, wide: bool) {
+    let edge = if wide { s.edge + 4 } else { s.edge }
+    for i in 0..count {
+        let q = at + i * along
+        let p1 = p[q - 2 * over].to_i32()
+        let p0 = p[q - over].to_i32()
+        let q0 = p[q].to_i32()
+        let q1 = p[q + over].to_i32()
+        if size_of(p0 - q0) * 2 + (size_of(p1 - q1) >> 1) > edge { continue }
+        let p3 = p[q - 4 * over].to_i32()
+        let p2 = p[q - 3 * over].to_i32()
+        let q2 = p[q + 2 * over].to_i32()
+        let q3 = p[q + 3 * over].to_i32()
+        if size_of(p3 - p2) > s.inner || size_of(p2 - p1) > s.inner || size_of(p1 - p0) > s.inner { continue }
+        if size_of(q3 - q2) > s.inner || size_of(q2 - q1) > s.inner || size_of(q1 - q0) > s.inner { continue }
+        if size_of(p1 - p0) > s.sharp || size_of(q1 - q0) > s.sharp {
+            let a = 3 * (q0 - p0) + within(p1 - q1, -128, 127)
+            p[q - over] = clip(p0 + within((a + 3) >> 3, -16, 15))
+            p[q] = clip(q0 - within((a + 4) >> 3, -16, 15))
+        } else if wide {
+            let a = within(3 * (q0 - p0) + within(p1 - q1, -128, 127), -128, 127)
+            let a1 = (27 * a + 63) >> 7
+            let a2 = (18 * a + 63) >> 7
+            let a3 = (9 * a + 63) >> 7
+            p[q - 3 * over] = clip(p2 + a3)
+            p[q - 2 * over] = clip(p1 + a2)
+            p[q - over] = clip(p0 + a1)
+            p[q] = clip(q0 - a1)
+            p[q + over] = clip(q1 - a2)
+            p[q + 2 * over] = clip(q2 - a3)
+        } else {
+            let a = 3 * (q0 - p0)
+            let a1 = within((a + 4) >> 3, -16, 15)
+            let a3 = (a1 + 1) >> 1
+            p[q - 2 * over] = clip(p1 + a3)
+            p[q - over] = clip(p0 + within((a + 3) >> 3, -16, 15))
+            p[q] = clip(q0 - a1)
+            p[q + over] = clip(q1 - a3)
+        }
+    }
+}
+
+/// Filters the brightness of the macroblock `x`, `y`; `inside` also between its own blocks.
+fn soften_block(mut p: Planes, x: u64, y: u64, s: Strength, inside: bool) {
+    let ys = p.across * 16
+    let at = y * 16 * ys + x * 16
+    let to = p.y.view_of_mut()
+    if x > 0 { soften(mut to, at, 16, ys, 1, s, true) }
+    if inside { for i in 1..4u64 { soften(mut to, at + i * 4, 16, ys, 1, s, false) } }
+    if y > 0 { soften(mut to, at, 16, 1, ys, s, true) }
+    if inside { for i in 1..4u64 { soften(mut to, at + i * 4 * ys, 16, 1, ys, s, false) } }
+}

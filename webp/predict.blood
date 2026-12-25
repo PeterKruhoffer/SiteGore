@@ -1,0 +1,107 @@
+/// How VP8 guesses a block from the pixels above and to its left.
+///
+/// A macroblock is worked on in rows of 32: luma from row 1, column 8, and the two chroma blocks
+/// from row 18, columns 8 and 24. The pixels around each are its neighbors.
+namespace webp
+
+const LUMA_AT: u64 = 40
+const CB_AT: u64 = 584
+const CR_AT: u64 = 600
+
+const DC: u32 = 0
+const TRUE_MOTION: u32 = 1
+const VERTICAL: u32 = 2
+const HORIZONTAL: u32 = 3
+
+/// Guesses the `size` pixels square at `at` from its neighbors in `near`, into `to`.
+@overflow(wrap)
+fn predict(mode: u32, size: u64, near: view [u8; 832], at: u64, above: bool, left: bool, mut to: [u8; 832]) {
+    let top = at - 32
+    if mode == TRUE_MOTION {
+        let corner = near[top - 1].to_i32()
+        for y in 0..size {
+            let r = at + y * 32
+            let add = near[r - 1].to_i32() - corner
+            for x in 0..size { to[r + x] = clip(near[top + x].to_i32() + add) }
+        }
+        return
+    }
+    if mode == VERTICAL { for y in 0..size { for x in 0..size { to[at + y * 32 + x] = near[top + x] } }; return }
+    if mode == HORIZONTAL { for y in 0..size { let r = at + y * 32; let v = near[r - 1]; for x in 0..size { to[r + x] = v } }; return }
+    let sum: u32 = 0
+    if above { for x in 0..size { sum += near[top + x].to_u32() } }
+    if left { for y in 0..size { sum += near[at + y * 32 - 1].to_u32() } }
+    let n = size.to_u32()
+    let v = (if above && left { (sum + n) / (2 * n) } else if above || left { (sum + n / 2) / n } else { 128 }).to_u8()
+    for y in 0..size { for x in 0..size { to[at + y * 32 + x] = v } }
+}
+
+@inline(always) @overflow(wrap) fn mean2(a: u32, b: u32) -> u8 { ((a + b + 1) >> 1).to_u8() }
+@inline(always) @overflow(wrap) fn mean3(a: u32, b: u32, c: u32) -> u8 { ((a + 2 * b + c + 2) >> 2).to_u8() }
+
+/// The neighbors of the 4x4 block at `at`: left from the lowest up, the corner, and 8 above.
+@inline
+@overflow(wrap)
+fn edge_of(near: view [u8; 832], at: u64) -> [u32; 13] {
+    let e = [0u32; 13]
+    for i in 0..4u64 { e[i] = near[at + 95 - i * 32].to_u32() }
+    for i in 0..9u64 { e[4 + i] = near[at - 33 + i].to_u32() }
+    e
+}
+
+/// The 16 pixels that `mode` guesses for a 4x4 block with the neighbors `e`.
+@inline
+@overflow(wrap)
+fn guess4(mode: u32, e: [u32; 13]) -> [u8; 16] {
+    let (s, r, q, p, a, b, c, d) = (e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7])
+    let (f, g, h, i, j) = (e[8], e[9], e[10], e[11], e[12])
+    match mode {
+        0 => [((s + r + q + p + b + c + d + f + 4) >> 3).to_u8(); 16],
+        1 => {
+            let out = [0u8; 16]
+            for y in 0..4u64 {
+                let add = e[3 - y].to_i32() - a.to_i32()
+                for x in 0..4u64 { out[y * 4 + x] = clip(e[5 + x].to_i32() + add) }
+            }
+            out
+        }
+        2 => {
+            let (v0, v1, v2, v3) = (mean3(a, b, c), mean3(b, c, d), mean3(c, d, f), mean3(d, f, g))
+            [v0, v1, v2, v3, v0, v1, v2, v3, v0, v1, v2, v3, v0, v1, v2, v3]
+        }
+        3 => {
+            let (v0, v1, v2, v3) = (mean3(a, p, q), mean3(p, q, r), mean3(q, r, s), mean3(r, s, s))
+            [v0, v0, v0, v0, v1, v1, v1, v1, v2, v2, v2, v2, v3, v3, v3, v3]
+        }
+        4 => {
+            let (v0, v1, v2, v3) = (mean3(s, r, q), mean3(r, q, p), mean3(q, p, a), mean3(p, a, b))
+            let (v4, v5, v6) = (mean3(a, b, c), mean3(b, c, d), mean3(c, d, f))
+            [v3, v4, v5, v6, v2, v3, v4, v5, v1, v2, v3, v4, v0, v1, v2, v3]
+        }
+        5 => {
+            let (ab, bc, cd, df) = (mean2(a, b), mean2(b, c), mean2(c, d), mean2(d, f))
+            let (pab, abc, bcd, cdf) = (mean3(p, a, b), mean3(a, b, c), mean3(b, c, d), mean3(c, d, f))
+            [ab, bc, cd, df, pab, abc, bcd, cdf, mean3(q, p, a), ab, bc, cd, mean3(r, q, p), pab, abc, bcd]
+        }
+        6 => {
+            let (v0, v1, v2, v3) = (mean3(b, c, d), mean3(c, d, f), mean3(d, f, g), mean3(f, g, h))
+            let (v4, v5, v6) = (mean3(g, h, i), mean3(h, i, j), mean3(i, j, j))
+            [v0, v1, v2, v3, v1, v2, v3, v4, v2, v3, v4, v5, v3, v4, v5, v6]
+        }
+        7 => {
+            let (bc, cd, df, fg) = (mean2(b, c), mean2(c, d), mean2(d, f), mean2(f, g))
+            let (bcd, cdf, dfg, fgh) = (mean3(b, c, d), mean3(c, d, f), mean3(d, f, g), mean3(f, g, h))
+            [bc, cd, df, fg, bcd, cdf, dfg, fgh, cd, df, fg, mean3(g, h, i), cdf, dfg, fgh, mean3(h, i, j)]
+        }
+        8 => {
+            let (pa, qp, rq, sr) = (mean2(p, a), mean2(q, p), mean2(r, q), mean2(s, r))
+            let (pab, qpa, rqp, srq) = (mean3(p, a, b), mean3(q, p, a), mean3(r, q, p), mean3(s, r, q))
+            [pa, pab, mean3(a, b, c), mean3(b, c, d), qp, qpa, pa, pab, rq, rqp, qp, qpa, sr, srq, rq, rqp]
+        }
+        _ => {
+            let (qr, rs, qrs, rss) = (mean2(q, r), mean2(r, s), mean3(q, r, s), mean3(r, s, s))
+            let v = s.to_u8()
+            [mean2(p, q), mean3(p, q, r), qr, qrs, qr, qrs, rs, rss, rs, rss, v, v, v, v, v, v]
+        }
+    }
+}

@@ -1,0 +1,149 @@
+/// VP8's transforms. A picture's difference from its prediction goes through [[forward]] in blocks of
+/// 4x4; the 16 first coefficients of a macroblock may go through [[forward_dc]] too.
+///
+/// Changing a coefficient of [[forward]] by `e` changes the squared error of the block by e²/4, and
+/// one of [[forward_dc]] that of the macroblock by e²/16. So the encoder can weigh errors here
+/// without going back to pixels.
+namespace webp
+
+/// The coefficients of `src` less `pred`, at `at` and `from` in rows of 32.
+@inline
+@overflow(wrap)
+fn forward(src: view [u8; 832], at: u64, pred: view [u8; 832], from: u64) -> [i16; 16] {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let s = at + i * 32
+        let p = from + i * 32
+        let d0 = src[s].to_i32() - pred[p].to_i32()
+        let d1 = src[s + 1].to_i32() - pred[p + 1].to_i32()
+        let d2 = src[s + 2].to_i32() - pred[p + 2].to_i32()
+        let d3 = src[s + 3].to_i32() - pred[p + 3].to_i32()
+        forward_row(mut t, i, d0, d1, d2, d3)
+    }
+    forward_columns(t)
+}
+
+@inline(always)
+@overflow(wrap)
+fn forward_row(mut t: [i32; 16], i: u64, d0: i32, d1: i32, d2: i32, d3: i32) {
+    let a0 = d0 + d3
+    let a1 = d1 + d2
+    let a2 = d1 - d2
+    let a3 = d0 - d3
+    t[i * 4] = (a0 + a1) * 8
+    t[i * 4 + 1] = (a2 * 2217 + a3 * 5352 + 1812) >> 9
+    t[i * 4 + 2] = (a0 - a1) * 8
+    t[i * 4 + 3] = (a3 * 2217 - a2 * 5352 + 937) >> 9
+}
+
+@inline(always)
+@overflow(wrap)
+fn forward_columns(t: [i32; 16]) -> [i16; 16] {
+    let out = [0i16; 16]
+    for i in 0..4u64 {
+        let a0 = t[i] + t[12 + i]
+        let a1 = t[4 + i] + t[8 + i]
+        let a2 = t[4 + i] - t[8 + i]
+        let a3 = t[i] - t[12 + i]
+        out[i] = ((a0 + a1 + 7) >> 4).to_i16()
+        out[4 + i] = (((a2 * 2217 + a3 * 5352 + 12000) >> 16) + if a3 != 0 { 1 } else { 0 }).to_i16()
+        out[8 + i] = ((a0 - a1 + 7) >> 4).to_i16()
+        out[12 + i] = ((a3 * 2217 - a2 * 5352 + 51000) >> 16).to_i16()
+    }
+    out
+}
+
+@overflow(wrap)
+fn forward_dc(dc: [i16; 16]) -> [i16; 16] {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let a0 = dc[i * 4].to_i32() + dc[i * 4 + 2].to_i32()
+        let a1 = dc[i * 4 + 1].to_i32() + dc[i * 4 + 3].to_i32()
+        let a2 = dc[i * 4 + 1].to_i32() - dc[i * 4 + 3].to_i32()
+        let a3 = dc[i * 4].to_i32() - dc[i * 4 + 2].to_i32()
+        t[i * 4] = a0 + a1
+        t[i * 4 + 1] = a3 + a2
+        t[i * 4 + 2] = a3 - a2
+        t[i * 4 + 3] = a0 - a1
+    }
+    let out = [0i16; 16]
+    for i in 0..4u64 {
+        let a0 = t[i] + t[8 + i]
+        let a1 = t[4 + i] + t[12 + i]
+        let a2 = t[4 + i] - t[12 + i]
+        let a3 = t[i] - t[8 + i]
+        out[i] = ((a0 + a1) >> 1).to_i16()
+        out[4 + i] = ((a3 + a2) >> 1).to_i16()
+        out[8 + i] = ((a3 - a2) >> 1).to_i16()
+        out[12 + i] = ((a0 - a1) >> 1).to_i16()
+    }
+    out
+}
+
+/// What a reader makes of the coefficients `c`: the first one for each of 16 blocks.
+@overflow(wrap)
+fn inverse_dc(c: [i16; 16]) -> [i16; 16] {
+    let m = [0i32; 16]
+    for i in 0..4u64 {
+        let a0 = c[i].to_i32() + c[12 + i].to_i32()
+        let a1 = c[4 + i].to_i32() + c[8 + i].to_i32()
+        let a2 = c[4 + i].to_i32() - c[8 + i].to_i32()
+        let a3 = c[i].to_i32() - c[12 + i].to_i32()
+        m[i] = a0 + a1
+        m[8 + i] = a0 - a1
+        m[4 + i] = a3 + a2
+        m[12 + i] = a3 - a2
+    }
+    let out = [0i16; 16]
+    for i in 0..4u64 {
+        let dc = m[i * 4] + 3
+        let a0 = dc + m[i * 4 + 3]
+        let a1 = m[i * 4 + 1] + m[i * 4 + 2]
+        let a2 = m[i * 4 + 1] - m[i * 4 + 2]
+        let a3 = dc - m[i * 4 + 3]
+        out[i * 4] = ((a0 + a1) >> 3).to_i16()
+        out[i * 4 + 1] = ((a3 + a2) >> 3).to_i16()
+        out[i * 4 + 2] = ((a0 - a1) >> 3).to_i16()
+        out[i * 4 + 3] = ((a3 - a2) >> 3).to_i16()
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+fn clip(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+/// Adds the coefficients `c` to the prediction at `at`, exactly as a reader does.
+@overflow(wrap)
+fn inverse_add(c: [i16; 16], mut to: [u8; 832], at: u64) {
+    let t = [0i32; 16]
+    for i in 0..4u64 {
+        let x0 = c[i].to_i32()
+        let x1 = c[4 + i].to_i32()
+        let x2 = c[8 + i].to_i32()
+        let x3 = c[12 + i].to_i32()
+        let a = x0 + x2
+        let b = x0 - x2
+        let m = ((x1 * 35468) >> 16) - (((x3 * 20091) >> 16) + x3)
+        let d = ((x1 * 20091) >> 16) + x1 + ((x3 * 35468) >> 16)
+        t[i * 4] = a + d
+        t[i * 4 + 1] = b + m
+        t[i * 4 + 2] = b - m
+        t[i * 4 + 3] = a - d
+    }
+    for i in 0..4u64 {
+        let x0 = t[i] + 4
+        let x1 = t[4 + i]
+        let x2 = t[8 + i]
+        let x3 = t[12 + i]
+        let a = x0 + x2
+        let b = x0 - x2
+        let m = ((x1 * 35468) >> 16) - (((x3 * 20091) >> 16) + x3)
+        let d = ((x1 * 20091) >> 16) + x1 + ((x3 * 35468) >> 16)
+        let r = at + i * 32
+        to[r] = clip(to[r].to_i32() + ((a + d) >> 3))
+        to[r + 1] = clip(to[r + 1].to_i32() + ((b + m) >> 3))
+        to[r + 2] = clip(to[r + 2].to_i32() + ((b - m) >> 3))
+        to[r + 3] = clip(to[r + 3].to_i32() + ((a - d) >> 3))
+    }
+}

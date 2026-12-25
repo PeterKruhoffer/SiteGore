@@ -1,0 +1,6 @@
+/// A lossy WebP encoder for photos. It is pure: bytes in, bytes out, with no files, clock or network.
+Package {
+    name: "webp"
+    version: "0.1.0"
+    deps: []
+}

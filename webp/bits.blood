@@ -1,0 +1,62 @@
+/// The arithmetic coder that packs a VP8 frame.
+namespace webp
+
+struct BitWriter {
+    out: Vec<u8> = [],
+    /// One less than the width of the current interval.
+    range: u32 = 254,
+    value: u32 = 0,
+    /// Bits of `value` that are ready, less 8.
+    ready: i32 = -8,
+    /// Bytes of 255 held back, as a carry would turn them into 0.
+    held: u64 = 0,
+}
+
+@overflow(wrap)
+fn BitWriter.flush(mut w: BitWriter) {
+    let s = (8 + w.ready).to_u32()
+    let bits = w.value >> s
+    w.value -= bits << s
+    w.ready -= 8
+    if bits & 0xff == 0xff { w.held += 1; return }
+    let carry = bits & 0x100 != 0
+    if carry && w.out.len() > 0 { let last = w.out.len() - 1; w.out[last] = (w.out[last].to_u32() + 1).to_u8() }
+    while w.held > 0 { w.out.push(if carry { 0 } else { 255 }); w.held -= 1 }
+    w.out.push((bits & 0xff).to_u8())
+}
+
+/// Writes `bit`, which is false in `prob` of 256 cases.
+@inline
+@overflow(wrap)
+fn BitWriter.put(mut w: BitWriter, bit: bool, prob: u32) {
+    let split = (w.range * prob) >> 8
+    if bit { w.value += split + 1; w.range -= split + 1 } else { w.range = split }
+    if w.range < 127 {
+        let shift = (w.range + 1).leading_zeros() - 24
+        w.range = ((w.range + 1) << shift) - 1
+        w.value <<= shift
+        w.ready += shift.to_i32()
+        if w.ready > 0 { w.flush() }
+    }
+}
+
+/// Writes the low `count` bits of `n`, highest first.
+fn BitWriter.number(mut w: BitWriter, n: u32, count: u32) {
+    for i in 0..count { w.put((n >> (count - 1 - i)) & 1 != 0, 128) }
+}
+
+/// Writes whether `n` is other than 0, and then its size in `count` bits and its sign.
+fn BitWriter.optional(mut w: BitWriter, n: i32, count: u32) {
+    w.put(n != 0, 128)
+    if n == 0 { return }
+    w.number((if n < 0 { -n } else { n }).to_u32(), count)
+    w.put(n < 0, 128)
+}
+
+fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    w.number(0, (9 - w.ready).to_u32())
+    w.ready = 0
+    w.flush()
+    let BitWriter { out, .. } = move w
+    out
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["kit", "cms", "site", "vendor/http"]
+    members: ["kit", "cms", "site", "webp", "vendor/http"]
     toolchain: "0.0.23"
 }

@@ -1,0 +1,62 @@
+/// Where the picture can take a coarser step: errors hide in busy parts and show in smooth ones.
+namespace webp
+
+/// How busy each macroblock is, as the logarithm of how much its brightness varies nearby.
+@overflow(wrap)
+fn busy(p: Planes) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(p.across * p.down)
+    let ys = p.across * 16
+    for y in 0..p.down { for x in 0..p.across {
+        let total: f64 = 0.0
+        for n in 0..4u64 {
+            let at = (y * 16 + (n >> 1) * 8) * ys + x * 16 + (n & 1) * 8
+            let sum: u32 = 0
+            let squares: u32 = 0
+            for r in 0..8u64 { for i in 0..8u64 { let v = p.y[at + r * ys + i].to_u32(); sum += v; squares += v * v } }
+            total += log2((squares - ((sum.to_u64() * sum.to_u64()) >> 6).to_u32()).to_f64() / 64.0 + 8.0)
+        }
+        out.push((total / 4.0).to_f32())
+    } }
+    // Its neighbors count too, so that the steps change more slowly.
+    let wide: Vec<f32> = Vec.with_capacity<f32>(out.len())
+    for y in 0..p.down { for x in 0..p.across {
+        let sum: f64 = 0.0
+        let count: f64 = 0.0
+        for j in (if y > 0 { y - 1 } else { 0 })..std.num.min<u64>(y + 2, p.down) { for i in (if x > 0 { x - 1 } else { 0 })..std.num.min<u64>(x + 2, p.across) {
+            sum += out[j * p.across + i].to_f64()
+            count += 1.0
+        } }
+        wide.push((out[y * p.across + x].to_f64() * 0.7 + sum / count * 0.3).to_f32())
+    } }
+    wide
+}
+
+/// Sorts `values` into four groups of like ones and gives each its group; `middles` gets their means, lowest first.
+fn group(values: Vec<f32>, mut middles: [f32; 4]) -> Vec<u8> {
+    let low: f32 = 1000.0
+    let high: f32 = -1000.0
+    for v in values { low = std.f32.min(low, v); high = std.f32.max(high, v) }
+    for i in 0..4u64 { middles[i] = low + (high - low) * (i.to_f32() + 0.5) / 4.0 }
+    let out: Vec<u8> = Vec.filled(values.len(), 0u8)
+    for _ in 0..12u32 {
+        let sums = [0.0f64; 4]
+        let counts = [0u64; 4]
+        for i in 0..values.len() {
+            let v = values[i]
+            let g: u64 = 0
+            while g < 3 && v * 2.0 > middles[g] + middles[g + 1] { g += 1 }
+            out[i] = g.to_u8()
+            sums[g] += v.to_f64()
+            counts[g] += 1
+        }
+        for g in 0..4u64 { if counts[g] > 0 { middles[g] = (sums[g] / counts[g].to_f64()).to_f32() } }
+    }
+    out
+}
+
+/// The quantizer whose step is nearest to `step`.
+fn quantizer_of(step: f64) -> i32 {
+    let q: u64 = 0
+    while q < 127 && step * 2.0 > AC_STEPS[q].to_f64() + AC_STEPS[q + 1].to_f64() { q += 1 }
+    q.to_i32()
+}

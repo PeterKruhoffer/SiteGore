@@ -9,6 +9,7 @@ Install the compiler and PostgreSQL as in [Without Docker](install.md#without-do
 | `cms/` | The CMS: admin, publishing, API, webhooks. |
 | `site/` | The example website, Claret & Co. |
 | `kit/` | What the two share, and what another Blood site would use: API types, a client, rich text. |
+| `webp/` | A WebP encoder for photos, written for SiteGore. It needs nothing else, so another Blood program can use it as it is. |
 | `js/` | The kit for React, Next.js and Astro, and two example sites. |
 | `vendor/http/` | Blood's HTTP package with a higher limit for headers. See `PATCHES.md` there. |
 

@@ -1,0 +1,64 @@
+/// Files are read back with Blood's own WebP reader.
+namespace webp
+
+/// A picture of `w` by `h` with soft shades, hard edges and grain; no two of its corners are alike.
+fn scene(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seed: u32 = 1
+    // Colors change slowly in a small one too, as a file has one for each four pixels.
+    let wide = std.num.max<u32>(w, 64)
+    let high = std.num.max<u32>(h, 64)
+    for y in 0..h { for x in 0..w {
+        seed = (seed * 75 + 74) % 65_537
+        let grain = seed % 9
+        let stripe = if (x + y / 2) % 23 < 5 { 70u32 } else { 0 }
+        out.push_bytes([(40 + x * 120 / wide + stripe + grain).to_u8(), (50 + y * 120 / high + stripe + grain).to_u8(), (150 - x * 60 / wide + stripe + grain).to_u8(), 255])
+    } }
+    out
+}
+
+/// The mean error in the block of 8 by 8 pixels where it is largest, up to the picture's last row and column.
+fn worst_block(a: [u8], b: [u8], w: u64, h: u64) -> f64 {
+    let worst: f64 = 0.0
+    for top in 0..(h + 7) / 8 { for left in 0..(w + 7) / 8 {
+        let sum: u64 = 0
+        let count: u64 = 0
+        for y in top * 8..std.num.min<u64>(top * 8 + 8, h) { for x in left * 8..std.num.min<u64>(left * 8 + 8, w) {
+            for c in 0..3u64 {
+                let at = (y * w + x) * 4 + c
+                sum += (std.num.max<u8>(a[at], b[at]) - std.num.min<u8>(a[at], b[at])).to_u64()
+            }
+            count += 3
+        } }
+        worst = std.f64.max(worst, sum.to_f64() / count.to_f64())
+    } }
+    worst
+}
+
+// One wrong bit or guess changes all that follows it, so the last block tells of every one before.
+test "a reader gets the whole picture back, whatever its size" {
+    for (w, h) in [(1u32, 1u32), (2, 3), (15, 17), (16, 16), (33, 1), (1, 40), (61, 47), (160, 100), (128, 131)] {
+        let from = scene(w, h)
+        for (quality, most) in [(95u32, 5.0f64), (80, 8.0), (20, 20.0)] {
+            let back = image.decode(encode(from, w, h, quality)?, image.Caps.default())?
+            assert back.w == w && back.h == h
+            assert worst_block(from, back.pixels, w.to_u64(), h.to_u64()) < most
+        }
+    }
+}
+
+test "a lower quality makes a smaller file, and a photo's is smaller than a JPEG" {
+    let from = scene(200, 120)
+    let sizes = [encode(from, 200, 120, q)?.len() for q in [1u32, 30, 60, 80, 100]]
+    for i in 1..sizes.len() { assert sizes[i] > sizes[i - 1] }
+    let jpeg = image.jpeg_encode_420(image.Image { w: 200, h: 120, pixels: from }, 80)?
+    assert sizes[3] * 10 < jpeg.len() * 9
+}
+
+test "a size that no WebP has, or that the pixels do not fit, is refused" {
+    let four = [255u8; 4]
+    assert (try encode(four, 0, 1, 80)).err() is .Some(Error.BadSize)
+    assert (try encode(four, 1, 2, 80)).err() is .Some(Error.BadSize)
+    assert (try encode(Vec.filled(16_384 * 4, 0u8), 16_384, 1, 80)).err() is .Some(Error.BadSize)
+    assert encode(Vec.filled(16_383 * 4, 0u8), 16_383, 1, 80)?.len() > 0
+}
