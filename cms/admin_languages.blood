@@ -14,11 +14,13 @@ fn by_language(ctx: Ctx, pages: Vec<PageRow>) -> Vec<PageRow> {
     out
 }
 
+@derive(sql.Row)
+struct LanguageRow { id: str, slug: str, language: str, site: str }
+
 /// The page's versions above its content: links to those there are, and to make those there are not.
 fn version_bar(ctx: Ctx, page: Page) -> kit.html.Html needs { sql.Db } fails { sql.Error, Fault } {
     if ctx.languages.len() < 2 { return kit.html.none() }
-    let rows = page_rows(ctx.site)?
-    rows.retain({ r => r.translation_group == page.group() })
+    let rows = sql"SELECT id, slug, language, site FROM pages WHERE translation_group = ${page.group()}".query_as<LanguageRow>()?
     let old = outdated_translations()?
     let out: Vec<kit.html.Html> = []
     for l in ctx.languages {

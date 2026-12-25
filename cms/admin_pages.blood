@@ -62,8 +62,10 @@ fn pages_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { 
         for i in 0..pages.len() { is_open.push(!folds || open.contains(pages[i].id)) }
         // A tree with a single top, such as a start page, starts one level open.
         let tops = [i for i in 0..pages.len() if tree[i].above == i]
+        let tops_in = Map.new<str, u64>()
+        for i in tops { tops_in.insert(pages[i].language.clone(), (tops_in.get_cloned(pages[i].language) ?? 0) + 1) }
         for i in tops {
-            if [t for t in tops if pages[t].language == pages[i].language].len() == 1 && !open.contains("-${pages[i].id}") { is_open[i] = true }
+            if tops_in.get_cloned(pages[i].language) == .Some(1) && !open.contains("-${pages[i].id}") { is_open[i] = true }
         }
         let all = l.all
         if pages.find_index({ p => p.id == at }) is .Some(start) {

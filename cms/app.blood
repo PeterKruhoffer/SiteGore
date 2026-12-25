@@ -8,14 +8,20 @@ const PATHS: [str; 12] = [
 
 priv const MAX_BODY: u64 = MAX_UPLOAD + 1024
 
+/// Screens that go through every page of a site, which takes a while on a large one.
+priv const WHOLE_SITE: [str; 8] = [
+    "/admin", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/delete", "/admin/pages/{id}/together", "/admin/find", "/admin/pick", "/admin/translations",
+]
+
 /// Requests that change something may wait for the lock, and ones that read or write files may wait for
-/// a store elsewhere, so both run on threads of their own; see [[SlowRequests]].
+/// a store elsewhere. Those and [[WHOLE_SITE]] would hold up visitors, so they run on threads of their own; see [[SlowRequests]].
 ///
 /// Only an import takes more than an upload does.
 priv fn plan_of(path: str, post: bool) -> http.BodyPlan {
     let files = path.starts_with("/media/") || path == "/admin/transfer" || path == "/api/export" || path == "/api/import/media/{id}"
+    let long = files || one_of(WHOLE_SITE, path)
     if post && (path == "/admin/transfer" || path == "/api/import") { return .Worker { max_bytes: .Some(MAX_IMPORT) } }
-    if post || files { .Worker { max_bytes: .Some(MAX_BODY) } } else { .Buffer { max_bytes: .Some(MAX_BODY) } }
+    if post || long { .Worker { max_bytes: .Some(MAX_BODY) } } else { .Buffer { max_bytes: .Some(MAX_BODY) } }
 }
 
 pub layer Cms(assets: Assets): http.App needs { sql.Db, Files, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { cache.Error } {

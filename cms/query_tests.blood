@@ -69,3 +69,11 @@ test "listings filter, sort and page published pages only" {
         }
     }
 }
+
+test "every page comes right before the pages below it" {
+    // Characters that sort before a slash, and names that only start alike.
+    let paths = ["/a-b", "/a/b/c", "/ab", "/", "/a", "/a-b/c", "/a/b-c", "/a/b"]
+    paths.sort_by { a, b => path_order(a, b) }
+    assert paths == ["/", "/a", "/a/b", "/a/b/c", "/a/b-c", "/a-b", "/a-b/c", "/ab"]
+    assert path_order("/a", "/a") is .Equal
+}
