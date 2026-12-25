@@ -307,3 +307,19 @@ test "a site goes to another installation, and is deleted only once it is empty"
         }
     }
 }
+
+test "the version before sites still finds the main site's pages while a deploy replaces it" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            let _ = two_sites()?
+            // How that version asks, word for word.
+            let path = "/about"
+            assert sql"SELECT title FROM snapshots WHERE page_id = live_page_at_path($path)".scalar<str>()? == "Main about"
+            assert sql"SELECT title FROM pages WHERE id = page_at_path($path)".scalar<str>()? == "Main about"
+        }
+    }
+}

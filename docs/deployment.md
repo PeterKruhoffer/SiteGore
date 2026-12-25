@@ -47,6 +47,10 @@ The machine that builds the image needs an x86-64 CPU with AVX2 (Intel Haswell, 
 docker build --build-arg BLOOD_CPU=x86-64-v3 .
 ```
 
+### Upgrades
+
+The new version upgrades the database when it starts, in transactions, so an upgrade that is cut off changes nothing and runs again at the next start. A host that starts the new version before it stops the old one, as Railway does, has the old one answer visitors meanwhile. When the upgrade brings several sites (database version 18), publishing from the old version fails with an error until the new one has taken over. Nothing is lost: drafts still save, and a page scheduled for those seconds goes live from the new version. The same holds when the new version does not start and the old one stays.
+
 ### Workers
 
 A runtime error in Blood (exit code 101) ends the process it happens in. So the CMS's first process starts `SITEGORE_WORKERS` worker processes, 4 by default, that share one port, and starts a worker again as soon as it stops. A bug in one request then fails only the requests that worker holds; the others keep their connections, and uploads and downloads in progress on them finish. The log shows the error and its source line, then `SiteGore worker 0 stopped with a runtime error (exit code 101)…`. A worker that stops within 10 seconds of starting waits 1 second before it starts again, then 2, 4 and up to 30, so a database that is down does not start workers in a tight loop.

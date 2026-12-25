@@ -57,6 +57,16 @@ const SITES: str = """
         FROM members m WHERE m.id = member';
     """
 
+/// What the version before [[SITES]] reads pages with. In a deploy it answers visitors until the new one
+/// is ready, on the upgraded database, and it stays when the new one does not start. It knows only the
+/// main site. It cannot publish meanwhile, which fails without changing anything.
+const BEFORE_SITES: str = """
+    CREATE FUNCTION live_page_at_path(wanted TEXT) RETURNS TEXT LANGUAGE sql STABLE AS 'SELECT live_page_at_path('''', wanted)';
+    CREATE FUNCTION page_at_path(wanted TEXT) RETURNS TEXT LANGUAGE sql STABLE AS 'SELECT page_at_path('''', wanted)';
+    INSERT INTO settings(key, value) SELECT 'languages', languages FROM sites WHERE id = '' UNION ALL SELECT 'preview_url', preview_url FROM sites WHERE id = ''
+        ON CONFLICT (key) DO NOTHING;
+    """
+
 /// The main site's ID where sites are named: in the API for agents, exports and the address bar.
 pub const MAIN_SITE: str = "main"
 

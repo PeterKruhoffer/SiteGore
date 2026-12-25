@@ -74,7 +74,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 15, name: "notices", up: NOTICES },
         sql.Migration { version: 16, name: "languages", up: LANGUAGES },
         sql.Migration { version: 17, name: "picture sizes", up: PICTURE_SIZES },
-        sql.Migration { version: 18, name: "sites", up: SITES }])?
+        sql.Migration { version: 18, name: "sites", up: SITES },
+        sql.Migration { version: 19, name: "before sites", up: BEFORE_SITES }])?
 }
 
 /// Shared content that goes live with a scheduled page, as it was when the page was scheduled.
