@@ -29,6 +29,12 @@ Content, including uploaded media, lives in the `postgres_data` volume. With `SI
 
 For an Internet-facing machine, put a TLS reverse proxy in front of ports 3000 and 3001. Allow request bodies of at least 10 MiB for media uploads; nginx defaults to 1 MB.
 
+### Before you add a second site
+
+**Back up the database before you add a second site.** Versions of SiteGore from before [several sites](../README.md#several-sites) can start on a database that has them, but do not know about sites: they mix the sites' content, and any API key reads all of it. So once there is a second site, do not run an older version on that database.
+
+To go back, stop the CMS, restore the backup from before the second site into an empty database, and start the older version on that. Everything done since the backup is missing there, so keep the newer database too. With files outside PostgreSQL, back up the [media store](#media-storage) at the same time.
+
 ### What the image is
 
 The image is about 45 MB: the two programs, the admin's CSS and scripts in `/app/assets`, glibc and CA certificates from Google's distroless base, and BusyBox for the health check. It runs as the unprivileged `nonroot` user (uid 65532) and checks `GET /health` on `$PORT` every 30 seconds. `/health` answers 200 only when the database answers.
@@ -41,11 +47,15 @@ The machine that builds the image needs an x86-64 CPU with AVX2 (Intel Haswell, 
 docker build --build-arg BLOOD_CPU=x86-64-v3 .
 ```
 
+### Upgrades
+
+The new version upgrades the database when it starts, in transactions, so an upgrade that is cut off changes nothing and runs again at the next start. A host that starts the new version before it stops the old one, as Railway does, has the old one answer visitors meanwhile. When the upgrade brings several sites (database version 18), publishing from the old version fails with an error until the new one has taken over. Nothing is lost: drafts still save, and a page scheduled for those seconds goes live from the new version. The same holds when the new version does not start and the old one stays.
+
 ### Workers
 
 A runtime error in Blood (exit code 101) ends the process it happens in. So the CMS's first process starts `SITEGORE_WORKERS` worker processes, 4 by default, that share one port, and starts a worker again as soon as it stops. A bug in one request then fails only the requests that worker holds; the others keep their connections, and uploads and downloads in progress on them finish. The log shows the error and its source line, then `SiteGore worker 0 stopped with a runtime error (exit code 101)…`. A worker that stops within 10 seconds of starting waits 1 second before it starts again, then 2, 4 and up to 30, so a database that is down does not start workers in a tight loop.
 
-A worker also stops, and starts again with new connections, when a read has not ended after 60 seconds, a change after 5 minutes, or a round of background work after 15. That happens when the database's host vanishes without closing its connections, which would otherwise leave the worker waiting for good. The log then says `a request or background job never ended`.
+A worker also stops, and starts again with new connections, when a read has not ended after 60 seconds, a change after 5 minutes, or a round of background work after 15. That happens when the database's host vanishes without closing its connections, which would otherwise leave the worker waiting for good. The log then says `a request or background job never ended`. On Linux, workers also stop within 5 seconds when the first process was killed, so that they do not answer beside the next one.
 
 Only worker 0 publishes and unpublishes on schedule and sends webhooks, so they happen once. Each worker keeps its own copy of the headless API's answers and sees a change in PostgreSQL within 2 ms. A worker uses about 6 MB of memory when idle and up to 4 database connections, and worker 0 one more for each background job: schedules, webhooks and email. Webhooks have a job of their own, so an endpoint that never answers does not make a scheduled page late. Deliveries are forgotten after a month. On `SIGTERM` the CMS asks every worker to finish the requests it holds and waits up to 10 seconds.
 

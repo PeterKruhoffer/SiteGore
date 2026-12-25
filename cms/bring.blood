@@ -493,7 +493,7 @@ fn arrange(h: Haul, k: Known, ids: Ids, source: str, make_room: bool) -> Arrival
     for item in h.site.items {
         let id = ids.of("item", item.id)
         if stays(before, "item", id, "item", item.name, mut a.notes) { continue }
-        if k.items.get_cloned(id) is .Some(kind) {
+        if k.items.get_view(id) is .Some(kind) {
             if kind != ids.of(ITEM_TYPE, item.type_id) || (!before.same.contains("item $id") && !make_room) {
                 a.notes.add("lost", "item", item.name, "Other shared content here has the ID $id")
                 a.in_the_way += 1
@@ -876,7 +876,7 @@ priv fn Page.all_paths(p: Page) -> Vec<str> {
 }
 
 /// Adds one file to the library, from those read ahead. False when it was not handed out.
-priv fn bring_file(actor: Actor, site: str, m: Media, with_bytes: bool, mut report: BringReport, mut notes: Notes) -> bool needs { Files, sql.Db } fails { sql.Error, Fault } {
+priv fn bring_file(actor: Actor, site: str, m: Media, with_bytes: bool, mut report: BringReport, mut notes: Notes) -> bool needs { sql.Db } fails { sql.Error, Fault } {
     if sql"SELECT size FROM media WHERE id = ${m.id}".scalar_opt<i64>()? is .Some(size) {
         if size != m.size { fail .Conflict { message: "Another file here has the ID of ${m.filename}, ${m.id}" } }
         if sql"SELECT 1::bigint FROM media WHERE id = ${m.id} AND site <> $site".scalar_opt<i64>()? is .Some(_) {

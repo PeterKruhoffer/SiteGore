@@ -12,6 +12,8 @@ struct Config {
     assets: str,
     demo: bool,
     workers: u64,
+    /// The process that started this one, from `--worker N PID`.
+    supervisor: Option<u64>,
     oidc_issuer: str,
     oidc_client_id: str,
     oidc_client_secret: str,
@@ -54,6 +56,7 @@ priv fn read_config() -> Config needs { std.sys.Env } {
         assets: env("SITEGORE_ASSETS", "cms/assets"),
         demo: env("SITEGORE_DEMO", "") == "true",
         workers: std.num.max<u64>(1, std.num.parse_u64(env("SITEGORE_WORKERS", "4")) ?? 4),
+        supervisor: (try std.num.parse_u64(std.sys.Env.arg(2) ?? "")).ok(),
         oidc_issuer: env("SITEGORE_OIDC_ISSUER", ""),
         oidc_client_id: env("SITEGORE_OIDC_CLIENT_ID", ""),
         oidc_client_secret: env("SITEGORE_OIDC_CLIENT_SECRET", ""),
@@ -316,7 +319,7 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, m
             let readers = fork { files.run() }
             // These threads finish what they hold, then stop, however the server ends.
             defer { files.close(); readers.join_ok() }
-            let guard = fork { watch_over(watch) }
+            let guard = fork { watch_over(watch, config.supervisor) }
             defer std.tasks.Task.cancel(move guard)
             provide { http.WorkerLane.FromPool(files), http.Exchange.FromApp, http.Ticker.None, http.PipeLane.None } {
                 if n > 0 { server.run_on_signals(signals)? } else {
@@ -355,7 +358,7 @@ priv fn run(config: Config, worker: Option<u64>, pool: sql.pg.Pool, store: Optio
         if n == config.workers {
             std.sys.Stdio.eprintln("SiteGore worker $n makes smaller images")
             scope {
-                let guard = fork { watch_over(watch) }
+                let guard = fork { watch_over(watch, config.supervisor) }
                 defer std.tasks.Task.cancel(move guard)
                 size_pictures(watch)
             }
@@ -378,7 +381,7 @@ pub fn main() -> u8 {
         if (std.sys.Env.arg(0) ?? "") == "reset-admin" { return reset_admin_command(config.database_url, std.sys.Env.arg(1) ?? "") }
         let command = std.sys.Env.arg(0) ?? ""
         if command == "status" || command == "pull" || command == "push" { return sync_command(command) }
-        // `sitegore --worker N` is a worker the first process started. A worker never starts
+        // `sitegore --worker N PID` is a worker the first process, PID, started. A worker never starts
         // workers of its own, even when its number is missing.
         let is_worker = (std.sys.Env.arg(0) ?? "") == "--worker"
         let worker: Option<u64> = if is_worker { (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() } else { .None }

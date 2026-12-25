@@ -2,7 +2,7 @@
 /// what came. bring_source.blood does the work, apart from any request, and this shows how it stands.
 namespace sitegore
 
-fn bring_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+fn bring_screen(ctx: Ctx) -> http.Response needs { sql.Db } fails { sql.Error } {
     let row = bring_row()?
     let body = match row {
         .None => bring_form(ctx, "", ""),

@@ -91,7 +91,7 @@ class Cms:
 
     def answering(self):
         # Not the last worker, which answers no requests: it makes smaller versions of images.
-        return [int(p) for p in subprocess.run(["pgrep", "-P", str(self.process.pid), "-f", "--", "--worker [01]$"], capture_output=True, text=True).stdout.split()]
+        return [int(p) for p in subprocess.run(["pgrep", "-P", str(self.process.pid), "-f", "--", "--worker [01] "], capture_output=True, text=True).stdout.split()]
 
 
 class HeldLock:
@@ -317,6 +317,21 @@ def a_vanished_database_host_is_survived(cms):
         assert not set(before) & set(far.answering()), "a worker with dead connections is still running"
 
 
+def workers_stop_with_the_process_that_started_them(cms):
+    alone = Cms(PORT + 5)
+    alone.start()
+    alone.wait()
+    workers = [int(p) for p in subprocess.run(["pgrep", "-P", str(alone.process.pid)], capture_output=True, text=True).stdout.split()]
+    assert len(workers) == 3, f"expected 3 workers, found {workers}"
+    alone.process.kill()
+    alone.process.wait()
+    time.sleep(12)
+    left = [p for p in workers if os.path.exists(f"/proc/{p}")]
+    for p in left:
+        os.kill(p, signal.SIGKILL)
+    assert not left, f"workers {left} still ran without the process that started them"
+
+
 def far_request(port, headers):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
@@ -345,8 +360,9 @@ CHECKS = [
     lambda cms: saves_survive(cms, kill_a_worker),
     lambda cms: saves_survive(cms, cut_connections),
     a_vanished_database_host_is_survived,
+    workers_stop_with_the_process_that_started_them,
 ]
-NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "servers can start side by side", "killing workers loses no save", "losing the database connection loses no save", "a database host that vanishes is survived"]
+NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "servers can start side by side", "killing workers loses no save", "losing the database connection loses no save", "a database host that vanishes is survived", "workers stop with the process that started them"]
 
 
 def main():

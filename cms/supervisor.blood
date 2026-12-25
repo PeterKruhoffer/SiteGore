@@ -26,6 +26,15 @@ priv const MAX_DELAY_MS: u64 = 30_000
 /// How long workers get to finish the requests they hold when the CMS is told to stop.
 priv const STOP_GRACE_MS: u64 = 10_000
 
+/// Whether the process that started this worker is gone, as when it was killed. The worker would
+/// otherwise carry on beside the next CMS, on the same port, with old code and a second worker 0.
+/// `supervisor` is its process ID, or `.None` when someone started the worker by hand. Only Linux
+/// says so, under /proc; elsewhere the answer is no.
+fn is_orphan(supervisor: Option<u64>) -> bool needs { std.sys.Fs } {
+    let .Some(pid) = supervisor else { return false }
+    (std.sys.Fs.exists("/proc/self") ?? false) && !(std.sys.Fs.exists("/proc/$pid") ?? true)
+}
+
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 priv fn next_delay(delay_ms: u64) -> u64 {
@@ -45,6 +54,7 @@ priv fn start(program: str, n: u64, delay_ms: u64) -> Worker needs { std.sys.Pro
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "--worker")
     std.sys.arg(mut cmd, "$n")
+    std.sys.arg(mut cmd, "${std.sys.Process.pid()}")
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
     std.sys.Stdio.eprintln("SiteGore started worker $n as process ${child.pid()}")
     Worker { n, started_ms: now_ms(), delay_ms, child }
