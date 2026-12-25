@@ -43,14 +43,17 @@ pub fn Watch.is_stuck(w: Watch) -> bool needs { std.sys.Clock } {
     w.running.with({ mut r => r.until.values().any({ until => until < t }) })
 }
 
-/// Ends this process when something is stuck. Runs beside everything else until cancelled.
-fn watch_over(watch: Watch) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+/// Ends this process when something is stuck, or when `supervisor`, which started it, is gone; see
+/// [[is_orphan]]. Runs beside everything else until cancelled.
+fn watch_over(watch: Watch, supervisor: Option<u64>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     while true {
         std.tasks.sleep(std.time.seconds(5)) catch { std.tasks.Cancelled => return }
-        if watch.is_stuck() {
-            std.sys.Stdio.eprintln("error: a request or background job never ended, most likely because the database or a store stopped answering. This worker stops to start afresh")
-            assert !watch.is_stuck()
-        }
+        let orphan = is_orphan(supervisor)
+        if orphan { std.sys.Stdio.eprintln("error: the process that started this worker is gone. This worker stops, so that it does not run beside the next one") }
+        assert !orphan
+        let stuck = watch.is_stuck()
+        if stuck { std.sys.Stdio.eprintln("error: a request or background job never ended, most likely because the database or a store stopped answering. This worker stops to start afresh") }
+        assert !stuck
     }
 }
 
