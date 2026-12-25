@@ -74,23 +74,13 @@ fn repeated(piece: str, bytes: u64) -> str {
     out
 }
 
-test "hostile input of 320 KB converts in time that grows with its length" {
+test "hostile input converts in time that grows with its length" {
     provide { std.sys.Host } {
         // Each took seconds, or all memory, when the work grew with the square of the length.
         let html: [str; 7] = ["<b>x", "<a ", "<'>'", "&", "<script>", "<!--", "<a href=\"/x\"><b>x"]
         let md: [str; 6] = ["[", "[a](", "`", "**", "*a _b ~~c [d", "\\*"]
-        for piece in html {
-            let at = std.sys.Clock.now()
-            let _ = html_to_rich(repeated(piece, 320 * 1024), all_features())
-            let ms = (std.sys.Clock.now() - at) / 1_000_000
-            assert ms < 1500
-        }
-        for piece in md {
-            let at = std.sys.Clock.now()
-            let _ = markdown_to_rich(repeated(piece, 320 * 1024), all_features())
-            let ms = (std.sys.Clock.now() - at) / 1_000_000
-            assert ms < 1500
-        }
+        for piece in html { assert grows_with_length(true, "", piece, "") }
+        for piece in md { assert grows_with_length(false, "", piece, "") }
     }
 }
 
@@ -374,12 +364,12 @@ test "what the kit writes for a table comes back as it was, empty cells too" {
 
 /// Whether converting `before`, 80 KB of `piece` and `after` costs about what eight texts with 10 KB of
 /// it cost. Work that grows with the square of the length costs eight times as much. Both sides are as
-/// much text, so a slow or busy machine slows them alike; when only the long text is interrupted, it is
-/// tried again.
+/// much text, so a slow or busy machine slows them alike. An interruption can last longer than one
+/// conversion, so each new try does twice the work, until interruptions fall on both sides alike.
 fn grows_with_length(html: bool, before: str, piece: str, after: str) -> bool needs { std.sys.Clock } {
     let short = "$before${repeated(piece, 10 * 1024)}$after"
     let long = "$before${repeated(piece, 80 * 1024)}$after"
-    for _ in 0..5 { if convert_time(html, long, 1) < 3 * convert_time(html, short, 8) { return true } }
+    for times in [1u64, 2, 4, 8, 16] { if convert_time(html, long, times) < 3 * convert_time(html, short, 8 * times) { return true } }
     false
 }
 
