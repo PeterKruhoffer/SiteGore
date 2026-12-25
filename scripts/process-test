@@ -59,8 +59,8 @@ class Member:
 
 
 class Cms:
-    def __init__(self, port=PORT):
-        self.port = port
+    def __init__(self, port=PORT, db=DB):
+        self.port, self.db = port, db
 
     def __enter__(self):
         self.start()
@@ -68,18 +68,21 @@ class Cms:
         return self
 
     def start(self):
-        env = dict(os.environ, DATABASE_URL=DB, PORT=str(self.port), SITEGORE_ADMIN_PASSWORD=PASSWORD, SITEGORE_API_KEY=KEY, SITEGORE_WORKERS="2")
+        env = dict(os.environ, DATABASE_URL=self.db, PORT=str(self.port), SITEGORE_ADMIN_PASSWORD=PASSWORD, SITEGORE_API_KEY=KEY, SITEGORE_WORKERS="2")
         self.log = open("/tmp/process-test.log", "a")
         self.process = subprocess.Popen([os.environ.get("SITEGORE_BINARY", "build/sitegore")], env=env, stdout=self.log, stderr=self.log)
 
     def __exit__(self, *_):
         self.process.send_signal(signal.SIGTERM)
-        self.process.wait(20)
+        try:
+            self.process.wait(20)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
 
     def wait(self):
         for _ in range(150):
             try:
-                if request("GET", "/health", timeout=2)[0] == 200:
+                if far_request(self.port, {"Authorization": "Bearer " + KEY}) == 200:
                     return
             except OSError:
                 pass
@@ -248,6 +251,81 @@ def servers_start_side_by_side(cms):
             t.__exit__()
 
 
+class Line:
+    """Carries connections to PostgreSQL until `cut`, after which it swallows everything, as a host that vanished does."""
+
+    def __init__(self):
+        self.live = []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        u = urllib.parse.urlparse(DB)
+        self.to = (u.hostname, u.port or 5432)
+        self.url = u._replace(netloc=f"{u.username}:{u.password}@127.0.0.1:{self.server.getsockname()[1]}").geturl()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            a = self.server.accept()[0]
+            b = socket.create_connection(self.to)
+            state = {"open": True}
+            self.live.append(state)
+            for x, y in ((a, b), (b, a)):
+                threading.Thread(target=self.carry, args=(x, y, state), daemon=True).start()
+
+    def carry(self, a, b, state):
+        try:
+            while data := a.recv(65536):
+                if state["open"]:
+                    b.sendall(data)
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def cut(self):
+        for state in self.live:
+            state["open"] = False
+
+
+def a_vanished_database_host_is_survived(cms):
+    line = Line()
+    with Cms(PORT + 4, line.url) as far:
+        key = {"Authorization": "Bearer " + KEY}
+
+        def all_answer(count):
+            """Enough requests, at once, that every worker gets some."""
+            answers = []
+
+            def ask(_):
+                try:
+                    answers.append(far_request(far.port, key))
+                except OSError:
+                    answers.append(0)
+
+            for t in together(count, ask):
+                t.join()
+            return answers == [200] * count
+
+        for _ in range(3):
+            assert all_answer(40), "the CMS did not answer before the database went away"
+        before = far.answering()
+        line.cut()
+        start = time.time()
+        assert not all_answer(40), "the test did not take the database away"
+        while time.time() - start < 150 and not all_answer(40):
+            time.sleep(1)
+        took = time.time() - start
+        assert took < 150, f"the CMS did not answer again within {took:.0f} s of its database connections dying silently"
+        assert not set(before) & set(far.answering()), "a worker with dead connections is still running"
+
+
+def far_request(port, headers):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        c.request("GET", "/api/headless/pages", headers=headers)
+        return c.getresponse().status
+    finally:
+        c.close()
+
+
 def kill_a_worker(cms):
     workers = cms.answering()
     if workers:
@@ -255,7 +333,7 @@ def kill_a_worker(cms):
 
 
 def cut_connections(cms):
-    sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()")
+    sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND usename = current_user AND pid <> pg_backend_pid()")
 
 
 CHECKS = [
@@ -266,8 +344,9 @@ CHECKS = [
     servers_start_side_by_side,
     lambda cms: saves_survive(cms, kill_a_worker),
     lambda cms: saves_survive(cms, cut_connections),
+    a_vanished_database_host_is_survived,
 ]
-NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "servers can start side by side", "killing workers loses no save", "losing the database connection loses no save"]
+NAMES = ["people can read while saves wait", "requests without a session do not wait for saves", "a webhook that never answers does not delay a scheduled page", "an export fits or says why it does not", "servers can start side by side", "killing workers loses no save", "losing the database connection loses no save", "a database host that vanishes is survived"]
 
 
 def main():

@@ -148,7 +148,7 @@ priv fn bring_up_to_date() -> () needs { sql.Db, std.sys.Clock, std.sys.Random }
 /// Publishes scheduled pages and expires others, or with `sending` sends webhooks and moves files into
 /// the store, every few seconds, on its own connections. The two run apart, so that an endpoint or a
 /// store that does not answer holds up neither an editor nor a page's time to go live.
-priv fn background(database_url: str, store: Option<Store>, sending: bool) needs {
+priv fn background(database_url: str, store: Option<Store>, sending: bool, watch: Watch) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client, std.tasks.Tasks, std.sys.Fs
 } {
     while true {
@@ -157,12 +157,15 @@ priv fn background(database_url: str, store: Option<Store>, sending: bool) needs
             defer pool.close()
             provide { sql.pg.Pooled(pool) } {
                 while true {
+                    let round = watch.start(if sending { ROUND_SECONDS } else { CHANGE_SECONDS })
+                    defer watch.end(round)
                     if sending {
                         // While there is more to send, the next round starts at once.
                         while deliver_due()? > 0 { std.tasks.sleep(std.time.millis(10))? }
                         forget_deliveries()?
                         if store is .Some(s) { move_files(s)? }
                     } else { due_in_transaction()? }
+                    watch.end(round)
                     std.tasks.sleep(std.time.seconds(5))?
                 }
             }
@@ -179,7 +182,7 @@ priv fn background(database_url: str, store: Option<Store>, sending: bool) needs
 
 /// Sends email about reviews, every few seconds, apart from [[background]] and on connections of its
 /// own, so that a slow mail server holds up neither scheduled publishing nor webhooks.
-priv fn send_mail(database_url: str, server: MailServer) needs {
+priv fn send_mail(database_url: str, server: MailServer, watch: Watch) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks
 } {
     while true {
@@ -188,7 +191,10 @@ priv fn send_mail(database_url: str, server: MailServer) needs {
             defer pool.close()
             provide { sql.pg.Pooled(pool), Smtp(server.clone()) } {
                 while true {
+                    let round = watch.start(ROUND_SECONDS)
+                    defer watch.end(round)
                     let _ = send_due_mail()?
+                    watch.end(round)
                     std.tasks.sleep(std.time.seconds(5))?
                 }
             }
@@ -203,12 +209,14 @@ priv fn send_mail(database_url: str, server: MailServer) needs {
 /// Measures images and makes their smaller versions, in a process of its own; see pictures.blood.
 /// It rests twice as long as each picture took, so that a library being gone through for the first
 /// time leaves the processor to requests.
-priv fn size_pictures() needs { sql.Db, Files, std.sys.Clock, std.sys.Stdio } {
+priv fn size_pictures(watch: Watch) needs { sql.Db, Files, std.sys.Clock, std.sys.Stdio } {
     let told = std.sys.Clock.now()
     let untold = false
     while true {
         let began = std.sys.Clock.now()
         let pause = std.time.seconds(1)
+        let round = watch.start(CHANGE_SECONDS)
+        defer watch.end(round)
         try {
             let more = make_sizes()?
             if more {
@@ -228,6 +236,7 @@ priv fn size_pictures() needs { sql.Db, Files, std.sys.Clock, std.sys.Stdio } {
                 pause = std.time.seconds(5)
             }
         }
+        watch.end(round)
         std.sys.Clock.sleep(pause)
     }
 }
@@ -284,7 +293,7 @@ fn due_in_transaction() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.S
 /// hands each new connection to one of them. Worker 0 also does the background work, so that it
 /// runs once however many workers there are. Changes and files run on threads of their own, so that
 /// a waiting save or a download does not hold up the requests this worker answers meanwhile; see [[SlowRequests]].
-priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, mail: Option<MailServer>) -> () needs {
+priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, mail: Option<MailServer>, watch: Watch) -> () needs {
     http.App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
     http.Client, std.tasks.Tasks, std.sys.Fs
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
@@ -302,19 +311,21 @@ priv fn serve(config: Config, n: u64, pool: sql.pg.Pool, store: Option<Store>, m
     handle.release()
     std.sys.Stdio.eprintln("SiteGore worker $n listens on port ${config.port}")
     let url = config.database_url.clone()
-    provide { http.SseHub.None, SlowRequests(pool, store.clone()) } {
+    provide { http.SseHub.None, WatchedApp(watch), SlowRequests(pool, store.clone(), watch) } {
         scope {
             let readers = fork { files.run() }
             // These threads finish what they hold, then stop, however the server ends.
             defer { files.close(); readers.join_ok() }
+            let guard = fork { watch_over(watch) }
+            defer std.tasks.Task.cancel(move guard)
             provide { http.WorkerLane.FromPool(files), http.Exchange.FromApp, http.Ticker.None, http.PipeLane.None } {
                 if n > 0 { server.run_on_signals(signals)? } else {
                     scope {
-                        let due = fork { background(url, store.clone(), false) }
+                        let due = fork { background(url, store.clone(), false, watch) }
                         defer std.tasks.Task.cancel(move due)
-                        let sending = fork { background(url, store.clone(), true) }
+                        let sending = fork { background(url, store.clone(), true, watch) }
                         defer std.tasks.Task.cancel(move sending)
-                        let post = fork { if mail is .Some(m) { send_mail(url, m) } }
+                        let post = fork { if mail is .Some(m) { send_mail(url, m, watch) } }
                         defer std.tasks.Task.cancel(move post)
                         let bringing = fork { bring_sites(url, store.clone()) }
                         defer std.tasks.Task.cancel(move bringing)
@@ -339,12 +350,18 @@ priv fn run(config: Config, worker: Option<u64>, pool: sql.pg.Pool, store: Optio
     std.sys.Stdio, http.Client, std.tasks.Tasks, std.sys.Fs
 } fails { sql.Error, Fault, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     if worker is .Some(n) {
+        let watch = Watch.new()
+        defer watch.close()
         if n == config.workers {
             std.sys.Stdio.eprintln("SiteGore worker $n makes smaller images")
-            size_pictures()
+            scope {
+                let guard = fork { watch_over(watch) }
+                defer std.tasks.Task.cancel(move guard)
+                size_pictures(watch)
+            }
             return ""
         }
-        serve(config, n, pool, store, mail_server(config)?)?
+        serve(config, n, pool, store, mail_server(config)?, watch)?
         return ""
     }
     if store is .Some(s) {
