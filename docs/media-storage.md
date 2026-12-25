@@ -22,7 +22,7 @@ Whichever you choose, the CMS still serves the files itself at `/media/{id}`, so
 
 Files that are in the database already move by themselves, 20 every 5 seconds. The log counts down: `SiteGore moved 20 files from PostgreSQL into the media folder /app/media; 180 to go`. Each is deleted from the database only after SiteGore has read it back from the new place and compared it, so a full disk or a wrong address loses nothing. Visitors see every file meanwhile.
 
-**From now on, back up two things.** A database backup then has the files' names but not their contents. Files never change after the upload, so a copy that only adds new ones is enough.
+**[Daily backups](backups.md) include the files, wherever they are.** If you back up some other way, back up two things from now on: a database backup then has the files' names but not their contents. Files never change after the upload, so a copy that only adds new ones is enough.
 
 ## A folder
 

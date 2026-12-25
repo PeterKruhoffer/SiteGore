@@ -61,7 +61,7 @@ Open `https://cms.example.com/admin` and sign in as `admin` with the password fr
 1. Choose a password of your own under your name.
 2. Add the other editors under **Members**. An editor works on the paths you choose and sends pages for review. A reviewer publishes. An administrator does everything.
 3. Publish Home, and look at `https://www.example.com`.
-4. Make the [first backup](back-up-and-upgrade.md), and set up the nightly one.
+4. Turn on [daily backups](backups.md).
 
 ## Next
 

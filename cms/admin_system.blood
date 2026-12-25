@@ -182,7 +182,7 @@ priv fn member_email_input(provider: Option<str>, mail: bool, email: str, linked
 /// A key or signing secret that is shown once, right after it was made.
 struct Secret { title: str, value: str }
 
-fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let shown = match fresh {
         .Some(s) => kit.html"<div class=\"banner secret\" role=\"status\"><p><b>${s.title}</b> Copy it now. It is not shown again.</p><code data-copy>${s.value}</code></div>",
         .None => kit.html.none(),
@@ -218,6 +218,7 @@ fn connect_screen(ctx: Ctx, fresh: Option<Secret>) -> http.Response needs { sql.
         <section class="box"><h2>Webhooks</h2><p class="hint">SiteGore calls these addresses when something goes live or offline, so your site can refresh its cache. Every call is signed.</p><ul class="lines">$hooks</ul>
         <form class="inline-form" method="post" action="/admin/connect">${token(ctx)}<label class="field"><span>Address</span><input name="url" type="url" required placeholder="https://www.example.com/hooks/sitegore"></label><button name="do" value="create-webhook">Add webhook</button></form>$log</section>
         ${mail_log(ctx)?}
+        ${backups_box(ctx)?}
         """)
 }
 
@@ -270,6 +271,7 @@ fn connect_action(ctx: Ctx, f: Form) -> http.Response needs { sql.Db, std.sys.Cl
         send_test_mail(ctx.actor)?
         return redirect("/admin/connect?done=test-mail")
     }
+    if act == "forget-backups" { forget_backups(ctx.actor)? }
     if act == "delete-key" { delete_key(ctx.actor, id)? }
     if act == "delete-webhook" { delete_webhook(ctx.actor, id)? }
     if act == "resend" {

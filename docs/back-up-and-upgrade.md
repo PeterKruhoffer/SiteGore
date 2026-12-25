@@ -8,22 +8,27 @@ These commands are for SiteGore [in Docker Compose](deployment.md), run from its
 
 ## Back up
 
+**For a site that people work on, turn on [daily backups](backups.md).** They run by themselves, are encrypted, include uploaded files wherever they are, and warn in the admin when one fails. With them on, this makes one more at any time:
+
+```sh
+docker compose run --rm backup now
+git rev-parse --short HEAD        # write this down: you need the version to go back
+```
+
+Without them, make one by hand:
+
 ```sh
 mkdir -p backups
 docker compose exec -T postgres pg_dump -U sitegore sitegore > "backups/$(date +%F-%H%M)-$(git rev-parse --short HEAD).sql"
 ```
 
-The name has the time and the version of SiteGore that made the backup, such as `2026-12-25-0830-49e9289.sql`. You need that version to go back.
+The name has the time and the version of SiteGore that made the backup, such as `2026-12-25-0830-49e9289.sql`. The file is not encrypted, and it does not have [uploaded files that are outside the database](media-storage.md).
 
-You can do this while people work: the backup is everything as it was at one moment. It holds the whole CMS, with members, history and uploaded files. If you moved [files out of the database](media-storage.md), back those up too, because the database then only has their names.
-
-`.env` is not in the backup, and neither is anything that you did not commit to Git. Keep a copy of `.env` in a password manager.
-
-To do it every night, put the two lines in a script and run it from `cron`. Copy the backups to another machine, and try to restore one now and then. **An export from the admin is no backup:** it holds drafts, not what is live, history, schedules, members or settings.
+You can do either while people work. **An export from the admin is no backup.** Neither kind holds `.env`, so keep a copy of that in a password manager.
 
 ## Restore a backup
 
-This puts the backup in place of what SiteGore has now. The database you had stays beside it under another name, in case you picked the wrong file.
+[Restore a daily backup](backups.md#restore) is about those. For one you made by hand, this puts it in place of what SiteGore has now. The database you had stays beside it under another name, in case you picked the wrong file.
 
 ```sh
 docker compose stop cms site
@@ -56,7 +61,11 @@ There are no numbered releases yet. `git log` lists what is new, and a green tic
 
 ## Go back to an earlier version
 
-If the upgrade failed, or something you need no longer works:
+An older SiteGore needs a backup from before the upgrade.
+
+With daily backups, [restore that one](backups.md#restore) first. In place of the last command there, run `git checkout 49e9289`, with the version you wrote down, and `docker compose up --build -d`. The order matters, because an older version may not be able to restore.
+
+With one you made by hand:
 
 ```sh
 docker compose stop cms site
@@ -83,7 +92,7 @@ Eight wrong passwords lock a username for ten minutes. Waiting is enough then.
 
 ## Without Docker or on Railway
 
-Use PostgreSQL's own programs with the `DATABASE_URL` that the CMS has: `pg_dump "$DATABASE_URL" > backup.sql`, and `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backup.sql` into an empty database. Run `sitegore reset-admin admin` where the CMS runs, with `DATABASE_URL` set.
+[Daily backups](backups.md) work [without Docker](backups.md#without-docker) and [on Railway](backups.md#on-railway) too. For one by hand, use PostgreSQL's own programs with the `DATABASE_URL` that the CMS has: `pg_dump "$DATABASE_URL" > backup.sql`, and `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backup.sql` into an empty database. Run `sitegore reset-admin admin` where the CMS runs, with `DATABASE_URL` set.
 
 `pg_dump` must be at least as new as the database server, which is PostgreSQL 18 in Compose and on Railway.
 

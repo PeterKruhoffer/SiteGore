@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-SiteGore works and is tested, but it is young, and so is the language it is written in. Try it on something you can afford to lose for a day. If you use it for a real site, [back up the database](back-up-and-upgrade.md) every night and before every upgrade.
+SiteGore works and is tested, but it is young, and so is the language it is written in. Try it on something you can afford to lose for a day. If you use it for a real site, turn on [daily backups](backups.md), and make one before every upgrade.
 
 ## Blood is an early alpha
 
