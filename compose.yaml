@@ -73,6 +73,54 @@ services:
     cap_drop:
       - ALL
 
+  # Optional: a backup every day. COMPOSE_PROFILES=backup in .env turns it on; see docs/backups.md.
+  backup:
+    profiles: [backup]
+    build:
+      context: .
+      dockerfile: scripts/backup.Dockerfile
+    image: sitegore-backup
+    # Passes the signal to stop on, and takes in processes that lost their parent.
+    init: true
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://sitegore:${POSTGRES_PASSWORD:-sitegore}@postgres:5432/sitegore?sslmode=disable
+      SITEGORE_BACKUP_TO: ${SITEGORE_BACKUP_TO:-/backups}
+      SITEGORE_BACKUP_PASSWORD: ${SITEGORE_BACKUP_PASSWORD:-}
+      SITEGORE_BACKUP_ACCESS_KEY_ID: ${SITEGORE_BACKUP_ACCESS_KEY_ID:-}
+      SITEGORE_BACKUP_SECRET_ACCESS_KEY: ${SITEGORE_BACKUP_SECRET_ACCESS_KEY:-}
+      SITEGORE_BACKUP_REGION: ${SITEGORE_BACKUP_REGION:-}
+      SITEGORE_BACKUP_AZURE_ACCOUNT: ${SITEGORE_BACKUP_AZURE_ACCOUNT:-}
+      SITEGORE_BACKUP_AZURE_KEY: ${SITEGORE_BACKUP_AZURE_KEY:-}
+      # The CMS's own, to find the uploaded files.
+      SITEGORE_MEDIA_STORE: ${SITEGORE_MEDIA_STORE:-}
+      AWS_ENDPOINT: ${AWS_ENDPOINT:-}
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_VIRTUAL_HOSTED_STYLE_REQUEST: ${AWS_VIRTUAL_HOSTED_STYLE_REQUEST:-}
+      AZURE_STORAGE_ACCOUNT_NAME: ${AZURE_STORAGE_ACCOUNT_NAME:-}
+      AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY:-}
+      AZURE_STORAGE_ENDPOINT: ${AZURE_STORAGE_ENDPOINT:-}
+    volumes:
+      # A folder of the machine and not a volume, which `docker compose down -v` would delete.
+      - ${SITEGORE_BACKUP_FOLDER:-./daily-backups}:/backups
+      - media_data:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Whoever else wants the processor gets it first.
+    cpu_shares: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # To read and put back files of the CMS's user.
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+
   postgres:
     image: postgres:18-alpine
     restart: unless-stopped

@@ -34,6 +34,7 @@ Compose also passes on every variable below except `PORT`, `DATABASE_URL`, `SITE
 | `SITEGORE_ASSETS` | The folder with the admin's stylesheets and scripts, `cms/assets` when unset. |
 | `SITEGORE_MEDIA_STORE`, `AWS_…`, `AZURE_…` | [Where uploaded files go](media-storage.md). |
 | `SITEGORE_SMTP_…`, `SITEGORE_MAIL_FROM` | [Email about reviews](email.md). |
+| `SITEGORE_BACKUP_…` | [Daily backups](backups.md). The CMS does not read these; the program that makes the backups does. |
 | `SITEGORE_OIDC_…` | [Signing in through Google, Microsoft and others](single-sign-on.md). |
 
 A wrong setting for the database, files, email or a key stops the CMS, and the log says which one.

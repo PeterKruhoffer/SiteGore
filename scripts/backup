@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Backs up a SiteGore installation, its database and its uploaded files, and restores it.
+# docs/backups.md is the guide. compose.yaml runs this in the image scripts/backup.Dockerfile
+# makes; on a machine of its own it needs pg_dump, restic 0.16 or newer, and rclone when uploads
+# are in a bucket or container.
+#
+#   backup now                  makes a backup, and tells the CMS how it went
+#   backup daily                makes one every 24 hours, and tries again after an hour when it fails
+#   backup list                 lists the backups there are
+#   backup restore latest|ID    puts one back
+#
+# DATABASE_URL, SITEGORE_MEDIA_STORE and the AWS_* or AZURE_* settings are the CMS's own.
+#   SITEGORE_BACKUP_TO          a folder, s3:https://host/bucket/folder, azure:container:/folder,
+#                               or another place restic knows
+#   SITEGORE_BACKUP_PASSWORD    encrypts the backups; without it nobody can read them, you included
+#   SITEGORE_BACKUP_ACCESS_KEY_ID, _SECRET_ACCESS_KEY and _REGION   for s3:
+#   SITEGORE_BACKUP_AZURE_ACCOUNT and _AZURE_KEY                    for azure:
+set -euo pipefail
+umask 077
+
+DAY=86400
+# How long a backup may take before it counts as stuck.
+LIMIT=6h
+# Every backup counts as this machine's, so that one made elsewhere continues the same row.
+HOST=sitegore
+
+die() { echo "$*" >&2; exit 1; }
+
+# ---- The database ----
+
+# The password goes in the environment, because every user of a machine sees command lines.
+connect() {
+  [ -n "${DATABASE_URL:-}" ] || die "Set DATABASE_URL to the address the CMS has"
+  db=$DATABASE_URL
+  if [[ $db =~ ^([a-z]+://[^:/@]+):([^@]*)@(.*)$ ]]; then
+    db="${BASH_REMATCH[1]}@${BASH_REMATCH[3]}"
+    PGPASSWORD=$(decoded "${BASH_REMATCH[2]}")
+    export PGPASSWORD
+  fi
+  export PGCONNECT_TIMEOUT=30
+}
+
+decoded() { local text=${1//\\/\\\\}; printf '%b' "${text//%/\\x}"; }
+
+# Runs the SQL on standard input. Arguments such as `-v name=value` go to psql.
+query() { psql -X -q -A -t -v ON_ERROR_STOP=1 "$@" "$db"; }
+
+# What the CMS shows under Connected site and warns about; see cms/backups.blood.
+report() {
+  query -v state="$1" >/dev/null <<'SQL'
+INSERT INTO settings(key, value) VALUES ('backup', :'state') ON CONFLICT (key) DO UPDATE SET value = (settings.value::jsonb || excluded.value::jsonb)::text;
+SQL
+}
+
+json_text() { printf '%s' "$1" | tr -d '\000-\010\013-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' | tr '\n' ' '; }
+
+# An address may hold a password, as in rest:https://user:password@host.
+without_password() { sed -E 's#//[^/@ ]*@#//#g'; }
+
+# ---- Where backups go ----
+
+place=$(printf '%s' "${SITEGORE_BACKUP_TO:-}" | without_password)
+
+settings() {
+  [ -n "${SITEGORE_BACKUP_TO:-}" ] || die "Set SITEGORE_BACKUP_TO to where backups go"
+  [ -n "${SITEGORE_BACKUP_PASSWORD:-}" ] || die "Set SITEGORE_BACKUP_PASSWORD, which encrypts the backups, and keep a copy of it somewhere else"
+}
+
+# The credentials are only in restic's environment: the media store may use others.
+store() {
+  local options=(--retry-lock 10m)
+  # Railway's buckets are only reached at an address that starts with their name.
+  case $SITEGORE_BACKUP_TO in s3:*.storageapi.dev/*) options+=(-o s3.bucket-lookup=dns) ;; esac
+  env RESTIC_REPOSITORY="$SITEGORE_BACKUP_TO" RESTIC_PASSWORD="$SITEGORE_BACKUP_PASSWORD" \
+    AWS_ACCESS_KEY_ID="${SITEGORE_BACKUP_ACCESS_KEY_ID:-}" AWS_SECRET_ACCESS_KEY="${SITEGORE_BACKUP_SECRET_ACCESS_KEY:-}" \
+    AWS_DEFAULT_REGION="${SITEGORE_BACKUP_REGION:-}" \
+    AZURE_ACCOUNT_NAME="${SITEGORE_BACKUP_AZURE_ACCOUNT:-}" AZURE_ACCOUNT_KEY="${SITEGORE_BACKUP_AZURE_KEY:-}" \
+    timeout "${patience:-$LIMIT}" restic "${options[@]}" "$@"
+}
+
+# Starts a new repository at a place that has none. Where there were backups before, their absence
+# is a disk that is not mounted or a bucket somebody emptied, so that is an error.
+open_repository() {
+  local why before patience=60
+  why=$(store cat config 2>&1 >/dev/null) && return
+  # restic tries for 15 minutes what a wrong key or address will never do; its reason is in the line.
+  if [[ $why == *"retrying after"* ]]; then
+    die "Cannot use $place. $(sed -nE 's/.*retrying after [^:]*: //p' <<<"$why" | tail -n 1)"
+  fi
+  [[ $why == *"does not exist"* ]] || die "Cannot use $place. $why"
+  before=$(query -v place="$place" <<<"SELECT count(*) FROM settings WHERE key = 'backup' AND value::jsonb ->> 'place' = :'place'")
+  [ "$before" = 0 ] || die "The backups that were at $place are not there any more. Is a disk not mounted? To start new ones, press Forget these backups under Connected site"
+  why=$(store init 2>&1 >/dev/null) || die "Cannot keep backups at $place. $why"
+}
+
+# Sets `me` to what marks this installation's backups. It comes from a secret every CMS makes for
+# itself, so a restored one has it too. A new and still empty CMS does not, and must not add to the
+# backups it should be restored from: they would soon push out the real ones.
+check_owner() {
+  me=$(query <<<"SELECT left(encode(sha256(convert_to(value, 'UTF8')), 'hex'), 12) FROM settings WHERE key = 'preview_secret'")
+  [ -n "$me" ] || die "The CMS has not finished its first start"
+  [[ $(store snapshots --json --latest 1 --host "$HOST") != *'"id"'* ]] ||
+    [[ $(store snapshots --json --latest 1 --host "$HOST" --tag "$me") == *'"id"'* ]] ||
+    die "The backups at $place are of another SiteGore. Restore one of them here, or set SITEGORE_BACKUP_TO to another place"
+}
+
+# ---- Uploaded files ----
+
+# Sets `media` to the folder or to the rclone address of the CMS's media store, "" when files are in
+# the database.
+media_store() {
+  local to=${SITEGORE_MEDIA_STORE:-} endpoint=${AWS_ENDPOINT:-${AWS_ENDPOINT_URL:-}} bucket
+  media=""
+  case $to in
+    "") return ;;
+    file:///*) media=$(decoded "${to#file://}") ;;
+    s3://*)
+      to=${to#s3://}
+      bucket=${to%%/*}
+      export RCLONE_CONFIG_MEDIA_TYPE=s3 RCLONE_CONFIG_MEDIA_PROVIDER=AWS RCLONE_CONFIG_MEDIA_REGION=${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}} \
+        RCLONE_CONFIG_MEDIA_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-} RCLONE_CONFIG_MEDIA_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-} RCLONE_CONFIG_MEDIA_NO_CHECK_BUCKET=true
+      if [ -n "$endpoint" ]; then
+        export RCLONE_CONFIG_MEDIA_PROVIDER=Other
+        # The CMS takes an endpoint that starts with the bucket's name; rclone puts it there itself.
+        if [ "${AWS_VIRTUAL_HOSTED_STYLE_REQUEST:-}" = true ]; then
+          endpoint=${endpoint/"://$bucket."/"://"}
+          export RCLONE_CONFIG_MEDIA_FORCE_PATH_STYLE=false
+        fi
+        export RCLONE_CONFIG_MEDIA_ENDPOINT=$endpoint
+      fi
+      media="media:$to" ;;
+    az://*)
+      export RCLONE_CONFIG_MEDIA_TYPE=azureblob RCLONE_CONFIG_MEDIA_ACCOUNT=${AZURE_STORAGE_ACCOUNT_NAME:-} \
+        RCLONE_CONFIG_MEDIA_KEY=${AZURE_STORAGE_ACCOUNT_KEY:-} RCLONE_CONFIG_MEDIA_ENDPOINT=${AZURE_STORAGE_ENDPOINT:-}
+      media="media:${to#az://}" ;;
+    *) die "SITEGORE_MEDIA_STORE must look like file:///absolute/folder, s3://bucket or az://container" ;;
+  esac
+}
+
+# Copies uploaded files, which never change, and keeps those that are there already.
+copy_media() { rclone copy --config /dev/null --quiet --ignore-existing --max-depth 1 --transfers 8 "$1" "$2"; }
+
+# ---- Making a backup ----
+
+make_backup() {
+  local folder expected lost="" id size missing
+  cd "$work"
+  open_repository
+  store unlock --quiet
+  check_owner
+  # Changes wait for nothing here: pg_dump reads the database as it was at one moment.
+  pg_dump --format=custom --compress=0 --no-owner --no-acl --exclude-schema='before_restore_*' --lock-wait-timeout=60s \
+    --file=database.dump "$db"
+  pg_restore --file=/dev/null database.dump
+
+  expected=$(query <<<"SELECT m.id, m.size FROM media m WHERE NOT EXISTS (SELECT 1 FROM media_bytes b WHERE b.media_id = m.id) ORDER BY m.id")
+  if [ -z "$media" ]; then
+    [ -z "$expected" ] || die "The CMS keeps uploaded files outside the database, so the backup needs its SITEGORE_MEDIA_STORE too"
+    store backup --quiet --host "$HOST" --tag "$me" --group-by host database.dump
+  else
+    folder=$media
+    if [[ $media == media:* ]]; then
+      folder=media
+      mkdir media
+      copy_media "$media" media
+    fi
+    [ -d "$folder" ] || die "There is no media folder $folder"
+    store backup --quiet --host "$HOST" --tag "$me" --group-by host database.dump "$folder"
+    while IFS='|' read -r id size; do
+      [ -n "$id" ] || continue
+      [ "$(stat -c %s "$folder/$id" 2>/dev/null)" = "$size" ] || lost+="$id "
+      # Enough to say so, and as much as a command line surely takes.
+      [ "${#lost}" -lt 50000 ] || break
+    done <<<"$expected"
+    # One that somebody deleted meanwhile is not missing.
+    missing=$(query -v ids="$lost" <<<"SELECT left(string_agg(filename, ', '), 300) FROM (SELECT filename FROM media WHERE id = ANY(string_to_array(:'ids', ' ')) ORDER BY filename) x HAVING count(*) > 0")
+    [ -z "$missing" ] || die "The backup was made, but without these uploaded files, which are missing from the media store or damaged: $missing. Upload them again, or delete them under Media"
+  fi
+  store forget --quiet --host "$HOST" --group-by host --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
+  # Checks how the backups hang together, and reads a thirtieth of them, so all of them in a month.
+  store check --quiet --read-data-subset "$((10#$(date +%d) % 30 + 1))/30"
+}
+
+# Makes a backup in a process of its own, so that whatever stops it is reported.
+now() {
+  local started log why
+  started=$(date +%s)
+  log=$work/log
+  echo "Making a backup"
+  if patiently nice -n 19 timeout -k 60 "$LIMIT" "$0" make "$work" 2>"$log"; then
+    [ ! -s "$log" ] || without_password <"$log" >&2
+    report "{\"ok_at\": $started, \"place\": \"$(json_text "$place")\", \"error\": \"\"}" || { echo "The backup is complete, but the CMS could not be told" >&2; return 1; }
+    echo "The backup is complete"
+    return
+  fi
+  why=$(without_password <"$log" | grep -v '^$' | tail -n 4 | cut -c1-600 || true)
+  [ -n "$why" ] || why="It was stopped, or took longer than $LIMIT"
+  echo "The backup failed: $why" >&2
+  report "{\"failed_at\": $started, \"error\": \"$(json_text "$why")\"}" || echo "The CMS could not be told" >&2
+  return 1
+}
+
+daily() {
+  local last left
+  echo "Waiting for the CMS's database"
+  until [ "$(query 2>/dev/null <<<"SELECT count(*) FROM settings WHERE key = 'preview_secret'")" = 1 ]; do patiently sleep 5; done
+  while true; do
+    last=$(query -v place="$place" 2>/dev/null <<<"SELECT value::jsonb ->> 'ok_at' FROM settings WHERE key = 'backup' AND value::jsonb ->> 'place' = :'place' AND value::jsonb ->> 'error' = ''" || true)
+    left=$((${last:-0} + DAY - $(date +%s)))
+    if [ "$left" -le 0 ]; then
+      if in_new_folder now; then continue; fi
+      left=3600
+    fi
+    patiently sleep "$left"
+  done
+}
+
+# ---- Restoring ----
+
+restore() {
+  local id=${1:-} others files kept
+  [ -n "$id" ] || die "Say which backup: latest, or an ID from the list"
+  others=$(query <<<"SELECT string_agg(DISTINCT usename || ' from ' || coalesce(host(client_addr), 'this machine'), ', ') FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'")
+  [ -z "$others" ] || die "The database is still in use, by $others. Stop the CMS first"
+  cd "$work"
+  echo "Fetching the backup"
+  store restore "$id" --quiet --host "$HOST" --target restored >/dev/null
+  [ -f restored/database.dump ] || die "That backup holds no database"
+  pg_restore --file=/dev/null restored/database.dump
+
+  mv restored/database.dump .
+  files=$(find restored -type f | wc -l)
+  if [ "$files" -gt 0 ]; then
+    [ -n "$media" ] || die "The backup holds $files uploaded files from outside the database. Set SITEGORE_MEDIA_STORE to where the CMS shall keep them"
+    echo "Putting back $files uploaded files"
+    mkdir files
+    find restored -type f -exec mv -t files {} +
+    if [[ $media == media:* ]]; then copy_media files "$media"; else restore_folder; fi
+  fi
+
+  # All or nothing: without the last line, which only a complete dump gets, PostgreSQL undoes the rest.
+  echo "Putting back the database"
+  kept=before_restore_$(date -u +%Y%m%d_%H%M%S)
+  {
+    echo "BEGIN;"
+    if [ "$(query <<<"SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")" != 0 ]; then
+      echo "ALTER SCHEMA public RENAME TO $kept; CREATE SCHEMA public;"
+    fi
+    pg_restore --no-owner --no-acl --file=- database.dump && echo "COMMIT;"
+  } | query >/dev/null || die "The database was not restored, and is as it was"
+  echo "Restored. Start the CMS"
+  if [ "$(query -v kept="$kept" <<<"SELECT count(*) FROM pg_namespace WHERE nspname = :'kept'")" = 1 ]; then
+    echo "What was in the database is still there, as $kept. When all is well, delete it with this SQL:"
+    echo "  DROP SCHEMA $kept CASCADE"
+  fi
+}
+
+# The CMS may run as another user, who must be able to write where the folder's owner can.
+restore_folder() {
+  mkdir -p "$media"
+  find files -type f -exec chmod 644 {} +
+  [ "$(id -u)" != 0 ] || chown -R "$(stat -c %u:%g "$media")" files
+  # `cp -n` complains in some versions about what it skips.
+  local file
+  for file in files/*; do [ -e "$media/${file##*/}" ] || cp -p "$file" "$media/"; done
+}
+
+# ---- Commands ----
+
+# The dump is as secret as the database, so it goes in a folder nobody else can open, and goes away.
+in_new_folder() {
+  local code=0
+  work=$(mktemp -d "${TMPDIR:-/tmp}/sitegore-backup.XXXXXX")
+  "$@" || code=$?
+  rm -rf "$work"
+  return "$code"
+}
+# Runs a command so that a signal to stop ends it at once; bash would first wait for it.
+patiently() { "$@" & wait "$!"; }
+work=""
+trap '[ -z "$work" ] || rm -rf "$work"' EXIT
+trap 'kill $(jobs -p) 2>/dev/null; exit 143' TERM INT
+
+case ${1:-} in
+  now) connect; in_new_folder now ;;
+  daily) connect; daily ;;
+  list) settings; store snapshots --compact --host "$HOST" ;;
+  restore) settings; connect; media_store; work=$(mktemp -d "${TMPDIR:-/tmp}/sitegore-backup.XXXXXX"); restore "${2:-}" ;;
+  # What `now` starts. The folder is its caller's to remove.
+  make) trap - EXIT; work=$2; settings; connect; media_store; make_backup ;;
+  *) die "usage: backup now | daily | list | restore latest|ID" ;;
+esac

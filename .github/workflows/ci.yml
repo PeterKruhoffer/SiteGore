@@ -76,5 +76,17 @@ jobs:
       - run: scripts/smoke http://127.0.0.1:3000 local-development-api-key-change-me
       # The site shows a page the CMS published.
       - run: curl -fsS http://127.0.0.1:3001/about | grep -q '<h1'
+      # Backs that up, deletes everything else, restores it, and starts a CMS that has no demo of its own.
+      - name: backup and restore
+        env:
+          COMPOSE_PROFILES: backup
+          SITEGORE_BACKUP_PASSWORD: ci-backup-password
+          SITEGORE_DEMO: "false"
+        run: |
+          docker compose run --build --rm backup now
+          docker compose down --volumes
+          docker compose run --rm backup restore latest
+          docker compose up --detach --wait cms site
+          curl -fsS http://127.0.0.1:3001/about | grep -q '<h1'
       - if: failure()
         run: docker compose logs

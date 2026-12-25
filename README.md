@@ -39,7 +39,8 @@ Ports in use, no Docker, or no demo? See [Install SiteGore on your machine](docs
 | Show the pages on your own Next.js or Astro website | [Connect your own website](docs/connect-a-website.md) |
 | Write pages, and know what editors can do | [Write and publish](docs/editing.md) |
 | Put SiteGore on a server or on Railway | [Run SiteGore on a server](docs/deployment.md) |
-| Back up, restore, upgrade, or get back in | [Back up, upgrade and go back](docs/back-up-and-upgrade.md) |
+| Back up every day, and restore | [Daily backups](docs/backups.md) |
+| Upgrade, go back, or get back in | [Back up, upgrade and go back](docs/back-up-and-upgrade.md) |
 | Run a second website | [Several sites in one SiteGore](docs/several-sites.md) |
 | Bring a site over from BaddieCore | [Bring a site over](docs/from-baddiecore.md) |
 | Let Claude or another AI agent write drafts | [Let AI agents write drafts](docs/ai-agents.md) |

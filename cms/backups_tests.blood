@@ -1,0 +1,42 @@
+namespace sitegore
+
+test "administrators, and nobody else, are warned when a backup fails or is overdue" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed_newsroom()?
+            let boss = visit("admin")?
+            let rita = visit("rita")?
+            // A site that backs up some other way is left alone.
+            assert !get(boss, "/admin").body_text()?.contains("banner warn")
+            let hour = 3600i64
+            let cases: [(i64, i64, str, str); 5] = [
+                (1, 0, "", ""),
+                (29, 40, "", ""),
+                (31, 0, "", "The daily backup is overdue."),
+                (24, 1, "no space on <disk>", "The last backup failed."),
+                (0, 1, "no key", "No backup has succeeded yet."),
+            ]
+            for c in cases {
+                let ok_at = if c.0 == 0 { 0 } else { now() - c.0 * hour }
+                // As scripts/backup writes it: what did not happen is left out.
+                let ok = if ok_at == 0 { "" } else { "\"ok_at\": $ok_at, \"place\": \"/backups\", " }
+                set_setting("backup", "{$ok\"failed_at\": ${now() - c.1 * hour}, \"error\": \"${c.2}\"}")?
+                let home = get(boss, "/admin").body_text()?
+                assert home.contains("banner warn") == (c.3.len() > 0)
+                assert home.contains(c.3)
+                assert !get(rita, "/admin").body_text()?.contains("banner warn")
+                assert get(boss, "/admin/connect").body_text()?.contains(if c.3.len() == 0 { "Up to date" } else { c.3 })
+            }
+            set_setting("backup", "{\"failed_at\": 1, \"error\": \"no space on <disk>\"}")?
+            assert get(boss, "/admin/connect").body_text()?.contains("no space on &lt;disk&gt;")
+            assert post(rita, "/admin/connect", [("do", "forget-backups")]).status == 403
+            assert backup_state()? is .Some(_)
+            assert post(boss, "/admin/connect", [("do", "forget-backups")]).status == 303
+            assert backup_state()? is .None
+        }
+    }
+}

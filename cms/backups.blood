@@ -1,0 +1,58 @@
+/// What administrators see of the daily backups. `scripts/backup` makes them, outside the CMS, and
+/// writes how each went to the setting `backup`.
+namespace sitegore
+
+/// How old the last good backup may be: a day, and time to try again when one fails.
+const BACKUP_SECONDS: i64 = 30 * 60 * 60
+
+/// What `scripts/backup` reports. The times are when the last good and the last failed backup began, or 0.
+@derive(std.Json)
+pub struct BackupState { ok_at: i64 = 0, failed_at: i64 = 0, place: str = "", error: str = "" }
+
+/// The latest report, or `None` when no backup has run here.
+pub fn backup_state() -> Option<BackupState> needs { sql.Db } fails { sql.Error } {
+    let raw = setting("backup")?
+    if raw.len() == 0 { return .None }
+    (try std.json.decode<BackupState>(raw)).ok()
+}
+
+/// What is wrong with the backups, or "" when the last one is good and recent.
+pub fn BackupState.trouble(b: BackupState, at: i64) -> str {
+    if b.error.len() > 0 { return "The last backup failed." }
+    if at - b.ok_at > BACKUP_SECONDS { return "The daily backup is overdue." }
+    ""
+}
+
+/// The warning that administrators meet when they open the CMS.
+fn backup_warning(ctx: Ctx) -> kit.html.Html needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !ctx.actor.is_admin() { return kit.html.none() }
+    let .Some(b) = backup_state()? else { return kit.html.none() }
+    let trouble = b.trouble(now())
+    kit.html.when(trouble.len() > 0, kit.html"<div class=\"banner warn\" role=\"status\"><b>$trouble</b> ${last_good(b)} <a href=\"/admin/connect#backups\">See backups</a></div>")
+}
+
+priv fn last_good(b: BackupState) -> kit.html.Html {
+    if b.ok_at == 0 { kit.html"No backup has succeeded yet." } else { kit.html"Last good backup: ${when_html(b.ok_at)}." }
+}
+
+/// How the backups are doing, among the settings.
+fn backups_box(ctx: Ctx) -> kit.html.Html needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(b) = backup_state()? else {
+        return kit.html"<section class=\"box\" id=\"backups\"><h2>Backups</h2><p class=\"hint\">SiteGore has not been told of any backup. It can make one every day of everything here, uploaded files included, and keep the copies in a folder or a bucket. <code>docs/backups.md</code> says how to turn that on. An export is no backup: it leaves out what is live, history, schedules, members and settings.</p></section>"
+    }
+    let trouble = b.trouble(now())
+    let state = if trouble.len() > 0 { kit.html"<p class=\"banner warn\"><b>$trouble</b> ${last_good(b)}</p>" }
+        else { kit.html"<p><span class=\"chip live\">Up to date</span> ${last_good(b)}</p>" }
+    let why = kit.html.when(b.error.len() > 0, kit.html"<p class=\"wrap\">${when_html(b.failed_at)}: ${b.error}</p>")
+    let place = kit.html.when(b.place.len() > 0, kit.html"<p class=\"hint wrap\">Kept at ${b.place}.</p>")
+    kit.html"""
+        <section class="box" id="backups"><h2>Backups</h2>$state$why$place<p class="hint">Made every day, of everything here and the uploaded files. <code>docs/backups.md</code> says how to restore one.</p>
+        <form method="post" action="/admin/connect">${token(ctx)}<button name="do" value="forget-backups" class="quiet danger" data-confirm="Forget these backups? The backups themselves stay. The warnings end until the next backup runs.">Forget these backups</button></form></section>
+        """
+}
+
+/// Ends the warnings for somebody who stopped making backups, or keeps them at another place from now on.
+fn forget_backups(actor: Actor) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    need_admin(actor)?
+    let _ = sql"DELETE FROM settings WHERE key = 'backup'".exec()?
+}

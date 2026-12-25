@@ -38,7 +38,7 @@ priv fn places(pages: Vec<PageRow>) -> Vec<Place> {
 
 /// The page tree. With more pages than [[LIST_ROWS]], the pages below a page show once it is opened:
 /// `open` in the query names those, and `at` a page to have in view.
-fn pages_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { sql.Error, Fault } {
+fn pages_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let pages = list_pages(ctx.actor, ctx.site)?
     let many = ctx.languages.len() > 1
     // Each language has a tree of its own, below its own pages.
@@ -99,7 +99,7 @@ fn pages_screen(ctx: Ctx, query: str) -> http.Response needs { sql.Db } fails { 
     }
     let empty = kit.html.when(pages.len() == 0, kit.html"<p class=\"empty\">You have no pages yet. An administrator decides which paths you can edit.</p>")
     screen(ctx, "Pages", "/admin", false, kit.html"""
-        <header class="head"><h1>Pages</h1>${list_form(l, "/admin", "Find a page")}${kit.html.when(ctx.actor.is_admin(), kit.html"<a class=\"button quiet\" href=\"/admin/trash\">Deleted</a>")}<a class="button primary" href="/admin/pages/new">New page</a></header>
+        <header class="head"><h1>Pages</h1>${list_form(l, "/admin", "Find a page")}${kit.html.when(ctx.actor.is_admin(), kit.html"<a class=\"button quiet\" href=\"/admin/trash\">Deleted</a>")}<a class="button primary" href="/admin/pages/new">New page</a></header>${backup_warning(ctx)?}
         <div data-list><ul class="pages">$rows</ul>$end$empty</div>
         """)
 }
