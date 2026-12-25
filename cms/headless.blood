@@ -35,7 +35,9 @@ pub fn headless(req: http.Request, route: str, kept: std.sync.Mutex<Answers>) ->
     let res = live(req, route, site, kept)?
     if res.status != 200 || is_draft(req, route) { return res.with_header("Cache-Control", "no-store") }
     let body = res.body.as_bytes().to_vec()
-    let answer = Answer { etag: "\"${std.enc.hex_str(std.crypto.sha256(body)[..16])}\"", body }
+    // In another language, the answer is the content of a page at another address, so it counts as a listing.
+    let page = if route == "content" && param(req, "language").len() == 0 { page_key(site, param(req, "slug")) } else { "" }
+    let answer = Answer { etag: "\"${std.enc.hex_str(std.crypto.sha256(body)[..16])}\"", body, page }
     kept.with({ mut a => a.keep(version, target, answer) })
     send(req, answer)
 }

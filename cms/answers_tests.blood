@@ -157,3 +157,80 @@ test "a listing in memory has every edit, and links to pages that moved, came or
         }
     }
 }
+
+test "an edit that no other page shows leaves the other answers in memory, and every other change reaches them" {
+    provide { std.sys.Host } {
+        let pool = scratch_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), FilesInDb, Cms(Assets { files: [] }) } {
+            let schema = fresh_schema()?
+            defer drop_schema(schema)
+            seed()?
+            save_languages(boss(), "", [Language { code: "en", name: "English" }, Language { code: "da", name: "Dansk" }])?
+            save_template(boss(), Template { id: "pointer", name: "Pointer", fields: [Field { name: "to", label: "To", kind: .Page }] })?
+            let key = create_key(boss(), "", "site", "content")?
+            let target = page_at("Target", "/target")?
+            publish_now(target)?
+            let danish = create_translation(boss(), target.id, "da", "Maal", "/da/maal")?
+            publish_now(danish)?
+            let pointer = create_page(boss(), "", "Pointer", "/pointer", "pointer")?
+            pointer.fields = values([("to", target.id.clone())])
+            let pointer = save_page(boss(), move pointer)?
+            publish_now(pointer)?
+            settle()
+            // Everything is in memory before each change.
+            let routes = ["content?slug=/target", "content?slug=/pointer", "content?slug=/da/maal", "content?slug=/target&language=da", "query?under=/", "search?q=summary"]
+            for r in routes { let _ = ask(key, r) }
+            let before = live_counts()?
+
+            let edit = load_page(boss(), target.id)?
+            edit.seo.description = "First summary"
+            let _ = save_page(boss(), move edit)?
+            publish_now(target)?
+            settle()
+            let after = live_counts()?
+            assert after.0 > before.0 && after.0 - before.0 == after.1 - before.1
+            assert says(ask(key, "content?slug=/target"), "First summary")
+            assert says(ask(key, "search?q=summary"), "/target")
+            // In the other language, the answer to the page's address is another page.
+            let text = load_page(boss(), danish.id)?
+            text.seo.description = "Dansk resume"
+            let _ = save_page(boss(), move text)?
+            publish_now(danish)?
+            settle()
+            for r in ["content?slug=/target&language=da", "content?slug=/da/maal"] { assert says(ask(key, r), "Dansk resume") }
+            assert says(ask(key, "content?slug=/target"), "First summary")
+
+            // Two contained edits and one that others show, before anyone asks again.
+            for title in ["Target", "Renamed", "Renamed"] {
+                let next = load_page(boss(), target.id)?
+                next.title = title.clone()
+                next.seo.description = "Then $title"
+                let _ = save_page(boss(), move next)?
+                publish_now(target)?
+            }
+            settle()
+            for r in ["content?slug=/pointer", "content?slug=/da/maal", "content?slug=/target", "query?under=/"] { assert says(ask(key, r), "Renamed") }
+
+            let moved = load_page(boss(), target.id)?
+            moved.slug = "/elsewhere"
+            let _ = save_page(boss(), move moved)?
+            publish_now(target)?
+            settle()
+            for r in ["content?slug=/pointer", "content?slug=/da/maal"] { assert says(ask(key, r), "/elsewhere") }
+            assert ask(key, "content?slug=/target").status == 404
+
+            unpublish_page(boss(), target.id, "")?
+            settle()
+            for r in ["content?slug=/pointer", "content?slug=/da/maal"] { assert !says(ask(key, r), "/elsewhere") }
+        }
+    }
+}
+
+@derive(sql.Row)
+struct CountRow { version: i64, contained: i64 }
+
+fn live_counts() -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let r = sql"SELECT version, contained FROM live_version".query_one<CountRow>()?
+    (r.version, r.contained)
+}

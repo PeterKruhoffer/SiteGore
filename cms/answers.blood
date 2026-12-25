@@ -15,7 +15,9 @@ priv const ANSWER_BYTES: u64 = 32 * 1024 * 1024
 priv const KEY_SECONDS: u64 = 60
 
 
-pub struct Answer { body: Vec<u8>, etag: str }
+/// `page` is the site and address of the live page that the answer is the content of, and "" when it
+/// lists or searches pages. `version` is set by [[Answers.keep]].
+pub struct Answer { body: Vec<u8>, etag: str, page: str = "", version: i64 = 0 }
 
 /// A key found valid: when, on the monotonic clock, and the site it reads.
 struct KeySeen { at: u64, site: str }
@@ -24,7 +26,10 @@ struct KeySeen { at: u64, site: str }
 struct KeptPages { pages: Vec<Snapshot>, version: i64, addresses: i64 }
 
 @derive(sql.Row)
-struct VersionRow { version: i64, addresses: i64 }
+struct VersionRow { version: i64, addresses: i64, contained: i64 }
+
+@derive(sql.Row)
+struct ChangedRow { site: str, slug: str }
 
 pub struct Answers {
     priv kept: cache.Cache<str, Answer>,
@@ -34,28 +39,39 @@ pub struct Answers {
     priv pages: Map<str, KeptPages>,
     priv version: i64,
     priv addresses: i64,
+    priv contained: i64,
+    /// The version from which answers count, for pages that changed while the other answers stayed, by
+    /// site and address. "" stands for listings and searches.
+    priv since: Map<str, i64>,
     /// When the last look at the version began.
     priv looked_at: Option<u64>,
 }
 
 pub fn no_answers() -> std.sync.Mutex<Answers> fails { cache.Error } {
     let kept = cache.Cache.new<str, Answer>(cache.Config { max_weight: ANSWER_BYTES })?
-    std.sync.Mutex.new<Answers>(Answers { kept, keys: Map.new(), pages: Map.new(), version: -1, addresses: -1, looked_at: .None })
+    std.sync.Mutex.new<Answers>(Answers { kept, keys: Map.new(), pages: Map.new(), version: -1, addresses: -1, contained: -1, since: Map.new(), looked_at: .None })
 }
 
 /// Goes up with every change to what visitors get. Inside a transaction it counts that one's changes,
 /// so someone who saw it before and after making a change knows whether to [[settle]].
 pub fn live_version() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT version FROM live_version".scalar<i64>()? }
 
-/// Forgets every answer if something live changed. Returns the version that answers now count for.
+/// Forgets the answers that a change to live content can have changed. Returns the version that answers now count for.
 pub fn Answers.refresh(mut a: Answers) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let t = std.sys.Clock.now()
     if a.looked_at is .Some(at) { if t - at < SETTLE.ns.to_u64() { return a.version } }
-    let VersionRow { version, addresses } = sql"SELECT version, addresses FROM live_version".query_one<VersionRow>()?
+    let VersionRow { version, addresses, contained } = sql"SELECT version, addresses, contained FROM live_version".query_one<VersionRow>()?
     a.looked_at = .Some(t)
     if version != a.version {
-        a.kept.clear()
-        a.keys.clear()
+        if version > a.version && version - a.version == contained - a.contained {
+            for r in sql"SELECT site, slug FROM snapshots WHERE changed > ${a.version}".query_as<ChangedRow>()? { a.since.insert(page_key(r.site, r.slug), version) }
+            a.since.insert("", version)
+        } else {
+            a.kept.clear()
+            a.keys.clear()
+            a.since.clear()
+        }
+        a.contained = contained
         // Only a database put back from a backup counts backwards.
         if version < a.version { a.pages.clear() }
         a.version = version
@@ -101,12 +117,19 @@ pub fn Answers.list(mut a: Answers, site: str, q: Query) -> Listing needs { sql.
     query_pages(site, q, kept.pages)?
 }
 
-pub fn Answers.find(mut a: Answers, target: str) -> Option<Answer> { a.kept.get(target) }
+pub fn Answers.find(mut a: Answers, target: str) -> Option<Answer> {
+    let .Some(answer) = a.kept.get(target) else { return .None }
+    if a.since.get_cloned(answer.page) is .Some(least) { if answer.version < least { return .None } }
+    .Some(answer)
+}
+
+/// How [[Answer]] names the live page at `slug`.
+pub fn page_key(site: str, slug: str) -> str { "$site $slug" }
 
 /// Keeps an answer that was made after a look at `version`, unless a change came in between.
 pub fn Answers.keep(mut a: Answers, version: i64, target: str, answer: Answer) {
     if version != a.version { return }
-    let _ = a.kept.put_weighted(target.clone(), answer.clone(), target.len() + answer.body.len())
+    let _ = a.kept.put_weighted(target.clone(), Answer { version, ..answer.clone() }, target.len() + answer.body.len())
 }
 
 /// Waits until every server has noticed a change to live content that was just committed.

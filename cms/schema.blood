@@ -77,7 +77,8 @@ pub fn migrate() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
         sql.Migration { version: 18, name: "sites", up: SITES },
         sql.Migration { version: 19, name: "before sites", up: BEFORE_SITES },
         sql.Migration { version: 20, name: "bring over", up: BRING_OVER },
-        sql.Migration { version: 21, name: "live changes", up: LIVE_CHANGES }])?
+        sql.Migration { version: 21, name: "live changes", up: LIVE_CHANGES },
+        sql.Migration { version: 22, name: "contained changes", up: CONTAINED_CHANGES }])?
 }
 
 /// Shared content that goes live with a scheduled page, as it was when the page was scheduled.
@@ -121,6 +122,26 @@ const LIVE_CHANGES: str = """
     CREATE TRIGGER live_address_moved AFTER UPDATE ON snapshots FOR EACH ROW WHEN (OLD.slug <> NEW.slug OR OLD.site <> NEW.site) EXECUTE FUNCTION live_address_changed();
     CREATE TRIGGER live_address_changed AFTER INSERT OR UPDATE OR DELETE ON live_aliases FOR EACH ROW EXECUTE FUNCTION live_address_changed();
     CREATE TRIGGER live_address_changed AFTER INSERT OR UPDATE OR DELETE ON old_addresses FOR EACH ROW EXECUTE FUNCTION live_address_changed();
+    """
+
+/// `contained` counts the changes to a live page that no other page shows: other pages show its address,
+/// title and language only. While it goes up as much as `version`, every change was one of those. Whatever
+/// raises only `version` counts as a change to everything. See [[Answers.refresh]].
+const CONTAINED_CHANGES: str = """
+    ALTER TABLE live_version ADD COLUMN contained BIGINT NOT NULL DEFAULT 0;
+    CREATE INDEX snapshots_changed_anywhere ON snapshots(changed);
+    CREATE FUNCTION live_change_contained() RETURNS trigger LANGUAGE plpgsql AS
+        'BEGIN UPDATE live_version SET version = version + 1, contained = contained + 2; RETURN NULL; END';
+    CREATE TRIGGER live_change_contained AFTER UPDATE ON snapshots FOR EACH ROW
+        WHEN (OLD.slug = NEW.slug AND OLD.title = NEW.title AND OLD.site = NEW.site AND OLD.language = NEW.language AND OLD.translation_group = NEW.translation_group)
+        EXECUTE FUNCTION live_change_contained();
+    -- Publishing again is an INSERT that turns into an UPDATE, and would count as both. A page that is new
+    -- needs no version of its own, because its address makes everything be read again.
+    DROP TRIGGER live_page_changed ON snapshots;
+    CREATE TRIGGER live_page_changed BEFORE UPDATE ON snapshots FOR EACH ROW EXECUTE FUNCTION live_page_changed();
+    -- These fired for every statement, also one that changed no row. Triggers for each row count the same tables.
+    DROP TRIGGER live_changed ON snapshots;
+    DROP TRIGGER live_changed ON live_aliases;
     """
 
 const ITEM_REVIEWS: str = """
