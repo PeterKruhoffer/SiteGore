@@ -1,0 +1,10 @@
+---
+// A link that an editor typed is checked before it goes into href.
+import { isSafeUrl } from "@sitegore/kit";
+import Text from "@sitegore/kit/astro/Text.astro";
+
+const { view, c } = Astro.props;
+---
+{isSafeUrl(c.fields.button_url) && c.fields.button_label && (
+  <a class="button" href={c.fields.button_url}><Text view={view} source={c} field="button_label" /></a>
+)}

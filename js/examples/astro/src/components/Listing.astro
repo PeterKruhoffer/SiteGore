@@ -1,0 +1,24 @@
+---
+// Other pages: the newest below the page that the editor chose, or below this one.
+import Text from "@sitegore/kit/astro/Text.astro";
+import { cms } from "../cms.js";
+
+const { view, c } = Astro.props;
+const parent = view.link(c, "source")?.slug ?? view.content.page.slug;
+const params: Record<string, string | number> = { parent, sort: "-field.date,title", limit: Math.min(Math.max(1, Math.round(c.fields.limit || 6)), 24) };
+if (view.content.language) params.language = view.content.language;
+if (c.fields.template) params.template = c.fields.template;
+if (c.fields.category) params["field.category"] = c.fields.category;
+const { pages } = await cms.query(params);
+---
+<section class="cards">
+  <Text view={view} source={c} field="title" as="h2" />
+  <ul>
+    {pages.map((page) => (
+      <li>
+        <h3><a href={page.slug}>{page.title}</a></h3>
+        <p>{page.fields.teaser}</p>
+      </li>
+    ))}
+  </ul>
+</section>

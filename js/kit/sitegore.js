@@ -13,12 +13,17 @@ export class CmsError extends Error {
     this.status = status;
     this.redirect = redirect ?? null;
   }
+  // Astro's development server may load this file twice, and the copies' classes differ.
+  static [Symbol.hasInstance](error) {
+    return error instanceof Error && error.name === "CmsError";
+  }
 }
 
 /** A client for `/api/headless`. `url` is where your server reaches the CMS. */
 export function createClient({ url, key }) {
   const base = String(url).trim().replace(/\/+$/, "");
   const get = async (route) => {
+    if (!url || !key) throw new CmsError(`createClient got no ${url ? "key. Set SITEGORE_API_KEY" : "url. Set SITEGORE_URL"} where the site runs`, 0);
     let response;
     try {
       // Nothing is cached, so a publish shows at once.
@@ -135,11 +140,14 @@ export function richTextHtml(value, cmsUrl = "", icons = []) {
 export const origin = (url) => new URL(url).origin;
 
 /** Headers for a preview answer: only the CMS may frame it, and nobody may keep it. */
-export const previewHeaders = (publicUrl) => ({
-  "Content-Security-Policy": `frame-ancestors ${origin(publicUrl)}`,
-  "Cache-Control": "no-store",
-  "X-Robots-Tag": "noindex",
-});
+export const previewHeaders = (publicUrl) => {
+  if (!URL.canParse(publicUrl)) throw new Error(`previewHeaders needs the CMS's full address, not "${publicUrl ?? ""}". Set SITEGORE_URL, or SITEGORE_PUBLIC_URL, also where the site is built`);
+  return {
+    "Content-Security-Policy": `frame-ancestors ${origin(publicUrl)}`,
+    "Cache-Control": "no-store",
+    "X-Robots-Tag": "noindex",
+  };
+};
 
 /** The CMS's bridge script, which previews load. `publicUrl` is the CMS as browsers reach it. */
 export const bridgeUrl = (publicUrl) => `${String(publicUrl).replace(/\/+$/, "")}/assets/bridge.js`;

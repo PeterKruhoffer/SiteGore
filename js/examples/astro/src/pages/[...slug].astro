@@ -9,8 +9,10 @@ try {
   content = await cms.content("/" + (Astro.params.slug ?? ""));
 } catch (error) {
   if (error instanceof CmsError && error.redirect) return Astro.redirect(error.redirect, 301);
-  const down = !(error instanceof CmsError) || error.status === 0;
-  return new Response(down ? "The CMS is not answering. Try again in a minute." : "Not found", { status: down ? 503 : 404 });
+  if (error instanceof CmsError && error.status === 404) return new Response("Not found", { status: 404 });
+  // The log says what is wrong, such as the API key.
+  console.error(error);
+  return new Response("The site cannot reach its content. Try again in a minute.", { status: 503 });
 }
 ---
 <Page view={view(content, { publicUrl })} />

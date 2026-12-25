@@ -8,6 +8,8 @@ import Item from "@sitegore/kit/astro/Item.astro";
 import Region from "@sitegore/kit/astro/Region.astro";
 import RichText from "@sitegore/kit/astro/RichText.astro";
 import Text from "@sitegore/kit/astro/Text.astro";
+import Button from "./Button.astro";
+import Listing from "./Listing.astro";
 
 const { view, region, parent } = Astro.props;
 ---
@@ -20,6 +22,7 @@ const { view, region, parent } = Astro.props;
             <Text view={view} source={c} field="eyebrow" as="p" class="eyebrow" />
             <Text view={view} source={c} field="title" as="h1" />
             <RichText view={view} source={c} field="body" />
+            <Button view={view} c={c} />
           </div>
           <Image view={view} source={c} field="image" sizes="(min-width: 640px) 432px, 90vw" />
         </header>
@@ -27,12 +30,34 @@ const { view, region, parent } = Astro.props;
         <section class="text">
           <Text view={view} source={c} field="title" as="h2" />
           <RichText view={view} source={c} field="body" />
-            </section>
+          {/* Few texts have a picture, so a preview shows no gap for it; editors add one in the form. */}
+          {c.fields.image && <Image view={view} source={c} field="image" sizes="(min-width: 960px) 864px, 90vw" />}
+        </section>
       ) : c.type_id === "callout" ? (
         <aside class="callout">
           <Text view={view} source={c} field="title" as="h2" />
           <RichText view={view} source={c} field="body" />
+          <Button view={view} c={c} />
         </aside>
+      ) : c.type_id === "cards" ? (
+        <section class="cards">
+          {/* A group field whose entries link to a page. view.link is null while that page is not live. */}
+          <Text view={view} source={c} field="title" as="h2" />
+          <ul>
+            {view.entries(c, "cards").map((card) => {
+              const page = view.link(card, "link");
+              return (
+                <li>
+                  <Text view={view} source={card} field="title" as="h3" />
+                  <Text view={view} source={card} field="body" as="p" />
+                  {page && <a href={page.slug}>{page.title}</a>}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : c.type_id === "listing" ? (
+        <Listing view={view} c={c} />
       ) : c.type_id === "quote" ? (
         <figure class="quote">
           <Text view={view} source={c} field="quote" as="blockquote" />
@@ -55,6 +80,29 @@ const { view, region, parent } = Astro.props;
               </div>
             ))}
           </dl>
+        </section>
+      ) : c.type_id === "faq" ? (
+        <section>
+          <Text view={view} source={c} field="title" as="h2" />
+          {view.entries(c, "entries").map((entry) => (
+            <details>
+              <summary><Text view={view} source={entry} field="question" /></summary>
+              <Text view={view} source={entry} field="answer" as="p" />
+            </details>
+          ))}
+        </section>
+      ) : c.type_id === "shelf" ? (
+        <section class="cards">
+          <Text view={view} source={c} field="title" as="h2" />
+          <Text view={view} source={c} field="intro" as="p" />
+          <ul>
+            {view.items(c, "shades").map((shade) => (
+              <Item item={shade} as="li">
+                <h3>{shade.name}</h3>
+                <Text view={view} source={shade} field="tagline" as="p" />
+              </Item>
+            ))}
+          </ul>
         </section>
       ) : c.type_id === "people" ? (
         <section class="people">

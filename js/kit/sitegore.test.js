@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cropBox, cssText, isSafeUrl, richTextHtml, view } from "./sitegore.js";
+import { CmsError, createClient, cropBox, cssText, isSafeUrl, previewHeaders, richTextHtml, view } from "./sitegore.js";
 
 const doc = (...content) => JSON.stringify({ type: "doc", content });
 const p = (...content) => ({ type: "paragraph", content });
 const text = (t, ...marks) => ({ type: "text", text: t, marks });
+
+test("missing settings are named, and an error from a second copy of the kit is still a CmsError", async () => {
+  await assert.rejects(createClient({ url: undefined, key: "k" }).content("/"), /Set SITEGORE_URL/);
+  await assert.rejects(createClient({ url: "http://127.0.0.1:1", key: "" }).content("/"), /Set SITEGORE_API_KEY/);
+  assert.throws(() => previewHeaders(undefined), /Set SITEGORE_URL/);
+  assert.equal(previewHeaders("https://cms.example/admin")["Content-Security-Policy"], "frame-ancestors https://cms.example");
+  const copy = await import("./sitegore.js?second");
+  assert.ok(new copy.CmsError("gone", 404) instanceof CmsError);
+  assert.ok(!(new TypeError("x") instanceof CmsError));
+});
 
 // The same cases as kit/richtext_tests.blood, so both kits write the same HTML.
 test("rich text renders marks, lists and links as the Blood kit does, and escapes text", () => {

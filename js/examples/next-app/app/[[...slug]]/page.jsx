@@ -21,7 +21,11 @@ export default async function Live({ params }) {
   try {
     content = await load(params);
   } catch (error) {
-    if (!(error instanceof CmsError) || error.status === 0) return <p className="down">The CMS is not answering. Try again in a minute.</p>;
+    // Only 404 means that nothing is live here. The log says what else is wrong, such as the API key.
+    if (!(error instanceof CmsError) || error.status !== 404) {
+      console.error(error);
+      return <p className="down">The site cannot reach its content. Try again in a minute.</p>;
+    }
     if (error.redirect) permanentRedirect(error.redirect);
     notFound();
   }

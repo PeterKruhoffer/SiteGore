@@ -50,8 +50,8 @@
     [data-sg-component] { cursor: pointer; }
     [data-sg-component]:hover:not(:has([data-sg-component]:hover)) { outline: 2px solid #c8102e66; outline-offset: -2px; }
     [data-sg-component].sg-active { outline: 2px solid #c8102e; outline-offset: -2px; }
-    .sg-typing [data-sg-field].sg-text { cursor: text; }
-    .sg-typing [data-sg-field].sg-text:hover { background: #c8102e14; }
+    [data-sg-field].sg-text { cursor: text; }
+    [data-sg-field].sg-text:hover { background: #c8102e14; }
     [data-sg-field][contenteditable] { outline: 2px dashed #c8102e; outline-offset: 4px; cursor: text; }
     [data-sg-field][contenteditable]:empty { display: inline-block; min-width: 3em; }
     .sg-dragging, .sg-dragging * { cursor: grabbing !important; user-select: none !important; }
@@ -59,7 +59,6 @@
     .sg-dragging .sg-dragged { opacity: .35; }
     .sg-dragging .sg-room { outline: 1px dashed #c8102e; outline-offset: 3px; min-height: 44px; }`;
   document.head.append(style);
-  document.documentElement.classList.add("sg-typing");
 
   // The tools live in a shadow root, so the site's styles and theirs never meet.
   const host = document.createElement("sitegore-tools");
