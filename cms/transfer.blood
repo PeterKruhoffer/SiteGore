@@ -184,7 +184,8 @@ priv fn media_by_ids_full(ids: Vec<str>) -> Vec<MediaMeta> needs { sql.Db } fail
 
 /// Brings `b` in, as content of `site`. An item that is here already stays on its own site. The caller holds a transaction under the lock and rolls it back when `apply`
 /// is false or this fails, so a check and an import see and do exactly the same.
-pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool) -> Plan needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+/// With `keep_revisions`, what is new here keeps the revision that the file gives it.
+pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool, keep_revisions: bool = false) -> Plan needs { Files, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     need_admin(actor)?
     if b.sitegore != 1 { fail .Bad { message: "This file comes from a newer SiteGore, version ${b.sitegore}" } }
     let _ = site_of(site)?
@@ -258,11 +259,11 @@ pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool) -> Pl
                     continue
                 }
                 changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "update" })
-                store_item(actor, Item { revision: old.revision + 1, published_revision: old.published_revision, translations, site: old.site.clone(), all_sites, ..item.clone() })?
+                store_item(actor, Item { revision: next_revision(old.revision, item.revision, keep_revisions), published_revision: old.published_revision, translations, site: old.site.clone(), all_sites, ..item.clone() })?
             },
             .None => {
                 changes.push(Change { kind: "item", id: item.id.clone(), name: item.name.clone(), change: "add" })
-                store_item(actor, Item { revision: 1, published_revision: .None, site: site.clone(), ..item.clone() })?
+                store_item(actor, Item { revision: next_revision(0, item.revision, keep_revisions), published_revision: .None, site: site.clone(), ..item.clone() })?
             },
         }
     }
@@ -283,7 +284,7 @@ pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool) -> Pl
                     befores.push(.Some(o))
                     continue
                 }
-                next.revision = o.revision + 1
+                next.revision = next_revision(o.revision, page.revision, keep_revisions)
                 changes.push(Change { kind: "page", id: page.id.clone(), name: page.slug.clone(), change: if o.slug != page.slug { "move" } else { "update" } })
                 // Somebody's draft outside the actor's paths is not theirs to replace.
                 if !actor.can_edit(o.site, o.slug) { fail .Forbidden { message: "You have no access to ${o.slug}" } }
@@ -291,7 +292,7 @@ pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool) -> Pl
                 befores.push(.Some(o))
             },
             .None => {
-                next.revision = 1
+                next.revision = next_revision(0, page.revision, keep_revisions)
                 next.published_revision = .None
                 changes.push(Change { kind: "page", id: page.id.clone(), name: page.slug.clone(), change: "add" })
                 befores.push(.None)
@@ -301,12 +302,15 @@ pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool) -> Pl
         store_page(actor, next, k_in)?
     }
 
-    // Now that everything is in place: the definitions through the admin's own saves, which
-    // also check every draft against them, then each imported page's paths and values.
-    for d in b.item_types { save_item_type(actor, d)? }
-    for d in b.component_types { save_component_type(actor, d)? }
-    for d in b.templates { save_template(actor, d)? }
+    // Now that everything is in place: the definitions as the admin's own saves check them, then
+    // each imported page's paths and values. Every draft is checked against them once, at the end.
     let k2 = known_on(site)?
+    for d in b.item_types {
+        check_named(d.id, d.name)?
+        check_definition_fields(d.fields, k2, false)?
+    }
+    for d in b.component_types { check_component_type(d, k2)? }
+    for d in b.templates { check_template(d, k2)? }
     for i in 0..b.pages.len() {
         let page = b.pages[i].clone()
         let stored = from_doc<Page>(sql"SELECT doc FROM pages WHERE id = ${page.id}".scalar<str>()?)?
@@ -323,7 +327,6 @@ pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool) -> Pl
         note_item_targets(item.id, home)?
     }
 
-    // The saves above ran with every definition in place, so this compares with how it was before the import.
     if b.item_types.len() + b.component_types.len() + b.templates.len() > 0 { recheck_drafts(k)? }
 
     // A complete structure list makes the file the truth: what is not in it goes, unless used.
@@ -346,6 +349,9 @@ pub fn import_bundle(actor: Actor, site: str, move b: Bundle, prune: bool) -> Pl
     }
     Plan { applied: false, changes, unchanged, missing }
 }
+
+/// The revision after `here`, or with `keep` the later one that the file gives.
+priv fn next_revision(here: i64, there: i64, keep: bool) -> i64 { if keep { std.num.max(here + 1, there) } else { here + 1 } }
 
 /// Records whether a definition is new, changed or the same, and returns 1 when it is the same.
 priv fn note_definition(mut changes: Vec<Change>, kind: str, id: str, name: str, old: Option<str>, new: str) -> u64 fails { Fault } {

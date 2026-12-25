@@ -1478,7 +1478,23 @@
     return (date.getFullYear() === new Date().getFullYear() ? thisYear : anyYear).format(date);
   };
 
+  /** Follows work that goes on without this page, such as bringing a site over. */
+  let following;
+  const follow = () => {
+    clearTimeout(following);
+    if (!$("[data-working]")) return;
+    following = setTimeout(async () => {
+      try {
+        const res = await fetch(location.href);
+        const doc = parse(await res.text());
+        if (res.ok && $("[data-working]") && $("#main", doc)) return swap(doc, location.href);
+      } catch { /* The next round tries again. */ }
+      follow();
+    }, 1500);
+  };
+
   const start = (root) => {
+    follow();
     for (const time of $$("time[datetime]", root)) {
       const date = new Date(time.getAttribute("datetime"));
       time.textContent = timeText(date);

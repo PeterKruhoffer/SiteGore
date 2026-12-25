@@ -2,13 +2,13 @@
 /// redirect; the script in `assets/admin.js` saves while you type and swaps the page in place.
 namespace sitegore
 
-const ADMIN_PATHS: [str; 33] = [
+const ADMIN_PATHS: [str; 34] = [
     "/admin", "/admin/login", "/admin/logout", "/admin/pages/new", "/admin/pages/{id}", "/admin/pages/{id}/history",
     "/admin/pages/{id}/history/{entry}", "/admin/items", "/admin/items/{id}", "/admin/items/{id}/history/{entry}",
     "/admin/media", "/admin/media/{id}", "/admin/media-picker", "/admin/reviews", "/admin/structure", "/admin/structure/component/{id}",
     "/admin/structure/template/{id}", "/admin/structure/item/{id}", "/admin/members", "/admin/members/{id}",
     "/admin/connect", "/admin/account", "/admin/pages/{id}/preview", "/admin/pages/{id}/together", "/admin/transfer", "/admin/find", "/admin/trash", "/admin/pages/{id}/delete",
-    "/admin/sites", "/admin/translations", "/admin/pages/{id}/translate", "/admin/pages/{id}/changes", "/admin/pick",
+    "/admin/sites", "/admin/translations", "/admin/pages/{id}/translate", "/admin/pages/{id}/changes", "/admin/pick", "/admin/bring",
 ]
 
 /// Who is asking, and what every admin page needs to know.
@@ -115,6 +115,7 @@ priv fn get_admin(ctx: Ctx, req: http.Request, pattern: str, id: str, query: str
     if pattern == "/admin/members/{id}" { return member_screen(ctx, id)? }
     if pattern == "/admin/connect" { return connect_screen(ctx, .None)? }
     if pattern == "/admin/transfer" { return transfer_page(ctx, query)? }
+    if pattern == "/admin/bring" { return bring_screen(ctx)? }
     fail .Missing
 }
 

@@ -292,24 +292,29 @@ fn note_item_targets(id: str, k: Known) -> () needs { sql.Db } fails { sql.Error
 /// Does that once for everything an older version of the CMS stored.
 pub fn note_old_links() -> () needs { sql.Db } fails { sql.Error, Fault } {
     if setting("links_noted")? == "yes" { return }
-    let k = known()?
-    for id in sql.column<str>(sql"SELECT id FROM pages")? { note_page_targets(id, k)? }
-    for id in sql.column<str>(sql"SELECT id FROM items")? { note_item_targets(id, k)? }
-    for id in sql.column<str>(sql"SELECT page_id FROM snapshots")? {
+    note_links("")?
+    set_setting("links_noted", "yes")?
+}
+
+/// Finds the linked page of every link on `site` that does not say it yet, in drafts and in what is live.
+fn note_links(site: str) -> () needs { sql.Db } fails { sql.Error, Fault } {
+    let k = known_on(site)?
+    for id in sql.column<str>(sql"SELECT id FROM pages WHERE site = $site")? { note_page_targets(id, k)? }
+    for id in sql.column<str>(sql"SELECT id FROM items WHERE site = $site")? { note_item_targets(id, k)? }
+    for id in sql.column<str>(sql"SELECT page_id FROM snapshots WHERE site = $site")? {
         let snap = from_doc<Snapshot>(sql"SELECT doc FROM snapshots WHERE page_id = $id".scalar<str>()?)?
         let targets = find_targets(page_links(snap.page, [snap.template.clone()], snap.component_types), snap.page.link_targets, k)?
         if targets == snap.page.link_targets { continue }
         snap.page.link_targets = targets
         let _ = sql"UPDATE snapshots SET doc = ${std.json.encode<Snapshot>(snap)}, summary = ${summary_of(snap)} WHERE page_id = $id".exec()?
     }
-    for id in sql.column<str>(sql"SELECT item_id FROM live_items")? {
+    for id in sql.column<str>(sql"SELECT item_id FROM live_items WHERE site = $site")? {
         let snap = from_doc<ItemSnapshot>(sql"SELECT doc FROM live_items WHERE item_id = $id".scalar<str>()?)?
         let targets = find_targets(item_links(snap.item, snap.item_type), snap.item.link_targets, k)?
         if targets == snap.item.link_targets { continue }
         snap.item.link_targets = targets
         let _ = sql"UPDATE live_items SET doc = ${std.json.encode<ItemSnapshot>(snap)} WHERE item_id = $id".exec()?
     }
-    set_setting("links_noted", "yes")?
 }
 
 /// Remembers the address the page is live at, just before it leaves it for `next`, "" for none.
